@@ -8,17 +8,25 @@ Choose the narrowest entry that fits the application.
   [racing](racing/) with zero `ForeignCodeExecution` and zero
   `FilesystemContentRead`, verified as a static ELF against live `nginx` over a
   2-cert ECDSA P-256 chain in [tests/native_https](../tests/native_https/)).
+- **Pure-Omega static HTTP/3 (zero `libquiche`, zero OpenSSL, zero `libc`):**
+  Use [native HTTP/3](native_http3/) (RFC 9114 + static QPACK directly over
+  pure-Omega [clients/quic_native](../clients/quic_native/) with persistent
+  multi-stream reuse, 0-RTT PSK resumption, Retry/Version Negotiation/KeyUpdate,
+  and zero `ForeignCodeExecution`, verified as a static ELF against live
+  `aioquic` over a 2-cert ECDSA P-256 chain in
+  [tests/native_http3](../tests/native_http3/)).
 - **First-party libsoup-free HTTPS (OpenSSL 3 TLS):** Use [unified HTTPS](unified/)
   (full-method streaming HTTP/1.1 + HTTP/2 directly over [tls_flow](tls_flow/)
   with zero `libsoup-3.0`/`libglib-2.0` linkage, verified in
   [tests/native_https](../tests/native_https/)).
 - **Browser profiles and legacy HTTP:** Use [navigation](navigation/browser.omg)
   for same-origin policy, [http](http/fetch.omg) for the legacy `libsoup` path,
-  or [http3_browser](http3_browser/) / [http3](http3/) for QUIC.
+  or [http3_browser](http3_browser/) / [http3](http3/) for `libquiche` QUIC.
 
 | Caller needs | Entry |
 | --- | --- |
 | Full-method streaming HTTPS with zero OpenSSL and zero `libsoup` | [Native HTTPS](native_https/) over [clients/tls13](../clients/tls13/) and [racing](racing/) |
+| Pure-Omega HTTP/3 with zero `libquiche` and zero OpenSSL | [Native HTTP/3](native_http3/) over [clients/quic_native](../clients/quic_native/) and [protocols/http3](../protocols/http3/) |
 | Full-method streaming HTTPS without `libsoup` (OpenSSL 3 TLS) | [Unified HTTPS](unified/) over [TLS flow](tls_flow/) and [racing](racing/) |
 | Resolve through a trusted peer | [DNS over TLS](dot/), [HTTPS](doh/) or [QUIC](doq/) |
 | Verify names locally | [DNSSEC](dnssec/), [validated HTTPS](validated_https/) and [validated navigation](validated_navigation/) |

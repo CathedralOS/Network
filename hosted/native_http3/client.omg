@@ -1,0 +1,1331 @@
+// 100% Pure-Omega hosted HTTP/3 client (RFC 9114 + RFC 9204 + RFC 9000 + RFC 9001 + RFC 9369):
+// Built directly over clients/quic_native + protocols/http3/client.omg + {system}/network UDP datagrams.
+// ZERO ForeignCodeExecution, ZERO libquiche, ZERO OpenSSL (libssl/libcrypto), ZERO libc,
+// ZERO ambient filesystem, clock, or entropy reads.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+use {network_url}/target.omg as url;
+use {network_quic}/wire.omg as qwire;
+use {network_quic_dispatch}/transport.omg as qtr;
+use {network_quic_native}/session.omg as qsess;
+use {network_http3_wire}/client.omg as h3c;
+
+public const OK: u8 = 0;
+public const REFUSED: u8 = 1;
+public const CONNECT_FAILED: u8 = 2;
+public const TLS_FAILED: u8 = 3;
+public const IO_FAILED: u8 = 4;
+public const HTTP_FAILED: u8 = 5;
+public const LIMIT: u8 = 6;
+public const TIMEOUT: u8 = 7;
+
+public const KEY_KIND_ED25519: u8 = |qsess|::KEY_KIND_ED25519;
+public const KEY_KIND_P256: u8 = |qsess|::KEY_KIND_P256;
+
+public const QUIC_V1: u32 = |qwire|::VERSION1;
+public const QUIC_V2: u32 = |qwire|::VERSION2;
+
+public const QUIC_ERR_CERT_MISMATCH: u8 = |qsess|::ERR_CERT_MISMATCH;
+public const QUIC_ERR_CERT_EXPIRED: u8 = |qsess|::ERR_CERT_EXPIRED;
+
+public const MAX_REQUEST_BODY: u64 = 1200;
+public const MAX_RESPONSE_BYTES: u64 = 2048;
+
+public data Options [copy] {
+    total_ms: u32;
+    quic_version: u32;
+    request_key_update: bool8;
+}
+
+public data Window [copy] {
+    deadline: u64;
+    quic_version: u32;
+    request_key_update: bool8;
+}
+
+public data TrustAnchor [copy] {
+    key_kind: u8;
+    ed25519_key: [u8; 32];
+    p256_key: [u8; 65];
+}
+
+public data Entropy [copy] {
+    local_cid: [u8; 8];
+    initial_dcid: [u8; 8];
+    client_random: [u8; 32];
+    ephemeral_private: [u8; 32];
+}
+
+public data SecurityPolicy [copy] {
+    trust: TrustAnchor;
+    entropy: Entropy;
+    utc_unix_seconds: i64;
+}
+
+public data ResumptionTicket = |qsess|::ResumptionTicket;
+
+public data Response [copy] {
+    outcome: u8;
+    status: u16;
+    length: u64;
+    stream_id: u64;
+    quic_error: u8;
+    quic_version: u32;
+    cipher_alg: u8;
+    retry_received: bool8;
+    vn_received: bool8;
+    psk_accepted: bool8;
+    early_data_accepted: bool8;
+    key_update_count: u64;
+    has_ticket: bool8;
+}
+
+// Linear UDP socket handle: the compiler statically enforces that every opened handle is
+// eventually passed to `close` (zero socket leaks on success or refusal paths).
+public data DatagramHandle {
+    case Closed;
+    case Open(socket: |net|::DatagramSocket, peer: |net|::EndpointAddress);
+}
+
+public data Opened {
+    outcome: u8;
+    quic_error: u8;
+    handle: DatagramHandle;
+}
+
+public data Opened0Rtt {
+    response: Response;
+    handle: DatagramHandle;
+}
+
+// Caller-owned persistent HTTP/3 + QUIC session state. Keeping large QUIC session state
+// and scratch buffers in caller-owned memory keeps per-call stack frames tiny (`ulimit -s 3072`).
+public data SessionState {
+    active: bool8;
+    control_sent: bool8;
+    host: [u8; 256];
+    host_len: u64;
+    port: u16;
+    next_stream_id: u64;
+    request_count: u64;
+    last_ts: u64;
+    quic: |qsess|::QuicSession;
+    target: |url|::Target;
+    wire_buf: [u8; 2048];
+    tx_buf: [u8; 2048];
+    rx_buf: [u8; 2048];
+}
+
+machine now_ms(
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let ticks: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (ticks / rate) *| 1000 +| (((ticks % rate) *| 1000) / rate),
+        false -> 0
+    }
+}
+
+public machine window(
+    options: Options
+) -> Window
+    reaches |clock|::TimeHost
+{
+    let start: u64 = now_ms();
+    let deadline: u64 = match options.total_ms > 0 && options.total_ms <= 300000 {
+        true -> start +| (options.total_ms as u64),
+        false -> 0
+    };
+    let ver: u32 = match options.quic_version == QUIC_V2 {
+        true -> QUIC_V2,
+        false -> QUIC_V1
+    };
+    Window {
+        deadline: deadline,
+        quic_version: ver,
+        request_key_update: options.request_key_update
+    }
+}
+
+machine next_ts(
+    prev: u64
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let t: u64 = now_ms();
+    transition t > prev {
+        true -> t,
+        false -> prev +| 1
+    }
+}
+
+machine remaining_wait_ms(
+    deadline: u64
+) -> u32
+    reaches |clock|::TimeHost
+{
+    let now: u64 = now_ms();
+    let rem: u64 = match deadline > now {
+        true -> deadline - now,
+        false -> 0
+    };
+    transition rem > 250 {
+        true -> 250u32,
+        false -> rem as u32
+    }
+}
+
+machine any_nonzero(
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    terminates by bytes.length - offset
+    reaches none
+{
+    let hit: bool8 = offset < bytes.length && bytes[offset] != 0u8;
+    transition {
+        offset == bytes.length -> false,
+        hit -> true,
+        _ -> any_nonzero(bytes, offset + 1)
+    }
+}
+
+machine valid_trust(
+    trust: @TrustAnchor
+) -> bool8
+    reaches none
+{
+    let ed_ok: bool8 = trust.key_kind == KEY_KIND_ED25519 && any_nonzero(@trust.ed25519_key[..], 0);
+    let p256_ok: bool8 = trust.key_kind == KEY_KIND_P256 && trust.p256_key[0] == 0x04u8 && any_nonzero(@trust.p256_key[1..], 0);
+    ed_ok || p256_ok
+}
+
+machine valid_policy(
+    policy: @SecurityPolicy
+) -> bool8
+    reaches none
+{
+    valid_trust(@policy.trust) && policy.utc_unix_seconds > 0 && any_nonzero(@policy.entropy.local_cid[..], 0) && any_nonzero(
+        @policy.entropy.initial_dcid[..],
+        0
+    ) && any_nonzero(@policy.entropy.client_random[..], 0) && any_nonzero(@policy.entropy.ephemeral_private[..], 0)
+}
+
+machine apply_policy(
+    q: @mutable |qsess|::QuicSession,
+    policy: @SecurityPolicy
+) -> bool8
+    reaches none
+{
+    let ca_ok: bool8 = match policy.trust.key_kind == KEY_KIND_P256 {
+        true -> |qsess|::client_set_trusted_ca_p256(q, @policy.trust.p256_key),
+        false -> |qsess|::client_set_trusted_ca_ed25519(q, @policy.trust.ed25519_key)
+    };
+    let utc_ok: bool8 = |qsess|::client_set_utc_time(q, policy.utc_unix_seconds);
+    ca_ok && utc_ok
+}
+
+machine valid_extra_headers(
+    headers: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok_len: bool8 = headers.length == 0 || (headers.length <= 2048 && headers.length >= 4 && headers[headers.length - 2] == 13u8 && headers[headers.length - 1] == 10u8);
+    transition !ok_len {
+        true -> false,
+        false -> |obs|::no_nul(headers)
+    }
+}
+
+machine is_0rtt_safe_method(
+    method: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(method, "GET") || |slice|::bytes_equal(method, "HEAD") || |slice|::bytes_equal(method, "OPTIONS")
+}
+
+machine prepare_and_check_origin(
+    url_text: @[u8],
+    allowed: @[u8],
+    allowed_port: u16,
+    peer_port: u16,
+    dst: @mutable |url|::Target
+) -> bool8
+    reaches none
+{
+    let parsed: |url|::Target = |url|::prepare(url_text);
+    let ok: bool8 = parsed.status == |url|::OK && parsed.tls && parsed.port == allowed_port && peer_port == allowed_port && allowed_port > 0u16
+        && parsed.host_length > 0 && parsed.host_length <= 120 && parsed.authority_length > 0 && parsed.authority_length <= 259 && parsed.path_length > 0
+        && parsed.path_length <= 4096 && |slice|::bytes_equal(@parsed.host [0..parsed.host_length], allowed);
+    match ok {
+        true -> {
+            $dst = parsed;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine build_response(
+    outcome: u8,
+    status: u16,
+    length: u64,
+    stream_id: u64,
+    q: @|qsess|::QuicSession
+) -> Response
+    ensures result.length == length
+    reaches none
+{
+    Response {
+        outcome: outcome,
+        status: status,
+        length: length,
+        stream_id: stream_id,
+        quic_error: q.error,
+        quic_version: q.version,
+        cipher_alg: q.cipher_alg,
+        retry_received: q.retry_received == 1u8,
+        vn_received: q.vn_received == 1u8,
+        psk_accepted: q.psk_accepted == 1u8,
+        early_data_accepted: q.early_data_accepted == 1u8,
+        key_update_count: q.key_update_count,
+        has_ticket: q.has_ticket == 1u8
+    }
+}
+
+machine send_dgram(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    reaches |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let res: |net|::TransferOutcome = blocks? |net|::NetworkService::send_datagram_to(sock, peer, bytes);
+    transition res {
+        |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+        _ -> false
+    }
+}
+
+data RecvDatagram [copy] {
+    outcome: u8; // OK, TIMEOUT, IO_FAILED
+    length: u64;
+}
+
+// Wait for one UDP datagram from `expected_peer` within `deadline` using nonblocking readiness polling.
+machine recv_dgram_bounded(
+    sock: @|net|::DatagramSocket,
+    expected_peer: |net|::EndpointAddress,
+    deadline: u64,
+    rx_buf: @mutable [u8; 2048],
+    fuel: u64
+) -> RecvDatagram
+    requires fuel <= 64
+    ensures result.length <= 2048
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    transition fuel == 0 {
+        true -> RecvDatagram { outcome: TIMEOUT, length: 0 },
+        false -> blocks? wait_and_read(sock, expected_peer, deadline, rx_buf, fuel)
+    }
+
+    machine wait_and_read(
+        s: @|net|::DatagramSocket,
+        exp: |net|::EndpointAddress,
+        dl: u64,
+        buf: @mutable [u8; 2048],
+        rem: u64
+    ) -> RecvDatagram
+        requires rem > 0 && rem <= 64
+        ensures result.length <= 2048
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        let wait_ms: u32 = remaining_wait_ms(dl);
+        let timed_out: bool8 = wait_ms == 0u32;
+        mutable slots: [|poll|::Slot; 1];
+        let watched: bool8 = !timed_out && |poll|::Readiness::watch(@mutable slots[..], 0, @s.socket, true, false);
+        let wres: |net|::TransferOutcome = match watched {
+            true -> blocks? |poll|::Readiness::wait(@mutable slots[..], wait_ms),
+            false -> |net|::TransferOutcome::Ok { count: 0 }
+        };
+        let ready: u64 = match wres {
+            |net|::TransferOutcome::Ok { count } -> count,
+            _ -> 0
+        };
+        let ev: |poll|::Events = match watched {
+            true -> |poll|::Readiness::events(@slots[..], 0),
+            false -> |poll|::Events { .. }
+        };
+        let poll_err: bool8 = match wres {
+            |net|::TransferOutcome::Error { kind } -> !(kind in |net|::NetworkErrorKind::Interrupted),
+            _ -> false
+        };
+        transition {
+            timed_out -> RecvDatagram { outcome: TIMEOUT, length: 0 },
+            !watched || poll_err || ev.failed -> RecvDatagram { outcome: IO_FAILED, length: 0 },
+            ready == 0 || !ev.readable -> blocks? recv_dgram_bounded(s, exp, dl, buf, rem - 1),
+            _ -> blocks? do_recv(s, exp, dl, buf, rem)
+        }
+    }
+
+    machine do_recv(
+        s: @|net|::DatagramSocket,
+        exp: |net|::EndpointAddress,
+        dl: u64,
+        buf: @mutable [u8; 2048],
+        rem: u64
+    ) -> RecvDatagram
+        requires rem > 0 && rem <= 64
+        ensures result.length <= 2048
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        let r: |net|::DatagramReceiveOutcome = blocks? |net|::NetworkService::receive_datagram(s, @mutable buf[..], 2048);
+        let got_len: u64 = match r {
+            |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+                match count > 0 && count <= 2048 && peer.port == exp.port {
+                    true -> count,
+                    false -> 0
+                },
+            _ -> 0
+        };
+        let retry_now: bool8 = match r {
+            |net|::DatagramReceiveOutcome::Error { kind } -> kind in |net|::NetworkErrorKind::WouldBlock || kind in |net|::NetworkErrorKind::Interrupted,
+            |net|::DatagramReceiveOutcome::Ok { count, peer } -> peer.port != exp.port
+        };
+        transition {
+            got_len > 0 && got_len <= 2048 -> RecvDatagram { outcome: OK, length: got_len },
+            retry_now -> blocks? recv_dgram_bounded(s, exp, dl, buf, rem - 1),
+            _ -> RecvDatagram { outcome: IO_FAILED, length: 0 }
+        }
+    }
+}
+
+machine flush_ack_if_needed(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    q: @mutable |qsess|::QuicSession,
+    tx_buf: @mutable [u8; 2048],
+    ts: u64
+) -> bool8
+    blocks?
+    reaches |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let need: bool8 = q.state == |qsess|::STATE_ESTABLISHED && q.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed;
+    let n_ack: u64 = match need {
+        true -> |qsess|::send_ack_packet(q, ts, @mutable tx_buf[..]),
+        false -> 0
+    };
+    transition n_ack == 0 {
+        true -> true,
+        false -> blocks? send_dgram(sock, peer, @tx_buf[0..n_ack])
+    }
+}
+
+// Drive the pure-Omega QUIC + TLS 1.3 client handshake until `STATE_ESTABLISHED` (handling
+// Retry, Version Negotiation, coalesced Initial/Handshake/1-RTT flights, and explicit deadline).
+machine drive_handshake(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    state: @mutable SessionState,
+    deadline: u64,
+    fuel: u64
+) -> u8
+    requires fuel <= 64
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    transition {
+        state.quic.state == |qsess|::STATE_ESTABLISHED -> OK,
+        state.quic.state == |qsess|::STATE_FAILED || state.quic.state == |qsess|::STATE_CLOSED -> TLS_FAILED,
+        fuel == 0 -> TIMEOUT,
+        _ -> blocks? step_hs(sock, peer, state, deadline, fuel)
+    }
+
+    machine step_hs(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        st: @mutable SessionState,
+        dl: u64,
+        rem: u64
+    ) -> u8
+        requires rem > 0 && rem <= 64
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let rec: RecvDatagram = blocks? recv_dgram_bounded(s, p, dl, @mutable st.rx_buf, 64);
+        let ts: u64 = next_ts(st.last_ts);
+        st.last_ts = ts;
+        let feed: |qsess|::StepOutcome = match rec.outcome == OK && rec.length > 0 && rec.length <= 2048 {
+            true -> |qsess|::client_feed_datagram(@mutable st.quic, @st.rx_buf[0..rec.length], ts, @mutable st.tx_buf[..]),
+            false -> |qsess|::StepOutcome { .. }
+        };
+        let sent_ok: bool8 = match rec.outcome == OK && feed.ok && feed.flight_len > 0 && feed.flight_len <= 2048 {
+            true -> blocks? send_dgram(s, p, @st.tx_buf[0..feed.flight_len]),
+            false -> rec.outcome == OK && feed.ok
+        };
+        transition {
+            rec.outcome != OK -> rec.outcome,
+            !feed.ok -> TLS_FAILED,
+            !sent_ok -> IO_FAILED,
+            _ -> blocks? drive_handshake(s, p, st, dl, rem - 1)
+        }
+    }
+}
+
+machine send_h3_control_stream(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    state: @mutable SessionState,
+    want_ku: bool8
+) -> bool8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let ts: u64 = next_ts(state.last_ts);
+    state.last_ts = ts;
+    let ctrl: [u8; 3] = [0x00u8, 0x04u8, 0x00u8];
+    let n_ctrl: u64 = |qsess|::send_stream_packet(@mutable state.quic, 2, @ctrl[..], false, ts, @mutable state.tx_buf[..]);
+    let ok_ctrl: bool8 = match n_ctrl > 0 && n_ctrl <= 2048 {
+        true -> blocks? send_dgram(sock, peer, @state.tx_buf[0..n_ctrl]),
+        false -> false
+    };
+    let ok_ku: bool8 = match ok_ctrl && want_ku {
+        true -> |qsess|::initiate_key_update(@mutable state.quic),
+        false -> ok_ctrl
+    };
+    match ok_ku {
+        true -> {
+            state.control_sent = true;
+        },
+        false -> {}
+    };
+    ok_ku
+}
+
+// Transmit an encoded HTTP/3 request stream across 1..2 QUIC 1-RTT STREAM frames (<= 1000B/chunk).
+machine transmit_stream_1rtt(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    state: @mutable SessionState,
+    stream_id: u64,
+    total_len: u64,
+    sent: u64,
+    fuel: u64
+) -> bool8
+    requires sent <= total_len && total_len <= 2048 && fuel <= 4
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    transition {
+        sent == total_len && total_len > 0 -> true,
+        fuel == 0 -> false,
+        _ -> blocks? send_chunk(sock, peer, state, stream_id, total_len, sent, fuel)
+    }
+
+    machine send_chunk(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        st: @mutable SessionState,
+        sid: u64,
+        tot: u64,
+        off: u64,
+        rem: u64
+    ) -> bool8
+        requires off <= tot && tot <= 2048 && rem > 0 && rem <= 4
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+    {
+        let left: u64 = tot - off;
+        let take: u64 = match left > 960 {
+            true -> 960,
+            false -> left
+        };
+        let is_fin: bool8 = (off + take) == tot;
+        let ts: u64 = next_ts(st.last_ts);
+        st.last_ts = ts;
+        let n_pkt: u64 = |qsess|::send_stream_packet(@mutable st.quic, sid, @st.wire_buf[off..(off + take)], is_fin, ts, @mutable st.tx_buf[..]);
+        let ok: bool8 = match n_pkt > 0 && n_pkt <= 2048 {
+            true -> blocks? send_dgram(s, p, @st.tx_buf[0..n_pkt]),
+            false -> false
+        };
+        transition !ok {
+            true -> false,
+            false -> blocks? transmit_stream_1rtt(s, p, st, sid, tot, off + take, rem - 1)
+        }
+    }
+}
+
+// Poll UDP datagrams until `stream_id` has received its complete FIN-terminated HTTP/3 response stream,
+// then decode the response into `response_body` and retire the completed stream slot.
+machine await_stream_response(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    state: @mutable SessionState,
+    stream_id: u64,
+    is_head: bool8,
+    response_body: @mutable [u8],
+    deadline: u64,
+    fuel: u64
+) -> Response
+    requires fuel <= 64
+    ensures result.length <= response_body.length
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    // First check if the stream response already arrived (e.g. coalesced with handshake/0-RTT flight).
+    let rd0: |qtr|::ReadResult = |qsess|::read_stream_data(@state.quic, stream_id, 0, @mutable state.wire_buf[..]);
+    let done0: bool8 = rd0.ok && rd0.fin && rd0.bytes_read > 0 && rd0.bytes_read <= 2048;
+    transition {
+        done0 -> finalize_stream(state, stream_id, rd0.bytes_read, is_head, response_body),
+        state.quic.state == |qsess|::STATE_FAILED || state.quic.state == |qsess|::STATE_CLOSED -> build_response(TLS_FAILED, 0u16, 0, stream_id, @state.quic),
+        fuel == 0 -> build_response(TIMEOUT, 0u16, 0, stream_id, @state.quic),
+        _ -> blocks? step_recv(sock, peer, state, stream_id, is_head, response_body, deadline, fuel)
+    }
+
+    machine finalize_stream(
+        st: @mutable SessionState,
+        sid: u64,
+        rlen: u64,
+        head_req: bool8,
+        out_body: @mutable [u8]
+    ) -> Response
+        requires rlen <= 2048
+        ensures result.length <= out_body.length
+    {
+        let dec: |h3c|::DecodedResponse = |h3c|::decode_response(@st.wire_buf[0..rlen], head_req, out_body);
+        _ = |qsess|::retire_stream(@mutable st.quic, sid);
+        let outcome: u8 = match {
+            dec.status == |h3c|::OK -> OK,
+            dec.status == |h3c|::LIMIT -> LIMIT,
+            _ -> HTTP_FAILED
+        };
+        let out_len: u64 = match outcome == OK && dec.body_length <= out_body.length {
+            true -> dec.body_length,
+            false -> 0
+        };
+        build_response(outcome, dec.status_code, out_len, sid, @st.quic)
+    }
+
+    machine step_recv(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        st: @mutable SessionState,
+        sid: u64,
+        head_req: bool8,
+        out_body: @mutable [u8],
+        dl: u64,
+        rem: u64
+    ) -> Response
+        requires rem > 0 && rem <= 64
+        ensures result.length <= out_body.length
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let rec: RecvDatagram = blocks? recv_dgram_bounded(s, p, dl, @mutable st.rx_buf, 64);
+        let ts: u64 = next_ts(st.last_ts);
+        st.last_ts = ts;
+        let feed: |qsess|::StepOutcome = match rec.outcome == OK && rec.length > 0 && rec.length <= 2048 {
+            true -> |qsess|::client_feed_datagram(@mutable st.quic, @st.rx_buf[0..rec.length], ts, @mutable st.tx_buf[..]),
+            false -> |qsess|::StepOutcome { .. }
+        };
+        let flt_ok: bool8 = match rec.outcome == OK && feed.ok && feed.flight_len > 0 && feed.flight_len <= 2048 {
+            true -> blocks? send_dgram(s, p, @st.tx_buf[0..feed.flight_len]),
+            false -> rec.outcome == OK && feed.ok
+        };
+        let ack_ok: bool8 = match flt_ok {
+            true -> blocks? flush_ack_if_needed(s, p, @mutable st.quic, @mutable st.tx_buf, ts +| 1),
+            false -> false
+        };
+        transition {
+            rec.outcome != OK -> build_response(rec.outcome, 0u16, 0, sid, @st.quic),
+            !feed.ok -> build_response(TLS_FAILED, 0u16, 0, sid, @st.quic),
+            !flt_ok || !ack_ok -> build_response(IO_FAILED, 0u16, 0, sid, @st.quic),
+            _ -> blocks? await_stream_response(s, p, st, sid, head_req, out_body, dl, rem - 1)
+        }
+    }
+}
+
+// Open a persistent pure-Omega HTTP/3 + QUIC v1/v2 connection (ALPN "h3") to `peer`.
+// Validates origin/port/grant/policy, completes the authenticated QUIC + TLS 1.3 handshake
+// (including live Retry & Version Negotiation), sends the HTTP/3 control stream (Stream 2),
+// and returns a linear `DatagramHandle` bound to caller-owned `state`.
+public machine open(
+    state: @mutable SessionState,
+    url_text: @[u8],
+    peer: |net|::EndpointAddress,
+    allowed: @[u8],
+    allowed_port: u16,
+    policy: @SecurityPolicy,
+    win: Window
+) -> Opened
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    state.active = false;
+    state.control_sent = false;
+    state.next_stream_id = 0;
+    state.request_count = 0;
+    let orig_ok: bool8 = prepare_and_check_origin(url_text, allowed, allowed_port, peer.port, @mutable state.target);
+    let ok_in: bool8 = orig_ok && valid_policy(policy) && win.deadline > 0;
+    transition !ok_in || state.target.host_length == 0 || state.target.host_length > 120 {
+        true -> Opened {
+                outcome: REFUSED,
+                quic_error: 0u8,
+                handle: DatagramHandle::Closed
+            },
+        false -> blocks? bind_and_handshake(state, peer, policy, win)
+    }
+
+    machine bind_and_handshake(
+        st: @mutable SessionState,
+        p: |net|::EndpointAddress,
+        pol: @SecurityPolicy,
+        w: Window
+    ) -> Opened
+        requires st.target.host_length > 0 && st.target.host_length <= 120
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let hlen: u64 = st.target.host_length;
+        _ = |slice|::copy_range::<u8>(@st.target.host [0..hlen], @mutable st.host [..], 0, 0, hlen);
+        st.host_len = hlen;
+        st.port = st.target.port;
+        let bind_addr: |net|::EndpointAddress = match p.family == |net|::AddressFamily::Ipv6 {
+            true -> |net|::ipv6_loopback(0u16),
+            false -> |net|::ipv4_endpoint(0u8, 0u8, 0u8, 0u8, 0u16)
+        };
+        let bres: |net|::DatagramSocketOutcome = blocks? |net|::NetworkService::bind_datagram(bind_addr);
+        transition move bres {
+            |net|::DatagramSocketOutcome::Error { kind } -> Opened {
+                    outcome: CONNECT_FAILED,
+                    quic_error: 0u8,
+                    handle: DatagramHandle::Closed
+                },
+            |net|::DatagramSocketOutcome::Ok { socket } -> blocks? run_open(st, socket, p, pol, w)
+        }
+    }
+
+    machine run_open(
+        st: @mutable SessionState,
+        sock: |net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        pol: @SecurityPolicy,
+        w: Window
+    ) -> Opened
+        requires st.host_len > 0 && st.host_len <= 120
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable s_mut: |net|::DatagramSocket = sock;
+        let nb_ok: bool8 = |poll|::Readiness::set_nonblocking(@mutable s_mut.socket, true);
+        let ts0: u64 = now_ms();
+        let ts: u64 = match ts0 > 0 {
+            true -> ts0,
+            false -> 100
+        };
+        st.last_ts = ts;
+        let n_init: u64 = match nb_ok {
+            true ->
+                |qsess|::client_begin(
+                    @mutable st.quic,
+                    w.quic_version,
+                    @pol.entropy.local_cid,
+                    @pol.entropy.initial_dcid,
+                    @pol.entropy.client_random,
+                    @pol.entropy.ephemeral_private,
+                    @st.host [0..st.host_len],
+                    "h3",
+                    true,
+                    ts,
+                    @mutable st.tx_buf[..]
+                ),
+            false -> 0
+        };
+        let pol_ok: bool8 = n_init >= 1200 && n_init <= 2048 && apply_policy(@mutable st.quic, pol);
+        let sent_init: bool8 = match pol_ok {
+            true -> blocks? send_dgram(@s_mut, p, @st.tx_buf[0..n_init]),
+            false -> false
+        };
+        let hs_out: u8 = match {
+            !nb_ok -> CONNECT_FAILED,
+            !pol_ok -> TLS_FAILED,
+            !sent_init -> IO_FAILED,
+            _ -> blocks? drive_handshake(@s_mut, p, st, w.deadline, 64)
+        };
+        let ctrl_ok: bool8 = match hs_out == OK {
+            true -> blocks? send_h3_control_stream(@s_mut, p, st, w.request_key_update),
+            false -> false
+        };
+        let final_out: u8 = match {
+            hs_out != OK -> hs_out,
+            !ctrl_ok -> IO_FAILED,
+            _ -> OK
+        };
+        let qerr: u8 = st.quic.error;
+        transition final_out == OK {
+            true -> finish_ok(st, s_mut, p),
+            false -> blocks? fail_close(s_mut, final_out, qerr)
+        }
+    }
+
+    machine finish_ok(
+        st: @mutable SessionState,
+        sock: |net|::DatagramSocket,
+        p: |net|::EndpointAddress
+    ) -> Opened {
+        st.active = true;
+        st.next_stream_id = 0;
+        Opened {
+            outcome: OK,
+            quic_error: 0u8,
+            handle: DatagramHandle::Open { socket: sock, peer: p }
+        }
+    }
+
+    machine fail_close(
+        sock: |net|::DatagramSocket,
+        out_code: u8,
+        qerr: u8
+    ) -> Opened
+        blocks?
+    {
+        _ = blocks? |net|::NetworkService::close_datagram(sock);
+        Opened {
+            outcome: out_code,
+            quic_error: qerr,
+            handle: DatagramHandle::Closed
+        }
+    }
+}
+
+// Open a persistent pure-Omega HTTP/3 connection using TLS 1.3 PSK + QUIC 0-RTT Early Data
+// (RFC 9001 §4.6 + RFC 8470). Refuses non-idempotent methods (only GET/HEAD/OPTIONS with empty body)
+// and refuses tickets whose SNI does not match the target host.
+// Transmits HTTP/3 control stream (Stream 2) and request stream (Stream 0) in genuine 0-RTT packets
+// BEFORE receiving ServerHello, completes the handshake, decodes Stream 0's response, retires
+// Stream 0, and returns the live `DatagramHandle` ready for follow-up streams (4, 8, 12, ...).
+public machine open_0rtt(
+    state: @mutable SessionState,
+    url_text: @[u8],
+    peer: |net|::EndpointAddress,
+    allowed: @[u8],
+    allowed_port: u16,
+    policy: @SecurityPolicy,
+    ticket: @ResumptionTicket,
+    ticket_age_ms: u32,
+    method: @[u8],
+    extra_headers: @[u8],
+    response_body: @mutable [u8],
+    win: Window
+) -> Opened0Rtt
+    ensures result.response.length <= response_body.length
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    state.active = false;
+    state.control_sent = false;
+    state.next_stream_id = 0;
+    state.request_count = 0;
+    let orig_ok: bool8 = prepare_and_check_origin(url_text, allowed, allowed_port, peer.port, @mutable state.target);
+    let sni_match: bool8 = orig_ok && ticket.valid && ticket.early_data_allowed && ticket.sni_len == allowed.length && |slice|::bytes_equal(
+        @ticket.sni[0..ticket.sni_len],
+        allowed
+    );
+    let ok_in: bool8 = sni_match && valid_policy(policy) && is_0rtt_safe_method(method) && valid_extra_headers(extra_headers) && win.deadline > 0;
+    transition !ok_in || state.target.host_length == 0 || state.target.host_length > 120 || state.target.authority_length == 0 || state.target.authority_length > 259
+            || state.target.path_length == 0 || state.target.path_length > 4096 {
+        true -> Opened0Rtt {
+                response: Response { outcome: REFUSED, .. },
+                handle: DatagramHandle::Closed
+            },
+        false -> blocks? bind_0rtt(state, peer, policy, ticket, ticket_age_ms, method, extra_headers, response_body, win)
+    }
+
+    machine bind_0rtt(
+        st: @mutable SessionState,
+        p: |net|::EndpointAddress,
+        pol: @SecurityPolicy,
+        tkt: @ResumptionTicket,
+        age_ms: u32,
+        meth: @[u8],
+        xhdr: @[u8],
+        out_body: @mutable [u8],
+        w: Window
+    ) -> Opened0Rtt
+        requires st.target.host_length > 0 && st.target.host_length <= 120 && st.target.authority_length > 0 && st.target.authority_length <= 259
+        requires st.target.path_length > 0 && st.target.path_length <= 4096
+        ensures result.response.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let hlen: u64 = st.target.host_length;
+        _ = |slice|::copy_range::<u8>(@st.target.host [0..hlen], @mutable st.host [..], 0, 0, hlen);
+        st.host_len = hlen;
+        st.port = st.target.port;
+        let empty_body: [u8; 0] = [];
+        let req_len: u64 = |h3c|::encode_request(
+            @mutable st.wire_buf[..],
+            meth,
+            @st.target.authority[0..st.target.authority_length],
+            @st.target.path[0..st.target.path_length],
+            xhdr,
+            @empty_body[..]
+        );
+        let is_head: bool8 = |slice|::bytes_equal(meth, "HEAD");
+        transition req_len == 0 || req_len > 960 {
+            true -> Opened0Rtt {
+                    response: Response { outcome: REFUSED, .. },
+                    handle: DatagramHandle::Closed
+                },
+            false -> blocks? open_sock_0rtt(st, p, pol, tkt, age_ms, req_len, is_head, out_body, w)
+        }
+    }
+
+    machine open_sock_0rtt(
+        st: @mutable SessionState,
+        p: |net|::EndpointAddress,
+        pol: @SecurityPolicy,
+        tkt: @ResumptionTicket,
+        age_ms: u32,
+        req_len: u64,
+        is_head: bool8,
+        out_body: @mutable [u8],
+        w: Window
+    ) -> Opened0Rtt
+        requires st.host_len > 0 && st.host_len <= 120 && req_len > 0 && req_len <= 960
+        ensures result.response.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let bind_addr: |net|::EndpointAddress = match p.family == |net|::AddressFamily::Ipv6 {
+            true -> |net|::ipv6_loopback(0u16),
+            false -> |net|::ipv4_endpoint(0u8, 0u8, 0u8, 0u8, 0u16)
+        };
+        let bres: |net|::DatagramSocketOutcome = blocks? |net|::NetworkService::bind_datagram(bind_addr);
+        transition move bres {
+            |net|::DatagramSocketOutcome::Error { kind } -> Opened0Rtt {
+                    response: Response { outcome: CONNECT_FAILED, .. },
+                    handle: DatagramHandle::Closed
+                },
+            |net|::DatagramSocketOutcome::Ok { socket } -> blocks? run_0rtt(st, socket, p, pol, tkt, age_ms, req_len, is_head, out_body, w)
+        }
+    }
+
+    machine run_0rtt(
+        st: @mutable SessionState,
+        sock: |net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        pol: @SecurityPolicy,
+        tkt: @ResumptionTicket,
+        age_ms: u32,
+        req_len: u64,
+        is_head: bool8,
+        out_body: @mutable [u8],
+        w: Window
+    ) -> Opened0Rtt
+        requires st.host_len > 0 && st.host_len <= 120 && req_len > 0 && req_len <= 960
+        ensures result.response.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable s_mut: |net|::DatagramSocket = sock;
+        let nb_ok: bool8 = |poll|::Readiness::set_nonblocking(@mutable s_mut.socket, true);
+        let ts0: u64 = now_ms();
+        let ts: u64 = match ts0 > 0 {
+            true -> ts0,
+            false -> 100
+        };
+        st.last_ts = ts;
+        let n_init: u64 = match nb_ok {
+            true ->
+                |qsess|::client_begin_0rtt(
+                    @mutable st.quic,
+                    w.quic_version,
+                    @pol.entropy.local_cid,
+                    @pol.entropy.initial_dcid,
+                    @pol.entropy.client_random,
+                    @pol.entropy.ephemeral_private,
+                    @st.host [0..st.host_len],
+                    "h3",
+                    true,
+                    tkt,
+                    age_ms,
+                    ts,
+                    @mutable st.tx_buf[..]
+                ),
+            false -> 0
+        };
+        let pol_ok: bool8 = n_init >= 1200 && n_init <= 2048 && apply_policy(@mutable st.quic, pol);
+        let sent_init: bool8 = match pol_ok {
+            true -> blocks? send_dgram(@s_mut, p, @st.tx_buf[0..n_init]),
+            false -> false
+        };
+        // Immediately transmit HTTP/3 control stream (Stream 2) and request (Stream 0) in 0-RTT EARLY packets!
+        let ctrl: [u8; 3] = [0x00u8, 0x04u8, 0x00u8];
+        let n_e1: u64 = match sent_init {
+            true -> |qsess|::send_0rtt_stream_packet(@mutable st.quic, 2, @ctrl[..], false, ts +| 1, @mutable st.tx_buf[..]),
+            false -> 0
+        };
+        let sent_e1: bool8 = match n_e1 > 0 && n_e1 <= 2048 {
+            true -> blocks? send_dgram(@s_mut, p, @st.tx_buf[0..n_e1]),
+            false -> false
+        };
+        let n_e2: u64 = match sent_e1 {
+            true -> |qsess|::send_0rtt_stream_packet(@mutable st.quic, 0, @st.wire_buf[0..req_len], true, ts +| 2, @mutable st.tx_buf[..]),
+            false -> 0
+        };
+        let sent_e2: bool8 = match n_e2 > 0 && n_e2 <= 2048 {
+            true -> blocks? send_dgram(@s_mut, p, @st.tx_buf[0..n_e2]),
+            false -> false
+        };
+        st.last_ts = ts +| 2;
+        let hs_out: u8 = match {
+            !nb_ok -> CONNECT_FAILED,
+            !pol_ok -> TLS_FAILED,
+            !sent_init || !sent_e1 || !sent_e2 -> IO_FAILED,
+            _ -> blocks? drive_handshake(@s_mut, p, st, w.deadline, 64)
+        };
+        let resp: Response = match hs_out == OK {
+            true -> blocks? await_stream_response(@s_mut, p, st, 0, is_head, out_body, w.deadline, 64),
+            false -> build_response(hs_out, 0u16, 0, 0, @st.quic)
+        };
+        transition resp.outcome == OK {
+            true -> finish_0rtt(st, s_mut, p, resp),
+            false -> blocks? fail_0rtt(s_mut, resp)
+        }
+    }
+
+    machine finish_0rtt(
+        st: @mutable SessionState,
+        sock: |net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        resp: Response
+    ) -> Opened0Rtt
+        ensures result.response.length == resp.length
+    {
+        st.active = true;
+        st.control_sent = true;
+        st.next_stream_id = 4;
+        st.request_count = 1;
+        Opened0Rtt {
+            response: resp,
+            handle: DatagramHandle::Open { socket: sock, peer: p }
+        }
+    }
+
+    machine fail_0rtt(
+        sock: |net|::DatagramSocket,
+        resp: Response
+    ) -> Opened0Rtt
+        ensures result.response.length == resp.length
+        blocks?
+    {
+        _ = blocks? |net|::NetworkService::close_datagram(sock);
+        Opened0Rtt { response: resp, handle: DatagramHandle::Closed }
+    }
+}
+
+// Send one HTTP/3 request over an already-open persistent pure-Omega QUIC session.
+// Enforces origin/port binding, RFC 9114 §4.2 forbidden header refusal, CWE-113 CRLF refusal,
+// and caller response buffer limits, then retires the completed stream slot so the connection
+// can execute sequential streams `0, 4, 8, 12, 16, 20, ...` without hitting `MAX_STREAMS`.
+public machine send(
+    state: @mutable SessionState,
+    handle: @DatagramHandle,
+    method: @[u8],
+    url_text: @[u8],
+    extra_headers: @[u8],
+    body: @[u8],
+    response_body: @mutable [u8],
+    win: Window
+) -> Response
+    ensures result.length <= response_body.length
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    transition handle {
+        DatagramHandle::Closed -> Response { outcome: REFUSED, .. },
+        DatagramHandle::Open { socket, peer } -> blocks? dispatch_send(state, socket, peer, method, url_text, extra_headers, body, response_body, win)
+    }
+
+    machine dispatch_send(
+        st: @mutable SessionState,
+        sock: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        meth: @[u8],
+        raw_url: @[u8],
+        xhdr: @[u8],
+        req_body: @[u8],
+        out_body: @mutable [u8],
+        w: Window
+    ) -> Response
+        ensures result.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let hlen_ok: bool8 = st.active && st.control_sent && st.quic.state == |qsess|::STATE_ESTABLISHED && st.host_len > 0 && st.host_len <= 120
+            && req_body.length <= MAX_REQUEST_BODY && valid_extra_headers(xhdr) && w.deadline > 0;
+        let orig_ok: bool8 = match hlen_ok {
+            true -> prepare_and_check_origin(raw_url, @st.host [0..st.host_len], st.port, p.port, @mutable st.target),
+            false -> false
+        };
+        transition !(hlen_ok && orig_ok) || st.host_len == 0 || st.host_len > 120 || st.target.authority_length == 0 || st.target.authority_length > 259
+                || st.target.path_length == 0 || st.target.path_length > 4096 {
+            true -> build_response(REFUSED, 0u16, 0, st.next_stream_id, @st.quic),
+            false -> blocks? encode_and_run(st, sock, p, meth, xhdr, req_body, out_body, w)
+        }
+    }
+
+    machine encode_and_run(
+        st: @mutable SessionState,
+        sock: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        meth: @[u8],
+        xhdr: @[u8],
+        req_body: @[u8],
+        out_body: @mutable [u8],
+        w: Window
+    ) -> Response
+        requires st.host_len > 0 && st.host_len <= 120 && st.target.authority_length > 0 && st.target.authority_length <= 259
+        requires st.target.path_length > 0 && st.target.path_length <= 4096
+        ensures result.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let req_len: u64 = |h3c|::encode_request(
+            @mutable st.wire_buf[..],
+            meth,
+            @st.target.authority[0..st.target.authority_length],
+            @st.target.path[0..st.target.path_length],
+            xhdr,
+            req_body
+        );
+        let sid: u64 = st.next_stream_id;
+        let is_head: bool8 = |slice|::bytes_equal(meth, "HEAD");
+        transition req_len == 0 || req_len > 2048 {
+            true -> build_response(REFUSED, 0u16, 0, sid, @st.quic),
+            false -> blocks? run_stream(st, sock, p, sid, req_len, is_head, out_body, w)
+        }
+    }
+
+    machine run_stream(
+        st: @mutable SessionState,
+        sock: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        sid: u64,
+        req_len: u64,
+        is_head: bool8,
+        out_body: @mutable [u8],
+        w: Window
+    ) -> Response
+        requires req_len > 0 && req_len <= 2048
+        ensures result.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let sent_ok: bool8 = blocks? transmit_stream_1rtt(sock, p, st, sid, req_len, 0, 4);
+        let resp: Response = match sent_ok {
+            true -> blocks? await_stream_response(sock, p, st, sid, is_head, out_body, w.deadline, 64),
+            false -> build_response(IO_FAILED, 0u16, 0, sid, @st.quic)
+        };
+        match resp.outcome == OK {
+            true -> {
+                st.next_stream_id = sid +| 4;
+                st.request_count = st.request_count +| 1;
+            },
+            false -> {}
+        };
+        resp
+    }
+}
+
+// Poll briefly for a post-handshake TLS 1.3 `NewSessionTicket` frame on an open session.
+public machine poll_ticket(
+    state: @mutable SessionState,
+    handle: @DatagramHandle,
+    wait_ms: u32
+) -> bool8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let dl: u64 = now_ms() +| (wait_ms as u64);
+    transition handle {
+        DatagramHandle::Closed -> false,
+        DatagramHandle::Open { socket, peer } -> blocks? wait_loop(state, socket, peer, dl, 16)
+    }
+
+    machine wait_loop(
+        st: @mutable SessionState,
+        sock: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        dl: u64,
+        fuel: u64
+    ) -> bool8
+        requires fuel <= 16
+        terminates by fuel
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        transition {
+            st.quic.has_ticket == 1u8 -> true,
+            !st.active || st.quic.state != |qsess|::STATE_ESTABLISHED || fuel == 0 -> false,
+            _ -> blocks? step_tkt(st, sock, p, dl, fuel)
+        }
+    }
+
+    machine step_tkt(
+        st: @mutable SessionState,
+        sock: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        dl: u64,
+        rem: u64
+    ) -> bool8
+        requires rem > 0 && rem <= 16
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let rec: RecvDatagram = blocks? recv_dgram_bounded(sock, p, dl, @mutable st.rx_buf, 16);
+        let ts: u64 = next_ts(st.last_ts);
+        st.last_ts = ts;
+        let feed: |qsess|::StepOutcome = match rec.outcome == OK && rec.length > 0 && rec.length <= 2048 {
+            true -> |qsess|::client_feed_datagram(@mutable st.quic, @st.rx_buf[0..rec.length], ts, @mutable st.tx_buf[..]),
+            false -> |qsess|::StepOutcome { .. }
+        };
+        match rec.outcome == OK && feed.ok {
+            true -> {
+                _ = blocks? flush_ack_if_needed(sock, p, @mutable st.quic, @mutable st.tx_buf, ts +| 1);
+            },
+            false -> {}
+        };
+        transition rec.outcome != OK || !feed.ok {
+            true -> st.quic.has_ticket == 1u8,
+            false -> blocks? wait_loop(st, sock, p, dl, rem - 1)
+        }
+    }
+}
+
+public machine has_ticket(
+    state: @SessionState
+) -> bool8
+    reaches none
+{
+    state.quic.has_ticket == 1u8 && state.quic.received_ticket.valid
+}
+
+public machine take_ticket(
+    state: @SessionState
+) -> ResumptionTicket
+    reaches none
+{
+    state.quic.received_ticket
+}
+
+// Gracefully transmit QUIC `CONNECTION_CLOSE` (error 0) and close the underlying linear UDP socket.
+public machine close(
+    state: @mutable SessionState,
+    handle: DatagramHandle
+)
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    state.active = false;
+    transition move handle {
+        DatagramHandle::Closed -> {},
+        DatagramHandle::Open { socket, peer } -> blocks? send_close_and_drop(state, socket, peer)
+    }
+
+    machine send_close_and_drop(
+        st: @mutable SessionState,
+        sock: |net|::DatagramSocket,
+        p: |net|::EndpointAddress
+    )
+        blocks?
+        reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+    {
+        let ts: u64 = next_ts(st.last_ts);
+        st.last_ts = ts;
+        let n_close: u64 = match st.quic.state == |qsess|::STATE_ESTABLISHED {
+            true -> |qsess|::send_connection_close(@mutable st.quic, 0, ts, @mutable st.tx_buf[..]),
+            false -> 0
+        };
+        match n_close > 0 && n_close <= 2048 {
+            true -> {
+                _ = blocks? send_dgram(@sock, p, @st.tx_buf[0..n_close]);
+            },
+            false -> {}
+        };
+        _ = blocks? |net|::NetworkService::close_datagram(sock);
+    }
+}
+
+// Single-shot pure-Omega HTTP/3 request convenience machine (open -> send -> close).
+// Uses caller-owned `state` so stack footprint stays small even under `ulimit -s 3072`.
+public machine request(
+    state: @mutable SessionState,
+    url_text: @[u8],
+    peer: |net|::EndpointAddress,
+    allowed: @[u8],
+    allowed_port: u16,
+    method: @[u8],
+    extra_headers: @[u8],
+    body: @[u8],
+    policy: @SecurityPolicy,
+    win: Window,
+    response_body: @mutable [u8]
+) -> Response
+    ensures result.length <= response_body.length
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let opened: Opened = blocks? open(state, url_text, peer, allowed, allowed_port, policy, win);
+    transition move opened {
+        Opened { outcome, quic_error, handle } ->
+            blocks? finish_single(state, outcome, quic_error, handle, method, url_text, extra_headers, body, response_body, win)
+    }
+
+    machine finish_single(
+        st: @mutable SessionState,
+        open_out: u8,
+        open_qerr: u8,
+        h: DatagramHandle,
+        meth: @[u8],
+        raw_url: @[u8],
+        xhdr: @[u8],
+        req_body: @[u8],
+        out_body: @mutable [u8],
+        w: Window
+    ) -> Response
+        ensures result.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let resp: Response = match open_out == OK {
+            true -> blocks? send(st, @h, meth, raw_url, xhdr, req_body, out_body, w),
+            false -> Response { outcome: open_out, quic_error: open_qerr, .. }
+        };
+        blocks? close(st, h);
+        resp
+    }
+}

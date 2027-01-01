@@ -1,0 +1,909 @@
+// Pure, formally verified RFC 9114 + RFC 9204 HTTP/3 Client Wire Codec (`reaches none`):
+//   - Encodes full-method HTTP/3 requests (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS)
+//     as RFC 9114 HEADERS (+ optional DATA) frames with static QPACK (RIC=0, DeltaBase=0)
+//   - Enforces RFC 9114 §4.2 forbidden connection-specific header refusal (connection,
+//     keep-alive, proxy-connection, transfer-encoding, upgrade, host, content-length,
+//     pseudo-headers) and CWE-113 CRLF/NUL/CTL injection refusal; canonicalizes names to lowercase
+//   - Decodes complete HTTP/3 response streams (skipping 1xx interim HEADERS and RFC 9114 §7.2.8
+//     reserved/grease extension frames, refusing HTTP/2-reserved and control-only frames on
+//     request streams, enforcing HEAD/204/205/304 zero-body rules and Content-Length exact match)
+use frame.omg as h3f;
+use write.omg as h3w;
+use qpack.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 0;
+public const INVALID: u8 = 1;
+public const LIMIT: u8 = 2;
+public const MORE: u8 = 3;
+
+public const MAX_RESPONSE_FRAMES: u64 = 256;
+public const MAX_EXTRA_HEADERS: u64 = 32;
+
+public data DecodedResponse [copy] {
+    status: u8;
+    status_code: u16;
+    declared_length: bool8;
+    content_length: u64;
+    body_length: u64;
+    interim_count: u64;
+    header_count: u64;
+}
+
+machine ascii_lower(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition ch >= 65u8 && ch <= 90u8 {
+        true -> ch + 32u8,
+        false -> ch
+    }
+}
+
+machine is_tchar(
+    b: u8
+) -> bool8
+    reaches none
+{
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 33u8 || b == 35u8
+        || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 || b == 42u8 || b == 43u8 || b == 94u8 || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+machine has_ctl_or_space(
+    bytes: @[u8],
+    allow_space: bool8
+) -> bool8
+    reaches none
+{
+    walk(bytes, allow_space, 0)
+
+    machine walk(
+        src: @[u8],
+        sp: bool8,
+        i: u64
+    ) -> bool8
+        requires i <= src.length
+        terminates by src.length - i
+    {
+        let bad: bool8 = match i < src.length {
+            false -> false,
+            true -> {
+                let c: u8 = src[i];
+                let min_ok: u8 = match sp {
+                    true -> 32u8,
+                    false -> 33u8
+                };
+                (c < min_ok && !(sp && c == 9u8)) || c == 127u8
+            }
+        };
+        transition {
+            i == src.length -> false,
+            bad -> true,
+            _ -> walk(src, sp, i + 1)
+        }
+    }
+}
+
+machine valid_method_token(
+    method: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(method, "GET") || |slice|::bytes_equal(method, "HEAD") || |slice|::bytes_equal(method, "POST") || |slice|::bytes_equal(method, "PUT")
+        || |slice|::bytes_equal(method, "PATCH") || |slice|::bytes_equal(method, "DELETE") || |slice|::bytes_equal(method, "OPTIONS")
+}
+
+machine eq_lower(
+    a: @[u8],
+    lower_lit: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length != lower_lit.length {
+        true -> false,
+        false -> walk(a, lower_lit, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        lit: @[u8],
+        i: u64
+    ) -> bool8
+        requires src.length == lit.length && i <= src.length
+        terminates by src.length - i
+    {
+        let diff: bool8 = i < src.length && ascii_lower(src[i]) != lit[i];
+        transition {
+            i == src.length -> true,
+            diff -> false,
+            _ -> walk(src, lit, i + 1)
+        }
+    }
+}
+
+machine forbidden_h3_header_name(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    name.length == 0 || name[0] == 58u8 || eq_lower(name, "connection") || eq_lower(name, "keep-alive") || eq_lower(name, "proxy-connection")
+        || eq_lower(name, "transfer-encoding") || eq_lower(name, "upgrade") || eq_lower(name, "host") || eq_lower(name, "content-length") || eq_lower(
+        name,
+        "te"
+    )
+}
+
+// RFC 7541 / RFC 9204 prefix integer encoder into `out[pos..]`. Returns new position or 0 on overflow.
+machine write_prefixed_int(
+    out: @mutable [u8],
+    pos: u64,
+    first_mask: u8,
+    prefix_bits: u8,
+    value: u64
+) -> u64
+    requires pos <= out.length && (prefix_bits == 3u8 || prefix_bits == 4u8 || prefix_bits == 7u8)
+    ensures result == 0 || (result > pos && result <= out.length)
+    reaches none
+{
+    let max_pref: u64 = match prefix_bits {
+        3u8 -> 7,
+        4u8 -> 15,
+        _ -> 127
+    };
+    transition {
+        pos >= out.length -> 0,
+        value < max_pref -> write_short(out, pos, first_mask, value),
+        _ -> write_long(out, pos, first_mask, max_pref, value - max_pref)
+    }
+
+    machine write_short(
+        dst: @mutable [u8],
+        p: u64,
+        mask: u8,
+        v: u64
+    ) -> u64
+        requires p < dst.length && v < 128
+        ensures result == p + 1 && result <= dst.length
+    {
+        dst[p] = mask | (v as u8);
+        p + 1
+    }
+
+    machine write_long(
+        dst: @mutable [u8],
+        p: u64,
+        mask: u8,
+        max_p: u64,
+        rem: u64
+    ) -> u64
+        requires p < dst.length && max_p <= 127
+        ensures result == 0 || (result > p && result <= dst.length)
+    {
+        dst[p] = mask | (max_p as u8);
+        write_cont(dst, p + 1, rem, 10)
+    }
+
+    machine write_cont(
+        dst: @mutable [u8],
+        p: u64,
+        rem: u64,
+        budget: u64
+    ) -> u64
+        requires p <= dst.length
+        ensures result == 0 || (result >= p && result <= dst.length)
+        terminates by budget
+    {
+        let can_step: bool8 = p < dst.length && budget > 0;
+        let is_last: bool8 = can_step && rem < 128;
+        match can_step {
+            true -> {
+                dst[p] = match is_last {
+                    true -> rem as u8,
+                    false -> ((rem & 127) as u8) | 128u8
+                };
+            },
+            false -> {}
+        };
+        transition {
+            !can_step -> 0,
+            is_last -> p + 1,
+            _ -> write_cont(dst, p + 1, rem >> 7, budget - 1)
+        }
+    }
+}
+
+machine write_qpack_string(
+    out: @mutable [u8],
+    pos: u64,
+    first_mask: u8,
+    prefix_bits: u8,
+    src: @[u8],
+    lowercase: bool8
+) -> u64
+    requires pos <= out.length && (prefix_bits == 3u8 || prefix_bits == 7u8)
+    ensures result == 0 || (result > pos && result <= out.length)
+    reaches none
+{
+    let after_len: u64 = write_prefixed_int(out, pos, first_mask, prefix_bits, src.length);
+    let fits: bool8 = after_len > 0 && src.length <= out.length - after_len;
+    transition !fits {
+        true -> 0,
+        false -> copy_bytes(out, after_len, src, lowercase, 0)
+    }
+
+    machine copy_bytes(
+        dst: @mutable [u8],
+        base: u64,
+        s: @[u8],
+        low: bool8,
+        i: u64
+    ) -> u64
+        requires base <= dst.length && s.length <= dst.length - base && i <= s.length
+        ensures result == base + s.length && result <= dst.length
+        terminates by s.length - i
+    {
+        match i < s.length {
+            true -> {
+                let c: u8 = s[i];
+                dst[base + i] = match low {
+                    true -> ascii_lower(c),
+                    false -> c
+                };
+            },
+            false -> {}
+        };
+        transition i == s.length {
+            true -> base + s.length,
+            false -> copy_bytes(dst, base, s, low, i + 1)
+        }
+    }
+}
+
+machine write_static_name_literal(
+    out: @mutable [u8],
+    pos: u64,
+    static_idx: u64,
+    value: @[u8]
+) -> u64
+    requires pos <= out.length && static_idx <= 98
+    ensures result == 0 || (result > pos && result <= out.length)
+    reaches none
+{
+    // RFC 9204 §4.5.4: Literal Field Line With Name Reference (T=1 static: 0101_xxxx)
+    let p1: u64 = write_prefixed_int(out, pos, 0x50u8, 4u8, static_idx);
+    transition p1 == 0 {
+        true -> 0,
+        false -> write_qpack_string(out, p1, 0x00u8, 7u8, value, false)
+    }
+}
+
+machine write_dec_ascii(
+    buf: @mutable [u8; 20],
+    value: u64
+) -> u64
+    ensures result < 20
+    reaches none
+{
+    enc(buf, value, 20)
+
+    machine enc(
+        d: @mutable [u8; 20],
+        v: u64,
+        end: u64
+    ) -> u64
+        requires end >= 1 && end <= 20
+        ensures result < 20
+        terminates by end
+    {
+        d[end - 1] = (48 + v % 10) as u8;
+        transition v < 10 || end == 1 {
+            true -> end - 1,
+            false -> enc(d, v / 10, end - 1)
+        }
+    }
+}
+
+data ExtraLineResult [copy] {
+    ok: bool8;
+    next_pos: u64;
+    next_cursor: u64;
+}
+
+machine encode_extra_headers(
+    out: @mutable [u8],
+    pos: u64,
+    extra: @[u8],
+    cursor: u64,
+    remaining: u64
+) -> u64
+    requires pos <= out.length && cursor <= extra.length && remaining <= MAX_EXTRA_HEADERS
+    ensures result == 0 || (result >= pos && result <= out.length)
+    terminates by remaining
+    reaches none
+{
+    let step_res: ExtraLineResult = match cursor < extra.length && remaining > 0 {
+        true -> parse_line(out, pos, extra, cursor),
+        false -> ExtraLineResult { .. }
+    };
+    transition {
+        cursor == extra.length -> pos,
+        remaining == 0 || !step_res.ok -> 0,
+        _ -> encode_extra_headers(out, step_res.next_pos, extra, step_res.next_cursor, remaining - 1)
+    }
+
+    machine find_crlf(
+        src: @[u8],
+        i: u64
+    ) -> u64
+        requires i <= src.length
+        ensures result <= src.length
+        terminates by src.length - i
+    {
+        let has_two: bool8 = i < src.length && src.length - i >= 2;
+        let hit: bool8 = has_two && src[i] == 13u8 && src[i + 1] == 10u8;
+        transition {
+            !has_two -> src.length,
+            hit -> i,
+            _ -> find_crlf(src, i + 1)
+        }
+    }
+
+    machine find_colon(
+        src: @[u8],
+        i: u64,
+        end: u64
+    ) -> u64
+        requires i <= end && end <= src.length
+        ensures result >= i && result <= end
+        terminates by end - i
+    {
+        let hit: bool8 = i < end && src[i] == 58u8;
+        transition {
+            i == end -> end,
+            hit -> i,
+            _ -> find_colon(src, i + 1, end)
+        }
+    }
+
+    machine all_tchar(
+        src: @[u8],
+        i: u64
+    ) -> bool8
+        requires i <= src.length
+        terminates by src.length - i
+    {
+        let bad: bool8 = i < src.length && !is_tchar(src[i]);
+        transition {
+            i == src.length -> true,
+            bad -> false,
+            _ -> all_tchar(src, i + 1)
+        }
+    }
+
+    machine skip_ows(
+        src: @[u8],
+        i: u64,
+        end: u64
+    ) -> u64
+        requires i <= end && end <= src.length
+        ensures result >= i && result <= end
+        terminates by end - i
+    {
+        let ws: bool8 = i < end && (src[i] == 32u8 || src[i] == 9u8);
+        transition !ws {
+            true -> i,
+            false -> skip_ows(src, i + 1, end)
+        }
+    }
+
+    machine parse_line(
+        dst: @mutable [u8],
+        p: u64,
+        src: @[u8],
+        cur: u64
+    ) -> ExtraLineResult
+        requires p <= dst.length && cur < src.length
+        ensures !result.ok || (result.next_pos >= p && result.next_pos <= dst.length && result.next_cursor <= src.length)
+    {
+        let eol: u64 = find_crlf(src, cur);
+        let has_crlf: bool8 = eol < src.length && src.length - eol >= 2 && eol > cur;
+        let colon: u64 = match has_crlf {
+            true -> find_colon(src, cur, eol),
+            false -> cur
+        };
+        let has_colon: bool8 = has_crlf && colon > cur && colon < eol;
+        let name_ok: bool8 = has_colon && all_tchar(@src[cur..colon], 0) && !forbidden_h3_header_name(@src[cur..colon]);
+        let val_start: u64 = match name_ok && colon < eol {
+            true -> skip_ows(src, colon + 1, eol),
+            false -> eol
+        };
+        let val_ok: bool8 = name_ok && !has_ctl_or_space(@src[val_start..eol], true);
+        // RFC 9204 §4.5.6: Literal Field Line With Literal Name (0010_0xxx, 3-bit name len)
+        let p1: u64 = match val_ok {
+            true -> write_qpack_string(dst, p, 0x20u8, 3u8, @src[cur..colon], true),
+            false -> 0
+        };
+        let p2: u64 = match p1 > 0 {
+            true -> write_qpack_string(dst, p1, 0x00u8, 7u8, @src[val_start..eol], false),
+            false -> 0
+        };
+        transition p2 == 0 || !has_crlf {
+            true -> ExtraLineResult { .. },
+            false -> ExtraLineResult { ok: true, next_pos: p2, next_cursor: eol + 2 }
+        }
+    }
+}
+
+// Encode a complete RFC 9114 HTTP/3 request stream (`HEADERS` frame + optional `DATA` frame)
+// using static QPACK (RIC=0, DeltaBase=0) into `output`.
+// Returns total encoded byte length, or 0 on refusal (invalid method, forbidden header,
+// CRLF/CTL injection, HEAD with body, or insufficient output capacity).
+public machine encode_request(
+    output: @mutable [u8],
+    method: @[u8],
+    authority: @[u8],
+    path: @[u8],
+    extra_headers: @[u8],
+    body: @[u8]
+) -> u64
+    ensures result <= output.length
+    ensures result == 0 || (method.length > 0 && authority.length > 0 && path.length > 0)
+    reaches none
+{
+    let is_head: bool8 = |slice|::bytes_equal(method, "HEAD");
+    let valid: bool8 = valid_method_token(method) && !(is_head && body.length > 0) && authority.length <= 259 && !has_ctl_or_space(authority, false)
+        && path.length <= 4096 && !has_ctl_or_space(path, false) && extra_headers.length <= 2048;
+    transition method.length == 0 || authority.length == 0 || path.length == 0 || !valid {
+        true -> 0,
+        false -> build_frames(output, method, authority, path, extra_headers, body)
+    }
+
+    machine build_frames(
+        dst: @mutable [u8],
+        meth: @[u8],
+        auth: @[u8],
+        p: @[u8],
+        xhdr: @[u8],
+        b: @[u8]
+    ) -> u64
+        requires meth.length > 0 && auth.length > 0 && p.length > 0
+        ensures result <= dst.length
+    {
+        mutable hdr_payload: [u8; 4096];
+        // QPACK Field Section Prefix: Required Insert Count = 0, Delta Base = 0
+        hdr_payload[0] = 0u8;
+        hdr_payload[1] = 0u8;
+        let p_meth: u64 = match {
+            |slice|::bytes_equal(meth, "DELETE") -> {
+                hdr_payload[2] = 0xd0u8;
+                3
+            },
+            |slice|::bytes_equal(meth, "GET") -> {
+                hdr_payload[2] = 0xd1u8;
+                3
+            },
+            |slice|::bytes_equal(meth, "HEAD") -> {
+                hdr_payload[2] = 0xd2u8;
+                3
+            },
+            |slice|::bytes_equal(meth, "OPTIONS") -> {
+                hdr_payload[2] = 0xd3u8;
+                3
+            },
+            |slice|::bytes_equal(meth, "POST") -> {
+                hdr_payload[2] = 0xd4u8;
+                3
+            },
+            |slice|::bytes_equal(meth, "PUT") -> {
+                hdr_payload[2] = 0xd5u8;
+                3
+            },
+            _ -> write_static_name_literal(@mutable hdr_payload[..], 2, 15, meth)
+        };
+        // :scheme = https (static index 23 -> 0xc0 | 23 = 0xd7)
+        let p_scheme: u64 = match p_meth > 0 && p_meth < 4096 {
+            true -> {
+                hdr_payload[p_meth] = 0xd7u8;
+                p_meth + 1
+            },
+            false -> 0
+        };
+        // :authority (static index 0)
+        let p_auth: u64 = match p_scheme > 0 {
+            true -> write_static_name_literal(@mutable hdr_payload[..], p_scheme, 0, auth),
+            false -> 0
+        };
+        // :path (static index 1)
+        let p_path: u64 = match p_auth > 0 {
+            true -> write_static_name_literal(@mutable hdr_payload[..], p_auth, 1, p),
+            false -> 0
+        };
+        // content-length (static index 4) when request has a body
+        let p_cl: u64 = match {
+            p_path == 0 -> 0,
+            b.length == 0 -> p_path,
+            _ -> {
+                mutable dec_buf: [u8; 20];
+                let dstart: u64 = write_dec_ascii(@mutable dec_buf, b.length);
+                write_static_name_literal(@mutable hdr_payload[..], p_path, 4, @dec_buf[dstart..20])
+            }
+        };
+        let p_end: u64 = match p_cl > 0 {
+            true -> encode_extra_headers(@mutable hdr_payload[..], p_cl, xhdr, 0, MAX_EXTRA_HEADERS),
+            false -> 0
+        };
+        let hframe_len: u64 = match p_end > 2 && p_end <= 4096 {
+            true -> |h3w|::frame(dst, |h3f|::HEADERS, @hdr_payload[0..p_end]),
+            false -> 0
+        };
+        let total: u64 = match {
+            hframe_len == 0 || hframe_len > dst.length -> 0,
+            b.length == 0 -> hframe_len,
+            _ -> {
+                let dlen: u64 = |h3w|::frame(@mutable dst[hframe_len..], |h3f|::DATA, b);
+                match dlen > 0 && dlen <= dst.length - hframe_len {
+                    true -> hframe_len + dlen,
+                    false -> 0
+                }
+            }
+        };
+        total
+    }
+}
+
+machine parse_decimal_u64(
+    src: @[u8]
+) -> u64
+    reaches none
+{
+    transition src.length == 0 || src.length > 15 {
+        true -> 0xffffffffffffffffu64,
+        false -> walk(src, 0, 0)
+    }
+
+    machine walk(
+        s: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= s.length && s.length <= 15
+        terminates by s.length - i
+    {
+        let b: u8 = match i < s.length {
+            true -> s[i],
+            false -> 48u8
+        };
+        let bad: bool8 = i < s.length && (b < 48u8 || b > 57u8);
+        transition {
+            i == s.length -> acc,
+            bad -> 0xffffffffffffffffu64,
+            _ -> walk(s, i + 1, acc *| 10 +| ((b - 48u8) as u64))
+        }
+    }
+}
+
+data HeaderScan [copy] {
+    ok: bool8;
+    status_code: u16;
+    declared_length: bool8;
+    content_length: u64;
+    header_count: u64;
+}
+
+machine scan_response_headers(
+    block: @|qpack|::Block
+) -> HeaderScan
+    reaches none
+{
+    let cnt: u64 = match block.count <= 128 {
+        true -> block.count,
+        false -> 128
+    };
+    walk(block, cnt, 0, 0u16, false, 0)
+
+    machine walk(
+        b: @|qpack|::Block,
+        cnt: u64,
+        i: u64,
+        status: u16,
+        has_cl: bool8,
+        cl_val: u64
+    ) -> HeaderScan
+        requires cnt <= 128 && i <= cnt
+        terminates by cnt - i
+    {
+        let next_hs: HeaderScan = match i < cnt {
+            true -> step(b, cnt, i, status, has_cl, cl_val),
+            false -> HeaderScan { .. }
+        };
+        transition {
+            i == cnt ->
+                HeaderScan {
+                    ok: status >= 100u16 && status <= 599u16,
+                    status_code: status,
+                    declared_length: has_cl,
+                    content_length: cl_val,
+                    header_count: cnt
+                },
+            !next_hs.ok -> HeaderScan { .. },
+            _ -> walk(b, cnt, i + 1, next_hs.status_code, next_hs.declared_length, next_hs.content_length)
+        }
+    }
+
+    machine step(
+        b: @|qpack|::Block,
+        cnt: u64,
+        i: u64,
+        status: u16,
+        has_cl: bool8,
+        cl_val: u64
+    ) -> HeaderScan
+        requires cnt <= 128 && i < cnt
+    {
+        let f: |qpack|::Field = b.fields[i];
+        let valid_span: bool8 = f.start < f.middle && f.middle <= f.end && f.end <= 16384 && f.end <= b.size;
+        let is_status: bool8 = valid_span && |slice|::bytes_equal(@b.bytes[f.start..f.middle], ":status");
+        let is_cl: bool8 = valid_span && |slice|::bytes_equal(@b.bytes[f.start..f.middle], "content-length");
+        let parsed_st: u64 = match is_status {
+            true -> parse_decimal_u64(@b.bytes[f.middle..f.end]),
+            false -> 0
+        };
+        let status_ok: bool8 = !is_status || (status == 0u16 && (f.end - f.middle) == 3 && parsed_st >= 100 && parsed_st <= 599);
+        let next_st: u16 = match is_status && status_ok {
+            true -> parsed_st as u16,
+            false -> status
+        };
+        let parsed_cl: u64 = match is_cl {
+            true -> parse_decimal_u64(@b.bytes[f.middle..f.end]),
+            false -> 0
+        };
+        let cl_ok: bool8 = !is_cl || (parsed_cl != 0xffffffffffffffffu64 && (!has_cl || cl_val == parsed_cl));
+        let next_has_cl: bool8 = has_cl || is_cl;
+        let next_cl: u64 = match is_cl && cl_ok {
+            true -> parsed_cl,
+            false -> cl_val
+        };
+        transition !(valid_span && status_ok && cl_ok) {
+            true -> HeaderScan { .. },
+            false -> HeaderScan {
+                    ok: true,
+                    status_code: next_st,
+                    declared_length: next_has_cl,
+                    content_length: next_cl,
+                    header_count: cnt
+                }
+        }
+    }
+}
+
+// Decode a complete RFC 9114 HTTP/3 response stream (`HEADERS` + optional `DATA` + optional
+// trailing `HEADERS`, skipping 1xx interim responses and unknown/grease extension frames).
+// Enforces HEAD/204/205/304 bodyless rules, Content-Length exact match, and caller buffer limits.
+public machine decode_response(
+    stream_bytes: @[u8],
+    is_head_request: bool8,
+    body_out: @mutable [u8]
+) -> DecodedResponse
+    ensures result.body_length <= body_out.length
+    ensures result.status != OK || (result.status_code >= 200u16 && result.status_code <= 599u16)
+    ensures result.status != OK || !is_head_request || result.body_length == 0
+    reaches none
+{
+    mutable st: DecodedResponse;
+    st.status = MORE;
+    let final_st: DecodedResponse = walk(stream_bytes, 0, is_head_request, body_out, false, false, st, 256);
+    let bad_len: bool8 = final_st.body_length > body_out.length;
+    let bad_ok: bool8 = final_st.status == OK && (final_st.status_code < 200u16 || final_st.status_code > 599u16 || (is_head_request && final_st.body_length > 0));
+    transition bad_len || bad_ok {
+        true -> DecodedResponse { status: INVALID, .. },
+        false -> final_st
+    }
+
+    machine walk(
+        src: @[u8],
+        pos: u64,
+        is_head: bool8,
+        out: @mutable [u8],
+        got_final_head: bool8,
+        got_trailers: bool8,
+        acc: DecodedResponse,
+        steps: u64
+    ) -> DecodedResponse
+        requires pos <= src.length && acc.body_length <= out.length && steps <= 256
+        requires !got_final_head || (acc.status_code >= 200u16 && acc.status_code <= 599u16)
+        requires !is_head || acc.body_length == 0
+        terminates by steps
+    {
+        let bodyless: bool8 = is_head || acc.status_code == 204u16 || acc.status_code == 205u16 || acc.status_code == 304u16;
+        let cl_ok: bool8 = bodyless || !acc.declared_length || acc.body_length == acc.content_length;
+        let fin_ok: bool8 = got_final_head && cl_ok && !(bodyless && acc.body_length > 0);
+        transition {
+            pos == src.length && fin_ok ->
+                DecodedResponse {
+                    status: OK,
+                    status_code: acc.status_code,
+                    declared_length: acc.declared_length,
+                    content_length: acc.content_length,
+                    body_length: acc.body_length,
+                    interim_count: acc.interim_count,
+                    header_count: acc.header_count
+                },
+            pos == src.length -> DecodedResponse { status: INVALID, .. },
+            steps < 5 -> DecodedResponse { status: LIMIT, .. },
+            _ -> step_frame(src, pos, is_head, out, got_final_head, got_trailers, acc, steps - 1)
+        }
+    }
+
+    machine step_frame(
+        src: @[u8],
+        pos: u64,
+        is_head: bool8,
+        out: @mutable [u8],
+        got_final_head: bool8,
+        got_trailers: bool8,
+        acc: DecodedResponse,
+        steps: u64
+    ) -> DecodedResponse
+        requires pos < src.length && acc.body_length <= out.length && steps >= 4 && steps <= 255
+        requires !got_final_head || (acc.status_code >= 200u16 && acc.status_code <= 599u16)
+        requires !is_head || acc.body_length == 0
+        terminates by steps
+    {
+        let f: |h3f|::Frame = |h3f|::read(@src[pos..], 65536);
+        let complete: bool8 = f.status in |h3f|::Status::Complete;
+        let is_limit: bool8 = f.status in |h3f|::Status::Limit;
+        let is_short: bool8 = f.status in |h3f|::Status::Short;
+        transition {
+            is_limit -> DecodedResponse { status: LIMIT, .. },
+            is_short -> DecodedResponse { status: MORE, .. },
+            !complete -> DecodedResponse { status: INVALID, .. },
+            _ -> dispatch_frame(src, pos, f, is_head, out, got_final_head, got_trailers, acc, steps - 1)
+        }
+    }
+
+    machine dispatch_frame(
+        src: @[u8],
+        pos: u64,
+        f: |h3f|::Frame,
+        is_head: bool8,
+        out: @mutable [u8],
+        got_final_head: bool8,
+        got_trailers: bool8,
+        acc: DecodedResponse,
+        steps: u64
+    ) -> DecodedResponse
+        requires pos < src.length && f.prefix <= f.extent && f.extent <= src.length - pos && acc.body_length <= out.length && steps >= 3 && steps <= 254
+        requires !got_final_head || (acc.status_code >= 200u16 && acc.status_code <= 599u16)
+        requires !is_head || acc.body_length == 0
+        terminates by steps
+    {
+        let k: u64 = f.kind;
+        let next_pos: u64 = pos + f.extent;
+        let payload: @[u8] = @src[(pos + f.prefix)..next_pos];
+        // Forbidden HTTP/2-reserved (2, 6, 8, 9) and control-only frames on request streams per RFC 9114 §7.2
+        let forbidden: bool8 = k == 2 || k == 6 || k == 8 || k == 9 || k == |h3f|::SETTINGS || k == |h3f|::GOAWAY || k == |h3f|::MAX_PUSH_ID || k == |h3f|::CANCEL_PUSH;
+        transition {
+            forbidden -> DecodedResponse { status: INVALID, .. },
+            k == |h3f|::HEADERS -> handle_headers(src, next_pos, payload, is_head, out, got_final_head, got_trailers, acc, steps - 1),
+            k == |h3f|::DATA -> handle_data(src, next_pos, payload, is_head, out, got_final_head, got_trailers, acc, steps - 1),
+            // RFC 9114 §7.2.8: unknown / grease extension frames on a request stream are skipped cleanly.
+            _ -> walk(src, next_pos, is_head, out, got_final_head, got_trailers, acc, steps - 1)
+        }
+    }
+
+    machine handle_headers(
+        src: @[u8],
+        next_pos: u64,
+        payload: @[u8],
+        is_head: bool8,
+        out: @mutable [u8],
+        got_final_head: bool8,
+        got_trailers: bool8,
+        acc: DecodedResponse,
+        steps: u64
+    ) -> DecodedResponse
+        requires next_pos <= src.length && acc.body_length <= out.length && steps >= 2 && steps <= 253
+        requires !got_final_head || (acc.status_code >= 200u16 && acc.status_code <= 599u16)
+        requires !is_head || acc.body_length == 0
+        terminates by steps
+    {
+        mutable blk: |qpack|::Block;
+        let qst: |qpack|::Status = |qpack|::decode(@mutable blk, payload);
+        let q_ok: bool8 = qst in |qpack|::Status::Complete;
+        let q_lim: bool8 = qst in |qpack|::Status::Limit;
+        let hs: HeaderScan = match q_ok && !got_final_head {
+            true -> scan_response_headers(@blk),
+            false -> HeaderScan { .. }
+        };
+        transition {
+            q_lim -> DecodedResponse { status: LIMIT, .. },
+            !q_ok -> DecodedResponse { status: INVALID, .. },
+            got_final_head && got_trailers -> DecodedResponse { status: INVALID, .. },
+            got_final_head -> walk(src, next_pos, is_head, out, true, true, acc, steps - 1),
+            _ -> apply_head(src, next_pos, hs, is_head, out, acc, steps - 1)
+        }
+    }
+
+    machine apply_head(
+        src: @[u8],
+        next_pos: u64,
+        hs: HeaderScan,
+        is_head: bool8,
+        out: @mutable [u8],
+        acc: DecodedResponse,
+        steps: u64
+    ) -> DecodedResponse
+        requires next_pos <= src.length && acc.body_length <= out.length && steps >= 1 && steps <= 252
+        requires !is_head || acc.body_length == 0
+        terminates by steps
+    {
+        let is_interim: bool8 = hs.ok && hs.status_code < 200u16;
+        let is_final: bool8 = hs.ok && hs.status_code >= 200u16 && hs.status_code <= 599u16;
+        let interim_limit: bool8 = is_interim && acc.interim_count >= 8;
+        let next_acc_interim: DecodedResponse = DecodedResponse {
+            status: MORE,
+            status_code: acc.status_code,
+            declared_length: acc.declared_length,
+            content_length: acc.content_length,
+            body_length: acc.body_length,
+            interim_count: acc.interim_count +| 1,
+            header_count: acc.header_count
+        };
+        let next_acc_final: DecodedResponse = DecodedResponse {
+            status: MORE,
+            status_code: hs.status_code,
+            declared_length: hs.declared_length,
+            content_length: hs.content_length,
+            body_length: acc.body_length,
+            interim_count: acc.interim_count,
+            header_count: hs.header_count
+        };
+        transition {
+            interim_limit -> DecodedResponse { status: LIMIT, .. },
+            is_interim -> walk(src, next_pos, is_head, out, false, false, next_acc_interim, steps - 1),
+            is_final -> walk(src, next_pos, is_head, out, true, false, next_acc_final, steps - 1),
+            _ -> DecodedResponse { status: INVALID, .. }
+        }
+    }
+
+    machine handle_data(
+        src: @[u8],
+        next_pos: u64,
+        payload: @[u8],
+        is_head: bool8,
+        out: @mutable [u8],
+        got_final_head: bool8,
+        got_trailers: bool8,
+        acc: DecodedResponse,
+        steps: u64
+    ) -> DecodedResponse
+        requires next_pos <= src.length && acc.body_length <= out.length && steps >= 2 && steps <= 253
+        requires !got_final_head || (acc.status_code >= 200u16 && acc.status_code <= 599u16)
+        requires !is_head || acc.body_length == 0
+        terminates by steps
+    {
+        let bodyless: bool8 = is_head || acc.status_code == 204u16 || acc.status_code == 205u16 || acc.status_code == 304u16;
+        let bad_state: bool8 = !got_final_head || got_trailers || (bodyless && payload.length > 0);
+        let fits: bool8 = !bad_state && payload.length <= out.length - acc.body_length;
+        let copied: bool8 = fits && (payload.length == 0 || |slice|::copy_bytes_range(payload, out, 0, acc.body_length, payload.length));
+        let next_len: u64 = match copied {
+            true -> acc.body_length + payload.length,
+            false -> acc.body_length
+        };
+        let next_acc: DecodedResponse = DecodedResponse {
+            status: MORE,
+            status_code: acc.status_code,
+            declared_length: acc.declared_length,
+            content_length: acc.content_length,
+            body_length: next_len,
+            interim_count: acc.interim_count,
+            header_count: acc.header_count
+        };
+        transition {
+            bad_state -> DecodedResponse { status: INVALID, .. },
+            !fits || !copied -> DecodedResponse { status: LIMIT, .. },
+            _ -> walk(src, next_pos, is_head, out, true, false, next_acc, steps - 1)
+        }
+    }
+}
