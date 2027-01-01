@@ -1887,6 +1887,96 @@ public machine client_commit_server_hello_pq(
     }
 }
 
+public data EeAlpnResult [copy] {
+    ok: bool8;
+    alpn_len: u64;
+}
+
+// Parse RFC 8446 §4.3.1 EncryptedExtensions and extract any RFC 7301 ALPN (0x0010)
+// selected protocol. Enforces exact extension framing, forbids duplicate or unsolicited
+// ALPN extensions, and requires the negotiated protocol to match the client's offered ALPN.
+public machine parse_encrypted_extensions_alpn(
+    msg: @[u8],
+    offered_alpn: @[u8],
+    out_alpn: @mutable [u8; 32]
+) -> EeAlpnResult
+    requires msg.length >= 4 && offered_alpn.length <= 32
+    ensures result.alpn_len <= 32
+{
+    let has_len: bool8 = msg.length >= 6;
+    let ext_total: u64 = match has_len {
+        true -> ((msg[4] as u64) << 8) | (msg[5] as u64),
+        false -> 0
+    };
+    let framed: bool8 = has_len && ext_total <= msg.length - 6 && 6 + ext_total == msg.length;
+    transition !framed {
+        true -> EeAlpnResult { ok: false, alpn_len: 0 },
+        false -> walk(msg, offered_alpn, out_alpn, 6, false, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        offered: @[u8],
+        dst: @mutable [u8; 32],
+        pos: u64,
+        seen_alpn: bool8,
+        cur_len: u64
+    ) -> EeAlpnResult
+        requires pos <= src.length && offered.length <= 32 && cur_len <= 32
+        ensures result.alpn_len <= 32
+        terminates by src.length - pos
+    {
+        let has_hdr: bool8 = pos < src.length && src.length - pos >= 4;
+        let etype: u64 = match has_hdr {
+            true -> ((src[pos] as u64) << 8) | (src[pos + 1] as u64),
+            false -> 0
+        };
+        let elen: u64 = match has_hdr {
+            true -> ((src[pos + 2] as u64) << 8) | (src[pos + 3] as u64),
+            false -> 0
+        };
+        let body_ok: bool8 = has_hdr && elen <= src.length - (pos + 4);
+        let next_pos: u64 = match body_ok {
+            true -> pos + 4 + elen,
+            false -> src.length
+        };
+        let is_alpn: bool8 = body_ok && etype == 0x0010u64;
+        let list_len: u64 = match is_alpn && elen >= 4 {
+            true -> ((src[pos + 4] as u64) << 8) | (src[pos + 5] as u64),
+            false -> 0
+        };
+        let proto_len: u64 = match is_alpn && elen >= 4 {
+            true -> src[pos + 6] as u64,
+            false -> 0
+        };
+        let alpn_valid: bool8 = is_alpn && !seen_alpn && offered.length > 0 && elen >= 4 && list_len == elen - 2 && proto_len >= 1 && proto_len <= 32
+            && proto_len + 1 == list_len && proto_len <= src.length - (pos + 7) && proto_len == offered.length && |slice|::bytes_equal(
+            @src[(pos + 7)..(pos + 7 + proto_len)],
+            offered
+        );
+        match alpn_valid {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@src[(pos + 7)..(pos + 7 + proto_len)], @mutable dst[..], 0, 0, proto_len);
+            },
+            false -> {}
+        };
+        let next_seen: bool8 = match is_alpn {
+            true -> true,
+            false -> seen_alpn
+        };
+        let next_len: u64 = match alpn_valid {
+            true -> proto_len,
+            false -> cur_len
+        };
+        let fail: bool8 = pos < src.length && (!body_ok || (is_alpn && !alpn_valid));
+        transition {
+            pos == src.length -> EeAlpnResult { ok: true, alpn_len: cur_len },
+            fail -> EeAlpnResult { ok: false, alpn_len: 0 },
+            _ -> walk(src, offered, dst, next_pos, next_seen, next_len)
+        }
+    }
+}
+
 // Process one incoming TLS record prefix from `wire_bytes`.
 // Returns EV_NEED_MORE if `wire_bytes` does not yet hold a complete TLS record.
 // Formally proves RFC 8446 / RFC 10024 client security invariants:
@@ -2475,12 +2565,27 @@ public machine client_step(
     {
         let ev: StepEvent = match {
             mtype == HS_ENCRYPTED_EXTENSIONS && c.state == STATE_WAIT_EE -> {
-                update_transcripts(c, msg);
-                c.state = match c.require_cert != 0u8 {
-                    true -> STATE_WAIT_CERT,
-                    false -> STATE_WAIT_FINISHED
+                let off_len: u64 = match c.alpn_len <= 32 {
+                    true -> c.alpn_len,
+                    false -> 0
                 };
-                StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
+                let ee: EeAlpnResult = parse_encrypted_extensions_alpn(msg, @c.alpn[0..off_len], @mutable c.negotiated_alpn);
+                match !ee.ok {
+                    true -> {
+                        c.state = STATE_FAILED;
+                        c.error = ERR_PROTOCOL;
+                        StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
+                    },
+                    false -> {
+                        c.negotiated_alpn_len = ee.alpn_len;
+                        update_transcripts(c, msg);
+                        c.state = match c.require_cert != 0u8 {
+                            true -> STATE_WAIT_CERT,
+                            false -> STATE_WAIT_FINISHED
+                        };
+                        StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
+                    }
+                }
             },
             mtype == HS_CERTIFICATE && c.state == STATE_WAIT_CERT -> {
                 update_transcripts(c, msg);
