@@ -87,6 +87,17 @@ data H3Object {
     # 13 needs_rescan: bool8;
 }
 
+data AppKeyRing [copy] {
+    # 1 ready: bool8;
+    # 2 has_prev: bool8;
+    # 3 generation: u64;
+    # 4 has_min_pn: bool8;
+    # 5 min_pn: u64;
+    # 6 prev: |decryption|::QuicKeys;
+    # 7 curr: |decryption|::QuicKeys;
+    # 8 next: |decryption|::QuicKeys;
+}
+
 data QuicConn [copy] {
     # 1 active: bool8;
     # 2 id: u64;
@@ -111,10 +122,8 @@ data QuicConn [copy] {
     # 21 init_s: |decryption|::QuicKeys;
     # 22 hs_c: |decryption|::QuicKeys;
     # 23 hs_s: |decryption|::QuicKeys;
-    # 24 app_c0: |decryption|::QuicKeys;
-    # 25 app_c1: |decryption|::QuicKeys;
-    # 26 app_s0: |decryption|::QuicKeys;
-    # 27 app_s1: |decryption|::QuicKeys;
+    # 24 app_c: AppKeyRing;
+    # 25 app_s: AppKeyRing;
     # 28 c_has_pn: [bool8; 3];
     # 29 c_max_pn: [u64; 3];
     # 30 s_has_pn: [bool8; 3];
@@ -144,6 +153,7 @@ data Summary [copy] {
     # 9 http3_events: u64;
     # 10 zero_rtt_decrypted: u64;
     # 11 retry_packets: u64;
+    # 12 key_updates: u64;
 }
 
 data Work {
@@ -1455,8 +1465,8 @@ machine try_derive_traffic_secrets(
                 },
                 false -> {}
             };
-            // 1-RTT application secrets (Phase 0 + Phase 1 pre-derived via Key Update)
-            match !work.conns[slot].app_c0.ready {
+            // 1-RTT application secrets (Gen 0 curr + Gen 1 next pre-derived; ratchets unboundedly on authenticated flips)
+            match !work.conns[slot].app_c.ready {
                 true -> {
                     let h: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientTrafficSecret0, @c.client_random[..]);
                     match h.found && h.entry_index < |keylog|::MAX_ENTRIES && h.secret_length == hlen {
@@ -1464,14 +1474,18 @@ machine try_derive_traffic_secrets(
                             mutable k0: |decryption|::QuicKeys;
                             match |decryption|::quic_derive_keys(ver, aead, hash, klen, hlen, @work.table.entries[h.entry_index].secret[..hlen], @mutable k0) {
                                 true -> {
-                                    work.conns[slot].app_c0 = k0;
+                                    mutable ring: AppKeyRing;
+                                    ring.ready = true;
+                                    ring.generation = 0;
+                                    ring.curr = k0;
                                     mutable k1: |decryption|::QuicKeys;
                                     match |decryption|::quic_rotate_keys(ver, @k0, @mutable k1) {
                                         true -> {
-                                            work.conns[slot].app_c1 = k1;
+                                            ring.next = k1;
                                         },
                                         false -> {}
                                     };
+                                    work.conns[slot].app_c = ring;
                                 },
                                 false -> {}
                             };
@@ -1481,7 +1495,7 @@ machine try_derive_traffic_secrets(
                 },
                 false -> {}
             };
-            match !work.conns[slot].app_s0.ready {
+            match !work.conns[slot].app_s.ready {
                 true -> {
                     let h: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ServerTrafficSecret0, @c.client_random[..]);
                     match h.found && h.entry_index < |keylog|::MAX_ENTRIES && h.secret_length == hlen {
@@ -1489,14 +1503,18 @@ machine try_derive_traffic_secrets(
                             mutable k0: |decryption|::QuicKeys;
                             match |decryption|::quic_derive_keys(ver, aead, hash, klen, hlen, @work.table.entries[h.entry_index].secret[..hlen], @mutable k0) {
                                 true -> {
-                                    work.conns[slot].app_s0 = k0;
+                                    mutable ring: AppKeyRing;
+                                    ring.ready = true;
+                                    ring.generation = 0;
+                                    ring.curr = k0;
                                     mutable k1: |decryption|::QuicKeys;
                                     match |decryption|::quic_rotate_keys(ver, @k0, @mutable k1) {
                                         true -> {
-                                            work.conns[slot].app_s1 = k1;
+                                            ring.next = k1;
                                         },
                                         false -> {}
                                     };
+                                    work.conns[slot].app_s = ring;
                                 },
                                 false -> {}
                             };
@@ -1574,8 +1592,8 @@ machine handle_short_packet(
 {
     try_derive_traffic_secrets(work, slot);
     let keys0: |decryption|::QuicKeys = match is_client {
-        true -> work.conns[slot].app_c0,
-        false -> work.conns[slot].app_s0
+        true -> work.conns[slot].app_c.curr,
+        false -> work.conns[slot].app_s.curr
     };
     let code: i32 = match !keys0.ready {
         true ->
@@ -1615,6 +1633,163 @@ machine handle_short_packet(
     code
 }
 
+data OpenOutcome [copy] {
+    # 1 ok: bool8;
+    # 2 generation: u64;
+    # 3 ratcheted: bool8;
+}
+
+machine try_open_with_key(
+    work: @mutable Work,
+    k: @|decryption|::QuicKeys,
+    full_pn: u64,
+    aad_len: u64,
+    ct_start: u64,
+    ct_end: u64,
+    ct_len: u64,
+    tag: @[u8; 16]
+) -> bool8
+    requires aad_len <= |decryption|::MAX_AAD && ct_start <= ct_end && ct_end <= |input|::CAPACITY && ct_len <= |decryption|::MAX_RECORD_CIPHERTEXT
+    reaches |decryption|::Decryption
+{
+    let ok: bool8 = match !k.ready || k.key_length < 16 || k.key_length > 32 {
+        true -> false,
+        false -> {
+            mutable nonce: [u8; 12];
+            |quic_prot|::packet_nonce(@k.iv, full_pn, @mutable nonce);
+            let status: i32 = |decryption|::Engine::aead_open(
+                k.aead,
+                @k.key[..k.key_length],
+                @nonce,
+                @work.aad[..aad_len],
+                @work.window.bytes[ct_start..ct_end],
+                tag,
+                @mutable work.plaintext[..ct_len]
+            );
+            status == |decryption|::OPEN_OK
+        }
+    };
+    ok
+}
+
+// RFC 9001 §6.3 / §6.5 multi-generation 1-RTT packet opening:
+//   - Same key_phase bit -> open with ring.curr.
+//   - Flipped key_phase bit -> try ring.prev first when full_pn < ring.min_pn
+//     (reordered packet from prior generation), else try ring.next first (key update),
+//     falling back to the other candidate only if AEAD authentication fails.
+//   - Never advances generation unless AEAD authentication succeeds with ring.next.
+machine open_1rtt_ring(
+    work: @mutable Work,
+    slot: u64,
+    is_client: bool8,
+    version: u32,
+    key_phase: bool8,
+    full_pn: u64,
+    aad_len: u64,
+    ct_start: u64,
+    ct_end: u64,
+    ct_len: u64,
+    tag: @[u8; 16]
+) -> OpenOutcome
+    requires slot < MAX_CONNS
+        && aad_len <= |decryption|::MAX_AAD
+        && ct_start <= ct_end
+        && ct_end <= |input|::CAPACITY
+        && ct_len <= |decryption|::MAX_RECORD_CIPHERTEXT
+    reaches |decryption|::Decryption
+{
+    mutable ring: AppKeyRing = match is_client {
+        true -> work.conns[slot].app_c,
+        false -> work.conns[slot].app_s
+    };
+    let curr_phase: bool8 = (ring.generation & 1u64) == 1u64;
+    let same_phase: bool8 = key_phase == curr_phase;
+    let try_prev_first: bool8 = !same_phase && ring.has_prev && ring.has_min_pn && full_pn < ring.min_pn;
+    let out: OpenOutcome = match {
+        same_phase ->
+            match try_open_with_key(work, @ring.curr, full_pn, aad_len, ct_start, ct_end, ct_len, tag) {
+                true -> {
+                    match !ring.has_min_pn || full_pn < ring.min_pn {
+                        true -> {
+                            ring.has_min_pn = true;
+                            ring.min_pn = full_pn;
+                            match is_client {
+                                true -> {
+                                    work.conns[slot].app_c = ring;
+                                },
+                                false -> {
+                                    work.conns[slot].app_s = ring;
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                    OpenOutcome { ok: true, generation: ring.generation, ratcheted: false }
+                },
+                false -> OpenOutcome { .. }
+            },
+        try_prev_first ->
+            match try_open_with_key(work, @ring.prev, full_pn, aad_len, ct_start, ct_end, ct_len, tag) {
+                true -> OpenOutcome { ok: true, generation: ring.generation -| 1, ratcheted: false },
+                false ->
+                    match try_open_with_key(work, @ring.next, full_pn, aad_len, ct_start, ct_end, ct_len, tag) {
+                        true -> commit_ratchet(work, slot, is_client, version, @mutable ring, full_pn),
+                        false -> OpenOutcome { .. }
+                    }
+            },
+        _ ->
+            match try_open_with_key(work, @ring.next, full_pn, aad_len, ct_start, ct_end, ct_len, tag) {
+                true -> commit_ratchet(work, slot, is_client, version, @mutable ring, full_pn),
+                false ->
+                    match ring.has_prev && try_open_with_key(work, @ring.prev, full_pn, aad_len, ct_start, ct_end, ct_len, tag) {
+                        true -> OpenOutcome { ok: true, generation: ring.generation -| 1, ratcheted: false },
+                        false -> OpenOutcome { .. }
+                    }
+            }
+    };
+    out
+
+    machine commit_ratchet(
+        work: @mutable Work,
+        slot: u64,
+        is_client: bool8,
+        version: u32,
+        ring: @mutable AppKeyRing,
+        full_pn: u64
+    ) -> OpenOutcome
+        requires slot < MAX_CONNS
+        reaches |decryption|::Decryption
+    {
+        let prev_keys: |decryption|::QuicKeys = ring.curr;
+        let new_curr: |decryption|::QuicKeys = ring.next;
+        ring.prev = prev_keys;
+        ring.curr = new_curr;
+        ring.has_prev = true;
+        ring.generation = ring.generation +| 1;
+        ring.has_min_pn = true;
+        ring.min_pn = full_pn;
+        mutable new_next: |decryption|::QuicKeys;
+        match |decryption|::quic_rotate_keys(version, @new_curr, @mutable new_next) {
+            true -> {
+                ring.next = new_next;
+            },
+            false -> {
+                ring.next = |decryption|::QuicKeys { .. };
+            }
+        };
+        match is_client {
+            true -> {
+                work.conns[slot].app_c = $ring;
+            },
+            false -> {
+                work.conns[slot].app_s = $ring;
+            }
+        };
+        work.summary.key_updates = work.summary.key_updates +| 1;
+        OpenOutcome { ok: true, generation: ring.generation, ratcheted: true }
+    }
+}
+
 machine decrypt_and_walk(
     work: @mutable Work,
     slot: u64,
@@ -1647,123 +1822,121 @@ machine decrypt_and_walk(
             match !unmasked.valid {
                 true -> 19,
                 false -> {
-                    // Select Key Phase 1 keys for 1-RTT short headers when key_phase bit is set.
-                    let active_keys: |decryption|::QuicKeys = match is_short && unmasked.key_phase {
-                        true ->
-                            match is_client {
-                                true -> work.conns[slot].app_c1,
-                                false -> work.conns[slot].app_s1
-                            },
-                        false -> $base_keys
+                    let has_prev: bool8 = match is_client {
+                        true -> work.conns[slot].c_has_pn[space],
+                        false -> work.conns[slot].s_has_pn[space]
                     };
-                    match !active_keys.ready || active_keys.key_length < 16 || active_keys.key_length > 32 {
-                        true -> 19,
+                    let prev_max: u64 = match is_client {
+                        true -> work.conns[slot].c_max_pn[space],
+                        false -> work.conns[slot].s_max_pn[space]
+                    };
+                    let safe_prev: u64 = match prev_max <= |quic_prot|::MAX_PACKET_NUMBER {
+                        true -> prev_max,
+                        false -> |quic_prot|::MAX_PACKET_NUMBER
+                    };
+                    let full_pn: u64 = |quic_prot|::decode_packet_number(safe_prev, has_prev, unmasked.truncated_pn, unmasked.pn_length);
+                    let ct_start: u64 = pkt_start + unmasked.ciphertext_offset;
+                    let ct_end: u64 = pkt_start + unmasked.tag_offset;
+                    let tag_start: u64 = ct_end;
+                    let ct_len: u64 = unmasked.ciphertext_length;
+                    match ct_len > |decryption|::MAX_RECORD_CIPHERTEXT || unmasked.aad_length > |decryption|::MAX_AAD || tag_start + 16 > pkt_end {
+                        true -> 4,
                         false -> {
-                            let has_prev: bool8 = match is_client {
-                                true -> work.conns[slot].c_has_pn[space],
-                                false -> work.conns[slot].s_has_pn[space]
+                            mutable tag: [u8; 16];
+                            _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable tag[..], tag_start, 0, 16);
+                            let opened: OpenOutcome = match is_short {
+                                true ->
+                                    open_1rtt_ring(
+                                        work,
+                                        slot,
+                                        is_client,
+                                        version,
+                                        unmasked.key_phase,
+                                        full_pn,
+                                        unmasked.aad_length,
+                                        ct_start,
+                                        ct_end,
+                                        ct_len,
+                                        @tag
+                                    ),
+                                false ->
+                                    OpenOutcome {
+                                        ok: try_open_with_key(work, base_keys, full_pn, unmasked.aad_length, ct_start, ct_end, ct_len, @tag),
+                                        generation: 0,
+                                        ratcheted: false
+                                    }
                             };
-                            let prev_max: u64 = match is_client {
-                                true -> work.conns[slot].c_max_pn[space],
-                                false -> work.conns[slot].s_max_pn[space]
-                            };
-                            let safe_prev: u64 = match prev_max <= |quic_prot|::MAX_PACKET_NUMBER {
-                                true -> prev_max,
-                                false -> |quic_prot|::MAX_PACKET_NUMBER
-                            };
-                            let full_pn: u64 = |quic_prot|::decode_packet_number(safe_prev, has_prev, unmasked.truncated_pn, unmasked.pn_length);
-                            mutable nonce: [u8; 12];
-                            |quic_prot|::packet_nonce(@active_keys.iv, full_pn, @mutable nonce);
-                            let ct_start: u64 = pkt_start + unmasked.ciphertext_offset;
-                            let ct_end: u64 = pkt_start + unmasked.tag_offset;
-                            let tag_start: u64 = ct_end;
-                            let ct_len: u64 = unmasked.ciphertext_length;
-                            match ct_len > |decryption|::MAX_RECORD_CIPHERTEXT || tag_start + 16 > pkt_end {
-                                true -> 4,
+                            match !opened.ok {
+                                true -> 19,
                                 false -> {
-                                    mutable tag: [u8; 16];
-                                    _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable tag[..], tag_start, 0, 16);
-                                    let open_status: i32 = |decryption|::Engine::aead_open(
-                                        active_keys.aead,
-                                        @active_keys.key[..active_keys.key_length],
-                                        @nonce,
-                                        @work.aad[..unmasked.aad_length],
-                                        @work.window.bytes[ct_start..ct_end],
-                                        @tag,
-                                        @mutable work.plaintext[..ct_len]
-                                    );
-                                    match open_status != |decryption|::OPEN_OK {
-                                        true -> 19,
-                                        false -> {
-                                            // Update largest authenticated packet number.
-                                            match is_client {
+                                    // Update largest authenticated packet number.
+                                    match is_client {
+                                        true -> {
+                                            match !work.conns[slot].c_has_pn[space] || full_pn > work.conns[slot].c_max_pn[space] {
                                                 true -> {
-                                                    match !work.conns[slot].c_has_pn[space] || full_pn > work.conns[slot].c_max_pn[space] {
-                                                        true -> {
-                                                            work.conns[slot].c_has_pn[space] = true;
-                                                            work.conns[slot].c_max_pn[space] = full_pn;
-                                                        },
-                                                        false -> {}
-                                                    };
+                                                    work.conns[slot].c_has_pn[space] = true;
+                                                    work.conns[slot].c_max_pn[space] = full_pn;
                                                 },
-                                                false -> {
-                                                    match !work.conns[slot].s_has_pn[space] || full_pn > work.conns[slot].s_max_pn[space] {
-                                                        true -> {
-                                                            work.conns[slot].s_has_pn[space] = true;
-                                                            work.conns[slot].s_max_pn[space] = full_pn;
-                                                        },
-                                                        false -> {}
-                                                    };
-                                                }
-                                            };
-                                            match {
-                                                pkt_kind == PKT_INITIAL -> {
-                                                    work.summary.initial_decrypted = work.summary.initial_decrypted +| 1;
-                                                },
-                                                pkt_kind == PKT_HANDSHAKE -> {
-                                                    work.summary.handshake_decrypted = work.summary.handshake_decrypted +| 1;
-                                                },
-                                                pkt_kind == PKT_0RTT -> {
-                                                    work.summary.zero_rtt_decrypted = work.summary.zero_rtt_decrypted +| 1;
-                                                },
-                                                _ -> {
-                                                    work.summary.app_decrypted = work.summary.app_decrypted +| 1;
-                                                }
-                                            };
-                                            let conn_id: u64 = work.conns[slot].id;
-                                            let frame_count: u64 = walk_frames(
-                                                work,
-                                                slot,
-                                                conn_id,
-                                                packet_number,
-                                                is_client,
-                                                space,
-                                                pkt_kind,
-                                                full_pn,
-                                                ct_len,
-                                                0,
-                                                0,
-                                                coded_out
-                                            );
-                                            match work.output_mode == MODE_EVENTS && !work.stream_pass {
-                                                true ->
-                                                    emit_packet_row(
-                                                        @mutable work.line,
-                                                        packet_number,
-                                                        conn_id,
-                                                        is_client,
-                                                        version,
-                                                        pkt_kind,
-                                                        full_pn,
-                                                        unmasked.key_phase,
-                                                        ct_len,
-                                                        frame_count
-                                                    ),
                                                 false -> {}
                                             };
-                                            0
+                                        },
+                                        false -> {
+                                            match !work.conns[slot].s_has_pn[space] || full_pn > work.conns[slot].s_max_pn[space] {
+                                                true -> {
+                                                    work.conns[slot].s_has_pn[space] = true;
+                                                    work.conns[slot].s_max_pn[space] = full_pn;
+                                                },
+                                                false -> {}
+                                            };
                                         }
-                                    }
+                                    };
+                                    match {
+                                        pkt_kind == PKT_INITIAL -> {
+                                            work.summary.initial_decrypted = work.summary.initial_decrypted +| 1;
+                                        },
+                                        pkt_kind == PKT_HANDSHAKE -> {
+                                            work.summary.handshake_decrypted = work.summary.handshake_decrypted +| 1;
+                                        },
+                                        pkt_kind == PKT_0RTT -> {
+                                            work.summary.zero_rtt_decrypted = work.summary.zero_rtt_decrypted +| 1;
+                                        },
+                                        _ -> {
+                                            work.summary.app_decrypted = work.summary.app_decrypted +| 1;
+                                        }
+                                    };
+                                    let conn_id: u64 = work.conns[slot].id;
+                                    let frame_count: u64 = walk_frames(
+                                        work,
+                                        slot,
+                                        conn_id,
+                                        packet_number,
+                                        is_client,
+                                        space,
+                                        pkt_kind,
+                                        full_pn,
+                                        ct_len,
+                                        0,
+                                        0,
+                                        coded_out
+                                    );
+                                    match work.output_mode == MODE_EVENTS && !work.stream_pass {
+                                        true ->
+                                            emit_packet_row(
+                                                @mutable work.line,
+                                                packet_number,
+                                                conn_id,
+                                                is_client,
+                                                version,
+                                                pkt_kind,
+                                                full_pn,
+                                                unmasked.key_phase,
+                                                opened.generation,
+                                                ct_len,
+                                                frame_count
+                                            ),
+                                        false -> {}
+                                    };
+                                    0
                                 }
                             }
                         }
@@ -2226,6 +2399,7 @@ machine emit_packet_row(
     pkt_kind: u8,
     quic_pn: u64,
     key_phase: bool8,
+    key_generation: u64,
     plain_bytes: u64,
     frame_count: u64
 )
@@ -2246,7 +2420,7 @@ machine emit_packet_row(
     json_string(line, "packet_type", packet_type_name(pkt_kind));
     |out|::attribute(line, "packet_number", quic_pn);
     match pkt_kind == PKT_1RTT {
-        true ->
+        true -> {
             |out|::attribute(
                 line,
                 "key_phase",
@@ -2254,7 +2428,9 @@ machine emit_packet_row(
                     true -> 1,
                     false -> 0
                 }
-            ),
+            );
+            |out|::attribute(line, "key_generation", key_generation);
+        },
         false -> {}
     };
     |out|::attribute(line, "plaintext_bytes", plain_bytes);
@@ -2332,6 +2508,7 @@ machine emit_summary(
     |out|::attribute(line, "zero_rtt_decrypted", summary.zero_rtt_decrypted);
     |out|::attribute(line, "handshake_decrypted", summary.handshake_decrypted);
     |out|::attribute(line, "app_decrypted", summary.app_decrypted);
+    |out|::attribute(line, "key_updates", summary.key_updates);
     |out|::attribute(line, "retry_packets", summary.retry_packets);
     |out|::attribute(line, "encrypted_skipped", summary.encrypted_skipped);
     |out|::attribute(line, "frames", summary.frames);

@@ -82,7 +82,29 @@ check: $(INSPECT_PURE) $(INSPECT_DECODED)
 			diff -u $(OUT)/$$case.streams.tshark $(OUT)/$$case.streams.ours.1rtt; \
 		fi; \
 	done
-	@# 4. Adversarial & refusal paths (fail-closed, zero plaintext released on failure).
+	@# 4. Multi-generation 1-RTT Key Phase rotation (gen 0 -> 1 -> 2 -> delayed gen 1 -> gen 3) via --keylog & --dsb vs TShark.
+	@set -e; for suite in v1_aes128 v1_aes256 v1_chacha v2_aes128; do \
+		case="$${suite}_multigen_ku"; \
+		$(EDITCAP) --inject-secrets tls,$(OUT)/$$case.keylog $(OUT)/$$case.pcap $(OUT)/$$case.pcapng; \
+		(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/$$case.pcap --decode quic 4433 --decrypt --keylog $(OUT)/$$case.keylog </dev/null > $(OUT)/$$case.kl.jsonl); \
+		(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/$$case.pcapng --decode quic 4433 --decrypt --dsb </dev/null > $(OUT)/$$case.dsb.jsonl); \
+		diff -u $(OUT)/$$case.kl.jsonl $(OUT)/$$case.dsb.jsonl; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_summary" and .connections==1 and .initial_decrypted==3 and .handshake_decrypted==2 and .app_decrypted==9 and .key_updates==6 and .encrypted_skipped==0 and .stream_bytes==54)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .packet==8 and .direction=="client" and .key_phase==0 and .key_generation==2)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .packet==9 and .direction=="client" and .key_phase==1 and .key_generation==1 and .packet_number==3)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_frame" and .packet==9 and .frame_name=="STREAM" and .stream_id==12 and .length==6 and .fin==true)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .packet==11 and .direction=="client" and .key_phase==1 and .key_generation==3)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .packet==12 and .direction=="server" and .key_phase==1 and .key_generation==3)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -r 'select(.kind=="quic_decrypted_packet") | "\(.packet)\t\(.packet_number)"' $(OUT)/$$case.kl.jsonl > $(OUT)/$$case.pns.ours; \
+		$(TSHARK) -r $(OUT)/$$case.pcapng -T fields -e frame.number -e quic.packet_number </dev/null | \
+			awk -F'\t' '{ n=split($$2, a, ","); for (i=1; i<=n; i++) if (a[i] != "") print $$1 "\t" a[i] }' > $(OUT)/$$case.pns.tshark; \
+		diff -u $(OUT)/$$case.pns.tshark $(OUT)/$$case.pns.ours; \
+		$(JQ) -r 'select(.kind=="quic_decrypted_frame" and .frame_name=="STREAM" and .packet!=9) | "\(.packet)\t\(.stream_id)\t\(.length)\t\(.fin)"' $(OUT)/$$case.kl.jsonl > $(OUT)/$$case.streams.ours; \
+		$(TSHARK) -r $(OUT)/$$case.pcap -o tls.keylog_file:$(OUT)/$$case.keylog -T fields -e frame.number -e quic.stream.stream_id -e quic.stream.length -e quic.stream.fin </dev/null | \
+			awk -F'\t' '$$2 != "" && $$1 != 9 { print $$1 "\t" $$2 "\t" $$3 "\t" tolower($$4) }' > $(OUT)/$$case.streams.tshark; \
+		diff -u $(OUT)/$$case.streams.tshark $(OUT)/$$case.streams.ours; \
+	done
+	@# 5. Adversarial & refusal paths (fail-closed, zero plaintext released on failure).
 	@rc=0; $(INSPECT_PURE) tests/differential/quic.pcap --decode quic 443 --decrypt </dev/null > $(OUT)/pure.out 2> $(OUT)/pure.err || rc=$$?; \
 		test "$$rc" -eq 15 && test ! -s $(OUT)/pure.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/tampered_initial.pcap --decode quic 4433 --decrypt </dev/null > $(OUT)/tinit.out 2> $(OUT)/tinit.err || rc=$$?; \
@@ -93,6 +115,8 @@ check: $(INSPECT_PURE) $(INSPECT_DECODED)
 		test "$$rc" -eq 19 && ! grep -q "EARLY-0RTT-GET" $(OUT)/t0rtt.out && ! grep -q "quic_decrypted_summary" $(OUT)/t0rtt.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/tampered_retry.pcap --decode quic 4433 --decrypt --keylog $(OUT)/v1_aes128_0rtt_retry.keylog </dev/null > $(OUT)/tretry.out 2> $(OUT)/tretry.err || rc=$$?; \
 		test "$$rc" -eq 19 && ! grep -q "quic_retry" $(OUT)/tretry.out && ! grep -q "quic_decrypted_summary" $(OUT)/tretry.out
+	@rc=0; $(INSPECT_DECODED) $(OUT)/tampered_ku_flip.pcap --decode quic 4433 --decrypt --keylog $(OUT)/v1_aes128_multigen_ku.keylog </dev/null > $(OUT)/tku.out 2> $(OUT)/tku.err || rc=$$?; \
+		test "$$rc" -eq 19 && ! grep -q '"key_generation":2' $(OUT)/tku.out && ! grep -q "quic_decrypted_summary" $(OUT)/tku.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/v1_aes128_0rtt_retry.pcap --decode quic 4433 --decrypt --keylog $(OUT)/no_early_secret.keylog </dev/null > $(OUT)/noearly.out 2> $(OUT)/noearly.err || rc=$$?; \
 		test "$$rc" -eq 19 && ! grep -q "quic_decrypted_summary" $(OUT)/noearly.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/v1_aes128.pcap --decode quic 4433 --decrypt --keylog $(OUT)/wrong.keylog </dev/null > $(OUT)/wrong.out 2> $(OUT)/wrong.err || rc=$$?; \
@@ -104,7 +128,36 @@ check: $(INSPECT_PURE) $(INSPECT_DECODED)
 		test "$$rc" -eq 3 && test ! -s $(OUT)/nofile.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/v1_aes128.pcap --decode quic 4433 --decrypt --bogus </dev/null > $(OUT)/badarg.out 2> $(OUT)/badarg.err || rc=$$?; \
 		test "$$rc" -eq 2 && test ! -s $(OUT)/badarg.out
-	@echo "QUIC v1/v2 decryption differential suite passed (real quic.pcap + 4 standard + 4 0-RTT/Retry suites keylog+DSB + 10 refusals)."
+	@# 6. Live independent aioquic 4-gen Key Update (0->1->0->1) + 0-RTT session-ticket resumption capture vs TShark.
+	@set -e; aio_py=""; \
+		if $(PYTHON) -c "import aioquic" 2>/dev/null; then aio_py="$(PYTHON)"; \
+		elif /usr/bin/python3 -c "import aioquic" 2>/dev/null; then aio_py="/usr/bin/python3"; fi; \
+		if [ -n "$$aio_py" ]; then \
+			"$$aio_py" tests/differential/quic_live_0rtt_ku_peer.py $(OUT)/live_0rtt_ku; \
+			$(EDITCAP) --inject-secrets tls,$(OUT)/live_0rtt_ku/live_0rtt_ku.keylog $(OUT)/live_0rtt_ku/live_0rtt_ku.pcap $(OUT)/live_0rtt_ku/live_0rtt_ku.pcapng; \
+			live_port=$$(cat $(OUT)/live_0rtt_ku/live_port.txt); \
+			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live_0rtt_ku/live_0rtt_ku.pcap --decode quic "$$live_port" --decrypt --keylog $(OUT)/live_0rtt_ku/live_0rtt_ku.keylog </dev/null > $(OUT)/live_0rtt_ku/kl.jsonl); \
+			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live_0rtt_ku/live_0rtt_ku.pcapng --decode quic "$$live_port" --decrypt --dsb </dev/null > $(OUT)/live_0rtt_ku/dsb.jsonl); \
+			diff -u $(OUT)/live_0rtt_ku/kl.jsonl $(OUT)/live_0rtt_ku/dsb.jsonl; \
+			$(JQ) -e 'select(.kind=="quic_decrypted_summary" and .connections==2 and .zero_rtt_decrypted>=1 and .key_updates>=6 and .encrypted_skipped==0)' $(OUT)/live_0rtt_ku/dsb.jsonl >/dev/null; \
+			$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .connection==1 and .direction=="client" and .key_generation==3 and .key_phase==1)' $(OUT)/live_0rtt_ku/dsb.jsonl >/dev/null; \
+			$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .connection==1 and .direction=="server" and .key_generation==3 and .key_phase==1)' $(OUT)/live_0rtt_ku/dsb.jsonl >/dev/null; \
+			$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .connection==2 and .packet_type=="0rtt")' $(OUT)/live_0rtt_ku/dsb.jsonl >/dev/null; \
+			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live_0rtt_ku/live_0rtt_ku.pcapng --decode http3 "$$live_port" --decrypt --dsb --objects </dev/null > $(OUT)/live_0rtt_ku/objs.jsonl); \
+			test "$$($(JQ) -c 'select(.kind=="http3_object" and .complete==true and .status==200)' $(OUT)/live_0rtt_ku/objs.jsonl | wc -l)" -eq 6; \
+			rm -f $(OUT)/live_0rtt_ku/all_objs.bin; \
+			for idx in 1 2 3 4 5 6; do \
+				(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live_0rtt_ku/live_0rtt_ku.pcapng --decode http3 "$$live_port" --decrypt --dsb --object "$$idx" </dev/null >> $(OUT)/live_0rtt_ku/all_objs.bin); \
+			done; \
+			$(TSHARK) -r $(OUT)/live_0rtt_ku/live_0rtt_ku.pcapng -T fields -e http3.data </dev/null | \
+				$(PYTHON) -c 'import hashlib, sys; h = hashlib.sha256(); [h.update(bytes.fromhex(c.replace(":", ""))) for line in sys.stdin for c in line.strip().split(",") if c]; print(h.hexdigest())' > $(OUT)/live_0rtt_ku/tshark.sha256; \
+			$(PYTHON) -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' $(OUT)/live_0rtt_ku/all_objs.bin > $(OUT)/live_0rtt_ku/ours.sha256; \
+			diff -u $(OUT)/live_0rtt_ku/tshark.sha256 $(OUT)/live_0rtt_ku/ours.sha256; \
+			echo "Live aioquic 4-gen Key Update + 0-RTT session-ticket resumption passed vs TShark (port $$live_port)."; \
+		else \
+			echo "Skipping live aioquic 0-RTT/multi-gen KU test (python3-aioquic not installed)."; \
+		fi
+	@echo "QUIC v1/v2 decryption differential suite passed (real quic.pcap + 4 standard + 4 0-RTT/Retry + 4 multigen-KU + live aioquic 0-RTT/KU + 11 refusals)."
 
 clean:
 	rm -rf $(OUT)
