@@ -392,6 +392,8 @@ machine run_ed25519_refusal_case(
     hs_secret: @[u8; 32],
     pin_ca: bool8,
     check_post_sh_pin: bool8,
+    has_utc: bool8,
+    utc_now: i64,
     leaf_der: @[u8; 238]
 ) -> u8 {
     let c_rand: [u8; 32] = fill32(0x11u8);
@@ -406,7 +408,11 @@ machine run_ed25519_refusal_case(
         true -> |tls|::client_set_trusted_ca_ed25519(@mutable cli, @TEST_CA_PUB),
         false -> cli.has_trusted_ca == 0u8
     };
-    let err: u8 = match ch_len >= 100 && ch_len <= ch_wire.length && pinned_ok {
+    let utc_ok: bool8 = match has_utc {
+        true -> |tls|::client_set_utc_time(@mutable cli, utc_now),
+        false -> cli.has_utc_time == 0u8
+    };
+    let err: u8 = match ch_len >= 100 && ch_len <= ch_wire.length && pinned_ok && utc_ok {
         false -> 250u8,
         true -> {
             mutable tr: |kdf|::Hasher = |kdf|::hasher_init();
@@ -416,7 +422,7 @@ machine run_ed25519_refusal_case(
             let s_hs: [u8; 32] = |kdf|::derive_secret(hs_secret, "s hs traffic", @ch_sh_hash);
             let e_sh: |tls|::StepEvent = |tls|::client_step(@mutable cli, @sh_wire[..], @mutable app_buf[..], @mutable cli_flight[..]);
             let post_pin_ok: bool8 = match check_post_sh_pin {
-                true -> !|tls|::client_set_trusted_ca_ed25519(@mutable cli, @TEST_CA_PUB),
+                true -> !|tls|::client_set_trusted_ca_ed25519(@mutable cli, @TEST_CA_PUB) && !|tls|::client_set_utc_time(@mutable cli, 1800000000i64),
                 false -> true
             };
             match e_sh.kind == |tls|::EV_HANDSHAKE_PROGRESS && cli.state == |tls|::STATE_WAIT_EE && post_pin_ok {
@@ -427,7 +433,7 @@ machine run_ed25519_refusal_case(
                         false -> 252u8,
                         true -> {
                             let ev: |tls|::StepEvent = |tls|::client_step(@mutable cli, @rec_wire[0..rlen], @mutable app_buf[..], @mutable cli_flight[..]);
-                            match ev.kind == |tls|::EV_ERROR && cli.state == |tls|::STATE_FAILED && cli.cert_verified == 0u8 {
+                            match ev.kind == |tls|::EV_ERROR && cli.state == |tls|::STATE_FAILED && cli.cert_verified == 0u8 && cli.time_verified == 0u8 {
                                 true -> ev.error,
                                 false -> 253u8
                             }
@@ -455,15 +461,36 @@ machine test_tls13_ed25519_trust_gates_and_refusals()
     mutable leaf_cert: [u8; 238] = build_ed25519_leaf_cert();
 
     // Case 1: Missing trusted CA anchor while require_cert=true -> fail-closed ERR_CERT_MISMATCH,
-    //         and pinning CA after ServerHello MUST be refused.
-    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, false, true, @leaf_cert) == |tls|::ERR_CERT_MISMATCH);
+    //         and pinning CA or UTC time after ServerHello MUST be refused.
+    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, false, true, false, 0i64, @leaf_cert) == |tls|::ERR_CERT_MISMATCH);
 
     // Case 2: SAN mismatch ("xls13.example.test" vs SNI "tls13.example.test") -> ERR_CERT_MISMATCH.
     mutable bad_san_cert: [u8; 238] = leaf_cert;
     bad_san_cert[146] = 0x78u8;
-    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, true, false, @bad_san_cert) == |tls|::ERR_CERT_MISMATCH);
+    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, true, false, false, 0i64, @bad_san_cert) == |tls|::ERR_CERT_MISMATCH);
 
     // Case 3: RFC 8032 non-canonical Ed25519 signature (S = 0xff..ff >= L) -> ed25519::verify rejects -> ERR_CERT_MISMATCH.
     leaf_cert[237] = 0xffu8;
-    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, true, false, @leaf_cert) == |tls|::ERR_CERT_MISMATCH);
+    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, true, false, false, 0i64, @leaf_cert) == |tls|::ERR_CERT_MISMATCH);
+}
+
+machine test_tls13_cert_validity_window_and_utc_gate()
+    satisfies Tls13Tests::run
+{
+    let s_rand: [u8; 32] = fill32(0x33u8);
+    let sh_wire: [u8; 127] = build_server_hello_wire(@s_rand, @RFC7748_ALICE_PUB);
+
+    mutable zeros32: [u8; 32];
+    let early: [u8; 32] = |kdf|::hkdf_extract(@zeros32[..], @zeros32[..]);
+    let empty_hash: [u8; 32] = |kdf|::digest("");
+    let derived_early: [u8; 32] = |kdf|::derive_secret(@early, "derived", @empty_hash);
+    let hs_secret: [u8; 32] = |kdf|::hkdf_extract(@derived_early[..], @RFC7748_SHARED[..]);
+
+    let leaf_cert: [u8; 238] = build_ed25519_leaf_cert();
+
+    // Case 1: Expired certificate (1s past notAfter 2036-01-01T00:00:00Z = 2082758400) -> ERR_CERT_EXPIRED.
+    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, true, true, true, 2082758401i64, @leaf_cert) == |tls|::ERR_CERT_EXPIRED);
+
+    // Case 2: Not-yet-valid certificate (1s before notBefore 2026-01-01T00:00:00Z = 1767225600) -> ERR_CERT_EXPIRED.
+    check(run_ed25519_refusal_case(@sh_wire, @hs_secret, true, false, true, 1767225599i64, @leaf_cert) == |tls|::ERR_CERT_EXPIRED);
 }

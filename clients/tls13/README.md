@@ -19,17 +19,18 @@ ambient RNG, suitable for both hosted applications and CathedralOS guests:
   monotonic sequence counter, `iv XOR seq_be64` nonce construction, 5-byte AAD,
   and inner content-type/padding parsing.
 - [handshake.omg](handshake.omg): RFC 8446 client (`client_begin`,
-  `client_set_trusted_ca_ed25519`, `client_step`) and server
-  (`server_accept_client_hello`, `server_accept_client_hello_ed25519`,
+  `client_set_trusted_ca_ed25519`, `client_set_utc_time`, `client_step`) and
+  server (`server_accept_client_hello`, `server_accept_client_hello_ed25519`,
   `server_step`) handshake & application-data machines backed by
   `{crypto_native}/curve25519/ed25519.omg`, proving non-bypassable trusted CA,
-  X.509 Ed25519 CA chain (1-cert and 2-cert intermediate with `cA=TRUE`) and
-  SAN DNS verification via [protocols/tls/x509.omg](../../protocols/tls/x509.omg),
-  RFC 8446 §4.4.3 Ed25519 `CertificateVerify` signature verification, RFC 8446
-  §4.1.3 downgrade sentinel refusal, zero plaintext release before
-  `STATE_ESTABLISHED`, `KeyUpdate`, and `close_notify`.
+  X.509 Ed25519 CA chain (1-cert and 2-cert intermediate with `cA=TRUE`), SAN
+  DNS, and explicit-UTC RFC 5280 §6.1.3(a)(2) validity-window verification via
+  [protocols/tls/x509.omg](../../protocols/tls/x509.omg), RFC 8446 §4.4.3
+  Ed25519 `CertificateVerify` signature verification, RFC 8446 §4.1.3 downgrade
+  sentinel refusal, zero plaintext release before `STATE_ESTABLISHED`,
+  `KeyUpdate`, and `close_notify`.
 
 Run `make check-clients/tls13` for Native+Psi tests and
 `make -f tests/native_tls13/Makefile check` for live OpenSSL 3 interoperability
-(trusted Ed25519 CA handshake + untrusted CA refusal) with ELF `ldd`
-zero-OpenSSL verification.
+(trusted Ed25519 CA handshake, untrusted CA refusal, expired `UTCTime` refusal,
+and future `GeneralizedTime` refusal) with ELF `ldd` zero-OpenSSL verification.
