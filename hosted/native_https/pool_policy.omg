@@ -1,0 +1,522 @@
+// Pure, formally verified multi-origin connection pool policy (reaches none).
+// Enforces strict (protocol, origin, trust_anchor, preferred_cipher, UTC-validity)
+// isolation, monotonic idle expiration, exact slot-count conservation, and LRU eviction.
+use {omega}/language/core/collections/slice.omg;
+use tls13_channel.omg as channel;
+
+public const POOL_CAPACITY: u64 = 4;
+public const NO_SLOT: u64 = 4;
+public const DEFAULT_IDLE_TTL_MS: u64 = 30000;
+public const MAX_IDLE_TTL_MS: u64 = 300000;
+
+public data SlotMeta [copy]
+    requires !self.occupied || (self.origin_len > 0 && self.origin_len <= 267 && (self.protocol == 1u8 || self.protocol == 2u8))
+{
+    occupied: bool8;
+    protocol: u8;
+    origin: [u8; 267];
+    origin_len: u64;
+    anchor: |channel|::TrustAnchor;
+    preferred_cipher: u16;
+    has_utc_time: bool8;
+    opened_utc_unix: i64;
+    idle_deadline_ms: u64;
+    last_used_seq: u64;
+}
+
+public data PoolMeta [copy]
+    requires self.active_count <= 4
+    requires self.idle_ttl_ms <= MAX_IDLE_TTL_MS
+{
+    slots: [SlotMeta; 4];
+    active_count: u64;
+    idle_ttl_ms: u64;
+    use_seq: u64;
+    evictions: u64;
+    hits: u64;
+    misses: u64;
+}
+
+public machine count_occupied(
+    slots: @[SlotMeta; 4]
+) -> u64
+    reaches none
+    ensures result <= 4
+    ensures (!slots[0].occupied && !slots[1].occupied && !slots[2].occupied && !slots[3].occupied) || result >= 1
+    ensures (slots[0].occupied && slots[1].occupied && slots[2].occupied && slots[3].occupied) || result <= 3
+    ensures !(slots[0].occupied && slots[1].occupied && slots[2].occupied && slots[3].occupied) || result == 4
+    ensures !(!slots[0].occupied && !slots[1].occupied && !slots[2].occupied && !slots[3].occupied) || result == 0
+{
+    let c0: u64 = match slots[0].occupied {
+        true -> 1,
+        false -> 0
+    };
+    let c1: u64 = match slots[1].occupied {
+        true -> 1,
+        false -> 0
+    };
+    let c2: u64 = match slots[2].occupied {
+        true -> 1,
+        false -> 0
+    };
+    let c3: u64 = match slots[3].occupied {
+        true -> 1,
+        false -> 0
+    };
+    c0 + c1 + c2 + c3
+}
+
+public machine anchor_equal(
+    a: @|channel|::TrustAnchor,
+    b: @|channel|::TrustAnchor
+) -> bool8
+    reaches none
+    ensures !result || a.kind == b.kind
+{
+    let eq: bool8 = match {
+        a.kind != b.kind -> false,
+        a.kind == 1u8 -> |slice|::bytes_equal(@a.ed25519[..], @b.ed25519[..]),
+        a.kind == 2u8 -> |slice|::bytes_equal(@a.p256[..], @b.p256[..]),
+        a.kind == 3u8 ->
+            match a.rsa_modulus_len == b.rsa_modulus_len && a.rsa_modulus_len >= 256 && a.rsa_modulus_len <= 512 && a.rsa_exponent == b.rsa_exponent {
+                true -> |slice|::bytes_equal(@a.rsa_modulus[0..a.rsa_modulus_len], @b.rsa_modulus[0..b.rsa_modulus_len]),
+                false -> false
+            },
+        _ -> false
+    };
+    eq
+}
+
+public machine utc_within_window(
+    opened_utc: i64,
+    now_utc: i64,
+    idle_ttl_ms: u64
+) -> bool8
+    requires idle_ttl_ms <= MAX_IDLE_TTL_MS
+    reaches none
+{
+    let max_drift: i64 = ((idle_ttl_ms / 1000) as i64) + 1i64;
+    let ok: bool8 = match opened_utc > 0i64 && now_utc >= opened_utc && opened_utc <= 4000000000i64 && now_utc <= 4000000000i64 {
+        true -> (now_utc - opened_utc) <= max_drift,
+        false -> false
+    };
+    ok
+}
+
+public machine slot_expired(
+    slot: @SlotMeta,
+    now_ms: u64,
+    has_utc: bool8,
+    utc_unix: i64,
+    idle_ttl_ms: u64
+) -> bool8
+    requires idle_ttl_ms <= MAX_IDLE_TTL_MS
+    reaches none
+    ensures slot.occupied || result
+    ensures now_ms < slot.idle_deadline_ms || result
+    ensures slot.has_utc_time == has_utc || result
+{
+    let utc_bad: bool8 = has_utc && !utc_within_window(slot.opened_utc_unix, utc_unix, idle_ttl_ms);
+    transition {
+        !slot.occupied -> true,
+        now_ms >= slot.idle_deadline_ms -> true,
+        slot.has_utc_time != has_utc -> true,
+        utc_bad -> true,
+        _ -> false
+    }
+}
+
+public machine slot_matches(
+    slot: @SlotMeta,
+    protocol: u8,
+    origin: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    now_ms: u64,
+    idle_ttl_ms: u64
+) -> bool8
+    requires idle_ttl_ms <= MAX_IDLE_TTL_MS
+    reaches none
+    ensures !result
+        || (slot.occupied && slot.protocol == protocol && slot.origin_len == origin.length && slot.origin_len > 0 && slot.origin_len <= 267 && slot.preferred_cipher == policy.preferred_cipher && slot.has_utc_time == policy.has_utc_time && slot.anchor.kind == policy.anchor.kind && now_ms < slot.idle_deadline_ms)
+{
+    let exp: bool8 = slot_expired(slot, now_ms, policy.has_utc_time, policy.utc_now_unix, idle_ttl_ms);
+    let anc_eq: bool8 = anchor_equal(@slot.anchor, @policy.anchor);
+    let ok: bool8 = match {
+        !slot.occupied -> false,
+        exp -> false,
+        slot.protocol != protocol -> false,
+        slot.origin_len != origin.length -> false,
+        slot.preferred_cipher != policy.preferred_cipher -> false,
+        !anc_eq -> false,
+        _ -> |slice|::bytes_equal(@slot.origin[0..slot.origin_len], origin)
+    };
+    ok
+}
+
+public machine init_meta(
+    meta: @mutable PoolMeta,
+    idle_ttl_ms: u64
+)
+    reaches none
+    ensures meta.active_count == 0 && !meta.slots[0].occupied && !meta.slots[1].occupied && !meta.slots[2].occupied && !meta.slots[3].occupied
+    ensures meta.idle_ttl_ms > 0 && meta.idle_ttl_ms <= MAX_IDLE_TTL_MS
+{
+    let clamped: u64 = match {
+        idle_ttl_ms == 0 -> DEFAULT_IDLE_TTL_MS,
+        idle_ttl_ms > MAX_IDLE_TTL_MS -> MAX_IDLE_TTL_MS,
+        _ -> idle_ttl_ms
+    };
+    meta.slots[0].occupied = false;
+    meta.slots[1].occupied = false;
+    meta.slots[2].occupied = false;
+    meta.slots[3].occupied = false;
+    meta.active_count = 0;
+    meta.idle_ttl_ms = clamped;
+    meta.use_seq = 0;
+    meta.evictions = 0;
+    meta.hits = 0;
+    meta.misses = 0;
+}
+
+public machine find_match(
+    meta: @PoolMeta,
+    protocol: u8,
+    origin: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    now_ms: u64
+) -> u64
+    reaches none
+    ensures result <= POOL_CAPACITY
+    ensures result == POOL_CAPACITY
+        || (meta.slots[result].occupied && meta.slots[result].protocol == protocol && meta.slots[result].origin_len == origin.length && meta.slots[result].preferred_cipher == policy.preferred_cipher && meta.slots[result].has_utc_time == policy.has_utc_time && meta.slots[result].anchor.kind == policy.anchor.kind && now_ms < meta.slots[result].idle_deadline_ms)
+{
+    let ttl: u64 = meta.idle_ttl_ms;
+    let m0: bool8 = slot_matches(@meta.slots[0], protocol, origin, policy, now_ms, ttl);
+    let m1: bool8 = slot_matches(@meta.slots[1], protocol, origin, policy, now_ms, ttl);
+    let m2: bool8 = slot_matches(@meta.slots[2], protocol, origin, policy, now_ms, ttl);
+    let m3: bool8 = slot_matches(@meta.slots[3], protocol, origin, policy, now_ms, ttl);
+    transition {
+        m0 -> 0,
+        m1 -> 1,
+        m2 -> 2,
+        m3 -> 3,
+        _ -> NO_SLOT
+    }
+}
+
+// Select slot for a new connection:
+//   1. First unoccupied slot (0..3)
+//   2. Else first idle/UTC-expired slot (0..3)
+//   3. Else strictly least-recently-used (`min last_used_seq`) slot (0..3)
+public machine select_victim(
+    meta: @PoolMeta,
+    now_ms: u64,
+    has_utc: bool8,
+    utc_unix: i64
+) -> u64
+    reaches none
+    ensures result < POOL_CAPACITY
+{
+    let ttl: u64 = meta.idle_ttl_ms;
+    let e0: bool8 = slot_expired(@meta.slots[0], now_ms, has_utc, utc_unix, ttl);
+    let e1: bool8 = slot_expired(@meta.slots[1], now_ms, has_utc, utc_unix, ttl);
+    let e2: bool8 = slot_expired(@meta.slots[2], now_ms, has_utc, utc_unix, ttl);
+    let e3: bool8 = slot_expired(@meta.slots[3], now_ms, has_utc, utc_unix, ttl);
+    let lru_01: u64 = match meta.slots[1].last_used_seq < meta.slots[0].last_used_seq {
+        true -> 1,
+        false -> 0
+    };
+    let lru_012: u64 = match meta.slots[2].last_used_seq < meta.slots[lru_01].last_used_seq {
+        true -> 2,
+        false -> lru_01
+    };
+    let lru_all: u64 = match meta.slots[3].last_used_seq < meta.slots[lru_012].last_used_seq {
+        true -> 3,
+        false -> lru_012
+    };
+    transition {
+        !meta.slots[0].occupied -> 0,
+        !meta.slots[1].occupied -> 1,
+        !meta.slots[2].occupied -> 2,
+        !meta.slots[3].occupied -> 3,
+        e0 -> 0,
+        e1 -> 1,
+        e2 -> 2,
+        e3 -> 3,
+        _ -> lru_all
+    }
+}
+
+machine fill_slot_open(
+    s: @mutable SlotMeta,
+    protocol: u8,
+    origin: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    dl: u64,
+    seq: u64
+)
+    requires (protocol == 1u8 || protocol == 2u8) && origin.length > 0 && origin.length <= 267
+    reaches none
+    ensures s.occupied && s.protocol == protocol && s.origin_len == origin.length
+{
+    s.occupied = false;
+    s.protocol = protocol;
+    s.origin_len = origin.length;
+    _ = |slice|::copy_bytes_range(origin, @mutable s.origin[..], 0, 0, origin.length);
+    s.anchor = policy.anchor;
+    s.preferred_cipher = policy.preferred_cipher;
+    s.has_utc_time = policy.has_utc_time;
+    s.opened_utc_unix = policy.utc_now_unix;
+    s.idle_deadline_ms = dl;
+    s.last_used_seq = seq;
+    s.occupied = true;
+}
+
+public machine record_open(
+    meta: @mutable PoolMeta,
+    slot: u64,
+    protocol: u8,
+    origin: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    now_ms: u64
+)
+    requires slot < POOL_CAPACITY && (protocol == 1u8 || protocol == 2u8) && origin.length > 0 && origin.length <= 267
+    reaches none
+    ensures slot != 0 || (meta.slots[0].occupied && meta.slots[0].protocol == protocol && meta.slots[0].origin_len == origin.length)
+    ensures slot != 1 || (meta.slots[1].occupied && meta.slots[1].protocol == protocol && meta.slots[1].origin_len == origin.length)
+    ensures slot != 2 || (meta.slots[2].occupied && meta.slots[2].protocol == protocol && meta.slots[2].origin_len == origin.length)
+    ensures slot != 3 || (meta.slots[3].occupied && meta.slots[3].protocol == protocol && meta.slots[3].origin_len == origin.length)
+    ensures meta.active_count >= 1 && meta.active_count <= 4
+{
+    meta.use_seq = meta.use_seq +| 1;
+    let seq: u64 = meta.use_seq;
+    let dl: u64 = now_ms +| meta.idle_ttl_ms;
+    transition slot {
+        0 -> open0(meta, protocol, origin, policy, dl, seq),
+        1 -> open1(meta, protocol, origin, policy, dl, seq),
+        2 -> open2(meta, protocol, origin, policy, dl, seq),
+        _ -> open3(meta, protocol, origin, policy, dl, seq)
+    }
+
+    machine open0(
+        m: @mutable PoolMeta,
+        p: u8,
+        o: @[u8],
+        pol: @|channel|::SecurityPolicy,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires (p == 1u8 || p == 2u8) && o.length > 0 && o.length <= 267
+        reaches none
+        ensures m.slots[0].occupied && m.slots[0].protocol == p && m.slots[0].origin_len == o.length && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[0], p, o, pol, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine open1(
+        m: @mutable PoolMeta,
+        p: u8,
+        o: @[u8],
+        pol: @|channel|::SecurityPolicy,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires (p == 1u8 || p == 2u8) && o.length > 0 && o.length <= 267
+        reaches none
+        ensures m.slots[1].occupied && m.slots[1].protocol == p && m.slots[1].origin_len == o.length && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[1], p, o, pol, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine open2(
+        m: @mutable PoolMeta,
+        p: u8,
+        o: @[u8],
+        pol: @|channel|::SecurityPolicy,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires (p == 1u8 || p == 2u8) && o.length > 0 && o.length <= 267
+        reaches none
+        ensures m.slots[2].occupied && m.slots[2].protocol == p && m.slots[2].origin_len == o.length && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[2], p, o, pol, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine open3(
+        m: @mutable PoolMeta,
+        p: u8,
+        o: @[u8],
+        pol: @|channel|::SecurityPolicy,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires (p == 1u8 || p == 2u8) && o.length > 0 && o.length <= 267
+        reaches none
+        ensures m.slots[3].occupied && m.slots[3].protocol == p && m.slots[3].origin_len == o.length && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[3], p, o, pol, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+}
+
+public machine record_hit(
+    meta: @mutable PoolMeta,
+    slot: u64,
+    now_ms: u64
+)
+    requires slot < POOL_CAPACITY
+    requires slot != 0 || meta.slots[0].occupied
+    requires slot != 1 || meta.slots[1].occupied
+    requires slot != 2 || meta.slots[2].occupied
+    requires slot != 3 || meta.slots[3].occupied
+    reaches none
+    ensures slot != 0 || meta.slots[0].occupied
+    ensures slot != 1 || meta.slots[1].occupied
+    ensures slot != 2 || meta.slots[2].occupied
+    ensures slot != 3 || meta.slots[3].occupied
+    ensures meta.active_count >= 1 && meta.active_count <= 4
+{
+    meta.use_seq = meta.use_seq +| 1;
+    meta.hits = meta.hits +| 1;
+    let seq: u64 = meta.use_seq;
+    let dl: u64 = now_ms +| meta.idle_ttl_ms;
+    transition slot {
+        0 -> hit0(meta, seq, dl),
+        1 -> hit1(meta, seq, dl),
+        2 -> hit2(meta, seq, dl),
+        _ -> hit3(meta, seq, dl)
+    }
+
+    machine hit0(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[0].occupied
+        reaches none
+        ensures m.slots[0].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[0].last_used_seq = seq_arg;
+        m.slots[0].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine hit1(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[1].occupied
+        reaches none
+        ensures m.slots[1].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[1].last_used_seq = seq_arg;
+        m.slots[1].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine hit2(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[2].occupied
+        reaches none
+        ensures m.slots[2].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[2].last_used_seq = seq_arg;
+        m.slots[2].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine hit3(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[3].occupied
+        reaches none
+        ensures m.slots[3].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[3].last_used_seq = seq_arg;
+        m.slots[3].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+}
+
+public machine record_close(
+    meta: @mutable PoolMeta,
+    slot: u64
+)
+    requires slot < POOL_CAPACITY
+    reaches none
+    ensures slot != 0 || !meta.slots[0].occupied
+    ensures slot != 1 || !meta.slots[1].occupied
+    ensures slot != 2 || !meta.slots[2].occupied
+    ensures slot != 3 || !meta.slots[3].occupied
+    ensures meta.active_count <= 3
+{
+    transition slot {
+        0 -> close0(meta),
+        1 -> close1(meta),
+        2 -> close2(meta),
+        _ -> close3(meta)
+    }
+
+    machine close0(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[0].occupied && m.active_count <= 3
+    {
+        m.slots[0].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine close1(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[1].occupied && m.active_count <= 3
+    {
+        m.slots[1].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine close2(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[2].occupied && m.active_count <= 3
+    {
+        m.slots[2].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine close3(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[3].occupied && m.active_count <= 3
+    {
+        m.slots[3].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+}
+
+public machine reset_all(
+    meta: @mutable PoolMeta
+)
+    reaches none
+    ensures meta.active_count == 0 && !meta.slots[0].occupied && !meta.slots[1].occupied && !meta.slots[2].occupied && !meta.slots[3].occupied
+{
+    meta.slots[0].occupied = false;
+    meta.slots[1].occupied = false;
+    meta.slots[2].occupied = false;
+    meta.slots[3].occupied = false;
+    meta.active_count = 0;
+}
