@@ -4,9 +4,11 @@ A 100% pure-Omega (`reaches none`), formally verified RFC 8446 TLS 1.3 client
 and server state machine implementing all three mandatory/recommended RFC 8446
 §B.4 AEAD cipher suites — `TLS_AES_128_GCM_SHA256 (0x1301)`,
 `TLS_AES_256_GCM_SHA384 (0x1302)`, and `TLS_CHACHA20_POLY1305_SHA256 (0x1303)`
-— with `X25519 (0x001d)` and RFC 10024 `X25519MLKEM768 (0x11ec)` key exchange:
-zero OpenSSL, zero ambient clock, zero ambient RNG, zero lookup tables,
-suitable for both hosted applications and CathedralOS guests:
+— with `X25519 (0x001d)`, `secp256r1 / NIST P-256 (0x0017)`, and RFC 10024
+`X25519MLKEM768 (0x11ec)` key exchange plus `Ed25519 (0x0807)` and
+`ecdsa_secp256r1_sha256 (0x0403)` X.509 certificate chains and
+`CertificateVerify`: zero OpenSSL, zero ambient clock, zero ambient RNG, zero
+lookup tables, suitable for both hosted applications and CathedralOS guests:
 
 - [sha256.omg](sha256.omg): FIPS 180-4 SHA-256 (incremental transcript
   hasher), RFC 2104 HMAC-SHA-256, RFC 5869 HKDF-SHA-256, RFC 8446 §7.1
@@ -38,23 +40,30 @@ suitable for both hosted applications and CathedralOS guests:
   counter, `iv XOR seq_be64` nonce construction, 5-byte AAD, erased
   zero-plaintext-release witness, and inner content-type/padding parsing.
 - [handshake.omg](handshake.omg): RFC 8446 & RFC 10024 client (`client_begin`,
-  `client_begin_with_cipher`, `client_begin_with_pq_share`,
-  `client_inspect_server_hello_pq`, `client_commit_server_hello_pq`,
-  `client_set_trusted_ca_ed25519`, `client_set_utc_time`, `client_step`) and
+  `client_begin_with_cipher`, `client_begin_p256`, `client_begin_dual_ecdh`,
+  `client_begin_with_pq_share`, `client_inspect_server_hello_pq`,
+  `client_commit_server_hello_pq`, `client_set_trusted_ca_ed25519`,
+  `client_set_trusted_ca_p256`, `client_set_utc_time`, `client_step`) and
   server (`server_accept_client_hello`, `server_accept_client_hello_with_pq`,
   `server_accept_client_hello_ed25519`,
   `server_accept_client_hello_ed25519_with_pq`,
-  `server_inspect_client_hello_pq`, `server_step`) handshake & application-data
-  machines backed by `{crypto_native}/curve25519/ed25519.omg`, proving a
-  six-clause `Connection` data invariant: non-bypassable authenticated AEAD
-  cipher-suite selection (`0x1301`/`0x1302`/`0x1303`), trusted CA, X.509
-  Ed25519 CA chain (1-cert and 2-cert intermediate with `cA=TRUE`), SAN DNS,
-  explicit-UTC RFC 5280 §6.1.3(a)(2) validity-window verification via
+  `server_accept_client_hello_p256`, `server_inspect_client_hello_pq`,
+  `server_step`) handshake & application-data machines backed by
+  `{crypto_native}/curve25519/ed25519.omg` and
+  `{crypto_native}/p256/{ecdh,ecdsa,point}.omg`, proving a seven-clause
+  `Connection` data invariant: non-bypassable authenticated AEAD cipher-suite
+  selection (`0x1301`/`0x1302`/`0x1303`), typed trusted CA
+  (`KEY_KIND_ED25519` or validated on-curve `KEY_KIND_P256`), X.509 Ed25519 or
+  ECDSA-with-SHA256 CA chain (1-cert and 2-cert intermediate with `cA=TRUE`,
+  uncompressed 65B or compressed 33B SEC 1 P-256 SPKI), SAN DNS, explicit-UTC
+  RFC 5280 §6.1.3(a)(2) validity-window verification via
   [protocols/tls/x509.omg](../../protocols/tls/x509.omg), RFC 8446 §4.4.3
-  Ed25519 `CertificateVerify` signature verification over 32B SHA-256 or 48B
-  SHA-384 transcript hashes, RFC 8446 §4.1.3 downgrade sentinel refusal, RFC
-  10024 `X25519MLKEM768` (`0x11EC`) strict non-downgrade (`ERR_PQ_DOWNGRADE`),
-  zero plaintext release before `STATE_ESTABLISHED`, `KeyUpdate`, and
+  Ed25519 (`0x0807`) and ECDSA P-256 (`0x0403`, strict minimal DER)
+  `CertificateVerify` signature verification strictly bound to the leaf public
+  key kind over 32B SHA-256 or 48B SHA-384 transcript hashes, RFC 8446 §4.1.3
+  downgrade sentinel refusal, RFC 10024 `X25519MLKEM768` (`0x11EC`) strict
+  non-downgrade (`ERR_PQ_DOWNGRADE`), off-curve/unoffered group refusal, zero
+  plaintext release before `STATE_ESTABLISHED`, `KeyUpdate`, and
   `close_notify`.
 - [../tls13_hybrid/hybrid.omg](../tls13_hybrid/README.md): sibling package
   (`network_tls13_hybrid`, `reaches none`) wiring
@@ -62,12 +71,14 @@ suitable for both hosted applications and CathedralOS guests:
   203 §7.2/§7.3 validation, linear `DecapsulationKey`, and observable
   2,432-byte secret wiping on exit from `STATE_WAIT_SH`).
 
-Run `make check-clients/tls13` for 8/8 Native+Psi tests and
-`make -f tests/native_tls13/Makefile check` for 10 native Ed25519 +
-`X25519MLKEM768` `--selftest` cases and 12 live OpenSSL 3 interoperability
-cases (auto-negotiation and pinned handshakes across all 3 RFC 8446 cipher
-suites `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and
-`TLS_CHACHA20_POLY1305_SHA256`, pinned mismatch refusal, dual-keyshare RFC
-10024 `ClientHello` classical fallback, untrusted CA refusal, expired `UTCTime`
-refusal, and future `GeneralizedTime` refusal) with ELF `ldd` zero-OpenSSL
-verification.
+Run `make check-clients/tls13` for 9/9 Native+Psi tests and
+`make -f tests/native_tls13/Makefile check` for 14 native Ed25519 +
+`X25519MLKEM768` + NIST P-256 `--selftest` cases and 23 live OpenSSL 3 &
+`nginx` interoperability cases (auto-negotiation and pinned handshakes across
+all 3 RFC 8446 cipher suites `TLS_AES_128_GCM_SHA256`,
+`TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`, `X25519`,
+`secp256r1` (`-groups P-256`), 1-RTT dual-ECDH, dual-keyshare RFC 10024
+`ClientHello` fallback, Ed25519 and 2-cert ECDSA P-256 root→intermediate→leaf
+chains, live `nginx` HTTPS over X25519 and `prime256v1`, untrusted CA refusal,
+expired `UTCTime` refusal, and future `GeneralizedTime` refusal) with ELF `ldd`
+zero-OpenSSL static-binary verification.

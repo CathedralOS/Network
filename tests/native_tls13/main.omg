@@ -8,7 +8,11 @@ use {system}/network/readiness.omg as poll;
 use {network_racing}/race.omg;
 use {network_hosted_racing}/dial.omg;
 use {network_tls13}/handshake.omg as tls;
+use {network_tls13}/sha256.omg;
 use {network_tls13_hybrid}/hybrid.omg as pq_tls;
+use {crypto_native}/p256/ecdh.omg as p256_dh;
+use {crypto_native}/p256/ecdsa.omg as p256_sig;
+use {crypto_native}/p256/point.omg as p256_pt;
 
 machine make_seed(
     base: u8
@@ -162,6 +166,7 @@ machine contains_sub(
 data ClientLoop {
     hybrid: |pq_tls|::HybridClient;
     use_hybrid: bool8;
+    expect_nginx: bool8;
     rx: [u8; 32768];
     rx_used: u64;
     app: [u8; 16384];
@@ -216,7 +221,11 @@ machine pump(
         match ev.kind == |tls|::EV_ESTABLISHED && fl_ok && !s.sent_http {
             true -> {
                 mutable http_rec: [u8; 256];
-                let hlen: u64 = |tls|::write_app_data(@mutable s.hybrid.conn, "GET / HTTP/1.0\r\nHost: tls13.fixture.test\r\n\r\n", @mutable http_rec[..]);
+                let req_bytes: @[u8] = match s.expect_nginx {
+                    true -> "GET /hello HTTP/1.1\r\nHost: tls13.fixture.test\r\nConnection: close\r\n\r\n",
+                    false -> "GET / HTTP/1.0\r\nHost: tls13.fixture.test\r\n\r\n"
+                };
+                let hlen: u64 = |tls|::write_app_data(@mutable s.hybrid.conn, req_bytes, @mutable http_rec[..]);
                 match hlen > 0 && blocks? write_all(f, @http_rec[0..hlen], 0) {
                     true -> {
                         s.sent_http = true;
@@ -257,7 +266,10 @@ machine pump(
             s.hybrid.conn.cipher_suite == |tls|::CIPHER_AES_256_GCM_SHA384 -> "TLS_AES_256_GCM_SHA384",
             _ -> "TLS_CHACHA20_POLY1305_SHA256"
         };
-        let got_resp: bool8 = contains_sub(@s.app[0..app_len], "HTTP/1.0 200 ok") && contains_sub(@s.app[0..app_len], suite_tag);
+        let got_resp: bool8 = match s.expect_nginx {
+            true -> contains_sub(@s.app[0..app_len], "HTTP/1.1 200 OK") && contains_sub(@s.app[0..app_len], "pure-omega-p256-nginx-ok"),
+            false -> contains_sub(@s.app[0..app_len], "HTTP/1.0 200 ok") && contains_sub(@s.app[0..app_len], suite_tag)
+        };
         match fl_ok && ev.kind != |tls|::EV_ERROR && got_resp {
             true -> {
                 mutable cn: [u8; 64];
@@ -387,6 +399,36 @@ machine parse_hex32(
     }
 }
 
+machine parse_hex65(
+    hex: @[u8],
+    out: @mutable [u8; 65],
+    idx: u64
+) -> bool8
+    requires hex.length == 130 && idx <= 65
+    terminates by 65 - idx
+{
+    let hi: u8 = match idx < 65 {
+        true -> hex_nibble(hex[idx * 2]),
+        false -> 0u8
+    };
+    let lo: u8 = match idx < 65 {
+        true -> hex_nibble(hex[(idx * 2) + 1]),
+        false -> 0u8
+    };
+    let bad: bool8 = idx < 65 && (hi > 15u8 || lo > 15u8);
+    match idx < 65 && !bad {
+        true -> {
+            out[idx] = (hi * 16u8) | lo;
+        },
+        false -> {}
+    };
+    transition {
+        idx >= 65 -> true,
+        bad -> false,
+        _ -> parse_hex65(hex, out, idx + 1)
+    }
+}
+
 machine parse_u64_dec(
     raw: @[u8],
     idx: u64,
@@ -427,14 +469,27 @@ machine is_all_zero_2432(
     }
 }
 
+const KEX_X25519: u8 = 0;
+const KEX_HYBRID: u8 = 1;
+const KEX_P256: u8 = 2;
+const KEX_DUAL: u8 = 3;
+
+data ClientConfig {
+    ca_kind: u8;
+    ca_ed: [u8; 32];
+    ca_p256: [u8; 65];
+    has_utc: bool8;
+    utc_now: i64;
+    kex_mode: u8;
+    preferred_cipher: u16;
+    expect_group: u16;
+    expect_nginx: bool8;
+}
+
 machine connect_tcp(
     race_state: @mutable |race|::Race,
     sockets: |dial|::Live,
-    ca_pub: @[u8; 32],
-    has_utc: bool8,
-    utc_now: i64,
-    use_hybrid: bool8,
-    preferred_cipher: u16
+    cfg: @ClientConfig
 ) -> i32
     blocks?
     terminates?
@@ -442,31 +497,29 @@ machine connect_tcp(
     let progress: |dial|::Progress = blocks? |dial|::step(race_state, sockets, 250);
     transition progress {
         |dial|::Progress::Failed -> 10,
-        |dial|::Progress::More { sockets as pending } -> blocks? connect_tcp(race_state, pending, ca_pub, has_utc, utc_now, use_hybrid, preferred_cipher),
-        |dial|::Progress::Open { flow } -> blocks? run_tls13(flow, ca_pub, has_utc, utc_now, use_hybrid, preferred_cipher)
+        |dial|::Progress::More { sockets as pending } -> blocks? connect_tcp(race_state, pending, cfg),
+        |dial|::Progress::Open { flow } -> blocks? run_tls13(flow, cfg)
     }
 }
 
 machine run_tls13(
     flow: |net|::ConnectedFlow,
-    ca_pub: @[u8; 32],
-    has_utc: bool8,
-    utc_now: i64,
-    use_hybrid: bool8,
-    preferred_cipher: u16
+    cfg: @ClientConfig
 ) -> i32
     blocks?
     terminates?
 {
     mutable st: ClientLoop;
-    st.use_hybrid = use_hybrid;
+    st.use_hybrid = cfg.kex_mode == KEX_HYBRID;
+    st.expect_nginx = cfg.expect_nginx;
     let rand32: [u8; 32] = make_seed(0x41u8);
     let priv32: [u8; 32] = make_seed(0x73u8);
+    let p256_priv32: [u8; 32] = make_seed(0x55u8);
     let mlkem_d: [u8; 32] = make_seed(0x91u8);
     let mlkem_z: [u8; 32] = make_seed(0xa7u8);
     mutable ch_buf: [u8; 2048];
-    let ch_len: u64 = match use_hybrid {
-        true ->
+    let ch_len: u64 = match {
+        cfg.kex_mode == KEX_HYBRID ->
             |pq_tls|::client_begin_hybrid(
                 @mutable st.hybrid,
                 @rand32,
@@ -479,7 +532,30 @@ machine run_tls13(
                 false,
                 @mutable ch_buf[..]
             ),
-        false ->
+        cfg.kex_mode == KEX_P256 ->
+            |tls|::client_begin_p256(
+                @mutable st.hybrid.conn,
+                @rand32,
+                @p256_priv32,
+                "tls13.fixture.test",
+                "http/1.1",
+                true,
+                cfg.preferred_cipher,
+                @mutable ch_buf[..]
+            ),
+        cfg.kex_mode == KEX_DUAL ->
+            |tls|::client_begin_dual_ecdh(
+                @mutable st.hybrid.conn,
+                @rand32,
+                @priv32,
+                @p256_priv32,
+                "tls13.fixture.test",
+                "http/1.1",
+                true,
+                cfg.preferred_cipher,
+                @mutable ch_buf[..]
+            ),
+        _ ->
             |tls|::client_begin_with_cipher(
                 @mutable st.hybrid.conn,
                 @rand32,
@@ -487,21 +563,26 @@ machine run_tls13(
                 "tls13.fixture.test",
                 "http/1.1",
                 true,
-                preferred_cipher,
+                cfg.preferred_cipher,
                 @mutable ch_buf[..]
             )
     };
-    let ca_ok: bool8 = ch_len > 0 && |tls|::client_set_trusted_ca_ed25519(@mutable st.hybrid.conn, ca_pub);
-    let time_ok: bool8 = !has_utc || |tls|::client_set_utc_time(@mutable st.hybrid.conn, utc_now);
+    let ca_ok: bool8 = ch_len > 0 && match cfg.ca_kind == |tls|::KEY_KIND_P256 {
+        true -> |tls|::client_set_trusted_ca_p256(@mutable st.hybrid.conn, @cfg.ca_p256),
+        false -> |tls|::client_set_trusted_ca_ed25519(@mutable st.hybrid.conn, @cfg.ca_ed)
+    };
+    let time_ok: bool8 = !cfg.has_utc || |tls|::client_set_utc_time(@mutable st.hybrid.conn, cfg.utc_now);
     let rc: i32 = match ca_ok && time_ok && blocks? write_all(@flow, @ch_buf[0..ch_len], 0) {
         true -> blocks? pump(@flow, @mutable st, 200),
         false -> 20
     };
     _ = blocks? |net|::NetworkService::close_flow(flow);
-    let time_check_ok: bool8 = !has_utc || st.hybrid.conn.time_verified == 1u8;
-    let wipe_ok: bool8 = !use_hybrid || (st.hybrid.has_pq_secret == 0u8 && st.hybrid.conn.pq_offered == 0u8 && is_all_zero_2432(@st.hybrid.pq_secret_key, 0));
-    let suite_ok: bool8 = preferred_cipher == 0u16 || st.hybrid.conn.cipher_suite == preferred_cipher;
-    let final_rc: i32 = match rc == 0 && (st.hybrid.conn.cert_verified != 1u8 || st.hybrid.conn.cv_verified != 1u8 || !time_check_ok || !wipe_ok || !suite_ok) {
+    let time_check_ok: bool8 = !cfg.has_utc || st.hybrid.conn.time_verified == 1u8;
+    let wipe_ok: bool8 = !st.use_hybrid || (st.hybrid.has_pq_secret == 0u8 && st.hybrid.conn.pq_offered == 0u8 && is_all_zero_2432(@st.hybrid.pq_secret_key, 0));
+    let suite_ok: bool8 = cfg.preferred_cipher == 0u16 || st.hybrid.conn.cipher_suite == cfg.preferred_cipher;
+    let group_ok: bool8 = cfg.expect_group == 0u16 || st.hybrid.conn.negotiated_group == cfg.expect_group;
+    let final_rc: i32 = match rc == 0 && (st.hybrid.conn.cert_verified != 1u8 || st.hybrid.conn.cv_verified != 1u8 || !time_check_ok || !wipe_ok
+            || !suite_ok || !group_ok) {
         true -> 46,
         false -> rc
     };
@@ -892,11 +973,14 @@ machine run_pq_ed25519_selftest(
     let ok10: bool8 = sf10 > 1215 && e10.kind == |tls|::EV_ERROR && e10.error == |tls|::ERR_LOW_ORDER_KEY && cli.conn.state == |tls|::STATE_FAILED
         && cli.has_pq_secret == 0u8 && is_all_zero_2432(@cli.pq_secret_key, 0);
 
+    let p256_rc: i32 = run_p256_selftest();
+
     transition {
         !ok7 -> 67,
         !ok8 -> 68,
         !ok9 -> 69,
         !ok10 -> 70,
+        p256_rc != 0 -> p256_rc,
         _ -> 0
     }
 
@@ -921,19 +1005,253 @@ machine run_pq_ed25519_selftest(
     }
 }
 
+data BuiltCert {
+    length: u64;
+    bytes: [u8; 320];
+}
+
+// Build a canonical RFC 5280 v3 DER leaf certificate with P-256 SPKI (65B uncompressed)
+// signed in pure Omega with `ca_scalar` using ecdsa-with-SHA256 (1.2.840.10045.4.3.2).
+machine build_p256_selftest_cert(
+    ca_scalar: @[u8; 32],
+    leaf_pub65: @[u8; 65]
+) -> BuiltCert
+    ensures result.length <= 320
+{
+    // Exact 213-byte tbsCertificate (3B SEQUENCE header 30 81 d2 + 210B body):
+    mutable tbs: [u8; 213];
+    // 0..38 (38B): 30 81 d2 | v3 (5B) | serial=1 (3B) | sigAlg ecdsa-with-SHA256 (12B) | issuer CN=CA (15B)
+    let hdr: [u8; 38] = [
+        0x30u8, 0x81u8, 0xd2u8, 0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x01u8, 0x01u8, 0x30u8, 0x0au8, 0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8,
+        0x3du8, 0x04u8, 0x03u8, 0x02u8, 0x30u8, 0x0du8, 0x31u8, 0x0bu8, 0x30u8, 0x09u8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8, 0x0cu8, 0x02u8, 0x43u8, 0x41u8
+    ];
+    _ = |slice|::copy_range::<u8>(@hdr[..], @mutable tbs[..], 0, 0, 38);
+    // 38..70 (32B): validity 2026-01-01T00:00:00Z .. 2036-01-01T00:00:00Z
+    let val_hdr: [u8; 4] = [0x30u8, 0x1eu8, 0x17u8, 0x0du8];
+    _ = |slice|::copy_range::<u8>(@val_hdr[..], @mutable tbs[..], 0, 38, 4);
+    _ = |slice|::copy_range::<u8>("260101000000Z", @mutable tbs[..], 0, 42, 13);
+    tbs[55] = 0x17u8;
+    tbs[56] = 0x0du8;
+    _ = |slice|::copy_range::<u8>("360101000000Z", @mutable tbs[..], 0, 57, 13);
+    // 70..113 (43B): subject CN=leaf (17B) + SPKI header for ecPublicKey + prime256v1 (26B)
+    let subj_spki: [u8; 43] = [
+        0x30u8, 0x0fu8, 0x31u8, 0x0du8, 0x30u8, 0x0bu8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8, 0x0cu8, 0x04u8, 0x6cu8, 0x65u8, 0x61u8, 0x66u8, 0x30u8, 0x59u8,
+        0x30u8, 0x13u8, 0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8, 0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8,
+        0x01u8, 0x07u8, 0x03u8, 0x42u8, 0x00u8
+    ];
+    _ = |slice|::copy_range::<u8>(@subj_spki[..], @mutable tbs[..], 0, 70, 43);
+    // 113..178 (65B): uncompressed P-256 public key
+    _ = |slice|::copy_range::<u8>(@leaf_pub65[..], @mutable tbs[..], 0, 113, 65);
+    // 178..213 (35B): extensions [3] SAN = DNS:tls13.example.test
+    let ext_hdr: [u8; 17] = [
+        0xa3u8, 0x21u8, 0x30u8, 0x1fu8, 0x30u8, 0x1du8, 0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x11u8, 0x04u8, 0x16u8, 0x30u8, 0x14u8, 0x82u8, 0x12u8
+    ];
+    _ = |slice|::copy_range::<u8>(@ext_hdr[..], @mutable tbs[..], 0, 178, 17);
+    _ = |slice|::copy_range::<u8>("tls13.example.test", @mutable tbs[..], 0, 195, 18);
+
+    let tbs_digest: [u8; 32] = |sha256|::digest(@tbs[..]);
+    let signed: |p256_sig|::SignOutcome = |p256_sig|::sign_digest_raw(ca_scalar, @tbs_digest);
+    let der_sig: |p256_sig|::DerEncode = |p256_sig|::encode_der_signature(@signed.signature);
+    let slen: u64 = der_sig.length;
+
+    let outer_body_len: u64 = 213 + 12 + 3 + slen;
+    mutable out: [u8; 320];
+    let hdr_len: u64 = match outer_body_len >= 256 {
+        true -> {
+            out[0] = 0x30u8;
+            out[1] = 0x82u8;
+            out[2] = ((outer_body_len >> 8u64) & 0xffu64) as u8;
+            out[3] = (outer_body_len & 0xffu64) as u8;
+            4
+        },
+        false -> {
+            out[0] = 0x30u8;
+            out[1] = 0x81u8;
+            out[2] = outer_body_len as u8;
+            3
+        }
+    };
+    _ = |slice|::copy_range::<u8>(@tbs[..], @mutable out[..], 0, hdr_len, 213);
+    let alg_off: u64 = hdr_len + 213;
+    let outer_alg: [u8; 12] = [
+        0x30u8, 0x0au8, 0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8
+    ];
+    _ = |slice|::copy_range::<u8>(@outer_alg[..], @mutable out[..], 0, alg_off, 12);
+    let sig_off: u64 = alg_off + 12;
+    out[sig_off] = 0x03u8;
+    out[sig_off + 1] = (slen + 1) as u8;
+    out[sig_off + 2] = 0x00u8;
+    _ = |slice|::copy_range::<u8>(@der_sig.bytes[0..slen], @mutable out[..], 0, sig_off + 3, slen);
+    BuiltCert {
+        length: match signed.ok {
+            true -> hdr_len + outer_body_len,
+            false -> 0
+        },
+        bytes: out
+    }
+}
+
+// Exercise 4 full-curve pure-Omega NIST P-256 (secp256r1 ECDHE 0x0017 + ECDSA P-256 0x0403) paths natively:
+//  11. Full secp256r1 ECDHE + ECDSA P-256 CA + UTC validity + CertificateVerify (0x0403) + KeyUpdate + app data
+//  12. Full secp256r1 ECDHE + TLS_AES_256_GCM_SHA384 (146B SHA-384 transcript signed via ECDSA-SHA256)
+//  13. MITM replays genuine P-256 CA-signed cert but signs CertificateVerify with wrong P-256 key -> ERR_BAD_CERT_VERIFY
+//  14. Dual-keyshare (X25519 + secp256r1) client + wrong P-256 CA refusal -> ERR_CERT_MISMATCH
+machine run_p256_selftest(
+) -> i32 {
+    let ca_priv: [u8; 32] = make_seed(0x13u8);
+    let wrong_ca_priv: [u8; 32] = make_seed(0x27u8);
+    let leaf_priv: [u8; 32] = make_seed(0x3bu8);
+    let mitm_priv: [u8; 32] = make_seed(0x4fu8);
+    let c_rand: [u8; 32] = fill_const32(0x11u8);
+    let c_x_priv: [u8; 32] = fill_const32(0x22u8);
+    let c_p256_priv: [u8; 32] = make_seed(0x51u8);
+    let s_rand: [u8; 32] = fill_const32(0x33u8);
+    let s_x_priv: [u8; 32] = fill_const32(0x44u8);
+    let s_p256_priv: [u8; 32] = make_seed(0x63u8);
+
+    let ca_pub: |p256_pt|::UncompressedEncode = |p256_dh|::public_key_from_secret(@ca_priv);
+    let wrong_ca_pub: |p256_pt|::UncompressedEncode = |p256_dh|::public_key_from_secret(@wrong_ca_priv);
+    let leaf_pub: |p256_pt|::UncompressedEncode = |p256_dh|::public_key_from_secret(@leaf_priv);
+    let cert: BuiltCert = build_p256_selftest_cert(@ca_priv, @leaf_pub.bytes);
+
+    mutable cli: |tls|::Connection;
+    mutable srv: |tls|::Connection;
+    mutable ch_wire: [u8; 640];
+    mutable srv_flight: [u8; 1024];
+    mutable cli_flight: [u8; 256];
+    mutable app_buf: [u8; 256];
+    mutable wire_app: [u8; 256];
+
+    // 11. Pure-Omega secp256r1 ECDHE + ECDSA P-256 + ChaCha20-Poly1305 + KeyUpdate + app data
+    let ch11: u64 = |tls|::client_begin_p256(@mutable cli, @c_rand, @c_p256_priv, "tls13.example.test", "http/1.1", true, 0u16, @mutable ch_wire[..]);
+    let ca11: bool8 = |tls|::client_set_trusted_ca_p256(@mutable cli, @ca_pub.bytes);
+    let tm11: bool8 = |tls|::client_set_utc_time(@mutable cli, 1800000000i64);
+    let sf11: u64 = |tls|::server_accept_client_hello_p256(
+        @mutable srv,
+        @s_rand,
+        @s_x_priv,
+        @s_p256_priv,
+        @leaf_priv,
+        @cert.bytes[0..cert.length],
+        @ch_wire[0..ch11],
+        @mutable srv_flight[..]
+    );
+    let e11a: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[0..sf11], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e11b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e11a.consumed..sf11], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e11c: |tls|::StepEvent = |tls|::server_step(@mutable srv, @cli_flight[0..e11b.flight_len], @mutable app_buf[..]);
+    let ku11: u64 = |tls|::write_key_update(@mutable srv, @mutable wire_app[..]);
+    let e11_ku: |tls|::StepEvent = |tls|::client_step(@mutable cli, @wire_app[0..ku11], @mutable app_buf[..], @mutable cli_flight[..]);
+    let app11: u64 = |tls|::write_app_data(@mutable srv, "verified-p256-ecdhe", @mutable wire_app[..]);
+    let e11d: |tls|::StepEvent = |tls|::client_step(@mutable cli, @wire_app[0..app11], @mutable app_buf[..], @mutable cli_flight[..]);
+    let ok11: bool8 = ca_pub.valid && leaf_pub.valid && cert.length > 250 && ca11 && tm11 && sf11 > 300 && e11b.kind == |tls|::EV_ESTABLISHED
+        && cli.negotiated_group == |tls|::GROUP_SECP256R1 && srv.negotiated_group == |tls|::GROUP_SECP256R1 && cli.cert_verified == 1u8 && cli.cv_verified == 1u8
+        && cli.time_verified == 1u8 && cli.peer_key_kind == |tls|::KEY_KIND_P256 && e11c.kind == |tls|::EV_ESTABLISHED && e11_ku.kind == |tls|::EV_KEY_UPDATED
+        && e11d.kind == |tls|::EV_APP_DATA && e11d.app_data_len == 19 && |slice|::bytes_equal(@app_buf[0..19], "verified-p256-ecdhe");
+
+    // 12. Pure-Omega secp256r1 ECDHE + TLS_AES_256_GCM_SHA384 + ECDSA P-256 (0x0403 over 146B SHA-384 signing input!)
+    let ch12: u64 = |tls|::client_begin_p256(
+        @mutable cli,
+        @c_rand,
+        @c_p256_priv,
+        "tls13.example.test",
+        "http/1.1",
+        true,
+        |tls|::CIPHER_AES_256_GCM_SHA384,
+        @mutable ch_wire[..]
+    );
+    _ = |tls|::client_set_trusted_ca_p256(@mutable cli, @ca_pub.bytes);
+    _ = |tls|::client_set_utc_time(@mutable cli, 1800000000i64);
+    let sf12: u64 = |tls|::server_accept_client_hello_p256(
+        @mutable srv,
+        @s_rand,
+        @s_x_priv,
+        @s_p256_priv,
+        @leaf_priv,
+        @cert.bytes[0..cert.length],
+        @ch_wire[0..ch12],
+        @mutable srv_flight[..]
+    );
+    let e12a: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[0..sf12], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e12b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e12a.consumed..sf12], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e12c: |tls|::StepEvent = |tls|::server_step(@mutable srv, @cli_flight[0..e12b.flight_len], @mutable app_buf[..]);
+    let ok12: bool8 = sf12 > 300 && e12b.kind == |tls|::EV_ESTABLISHED && e12c.kind == |tls|::EV_ESTABLISHED && cli.cipher_suite == |tls|::CIPHER_AES_256_GCM_SHA384
+        && cli.negotiated_group == |tls|::GROUP_SECP256R1 && cli.cert_verified == 1u8 && cli.cv_verified == 1u8 && cli.time_verified == 1u8;
+
+    // 13. MITM replays genuine P-256 CA-signed cert but signs CertificateVerify with wrong P-256 key -> ERR_BAD_CERT_VERIFY!
+    let ch13: u64 = |tls|::client_begin_p256(@mutable cli, @c_rand, @c_p256_priv, "tls13.example.test", "http/1.1", true, 0u16, @mutable ch_wire[..]);
+    _ = |tls|::client_set_trusted_ca_p256(@mutable cli, @ca_pub.bytes);
+    _ = |tls|::client_set_utc_time(@mutable cli, 1800000000i64);
+    let sf13: u64 = |tls|::server_accept_client_hello_p256(
+        @mutable srv,
+        @s_rand,
+        @s_x_priv,
+        @s_p256_priv,
+        @mitm_priv,
+        @cert.bytes[0..cert.length],
+        @ch_wire[0..ch13],
+        @mutable srv_flight[..]
+    );
+    let e13a: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[0..sf13], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e13b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e13a.consumed..sf13], @mutable app_buf[..], @mutable cli_flight[..]);
+    let ok13: bool8 = e13b.kind == |tls|::EV_ERROR && e13b.error == |tls|::ERR_BAD_CERT_VERIFY && cli.state == |tls|::STATE_FAILED && cli.cv_verified == 0u8;
+
+    // 14. Dual-keyshare (X25519 + secp256r1) client with wrong P-256 CA -> ERR_CERT_MISMATCH!
+    let ch14: u64 = |tls|::client_begin_dual_ecdh(
+        @mutable cli,
+        @c_rand,
+        @c_x_priv,
+        @c_p256_priv,
+        "tls13.example.test",
+        "http/1.1",
+        true,
+        0u16,
+        @mutable ch_wire[..]
+    );
+    let wca14: bool8 = |tls|::client_set_trusted_ca_p256(@mutable cli, @wrong_ca_pub.bytes);
+    let sf14: u64 = |tls|::server_accept_client_hello_p256(
+        @mutable srv,
+        @s_rand,
+        @s_x_priv,
+        @s_p256_priv,
+        @leaf_priv,
+        @cert.bytes[0..cert.length],
+        @ch_wire[0..ch14],
+        @mutable srv_flight[..]
+    );
+    let e14a: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[0..sf14], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e14b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e14a.consumed..sf14], @mutable app_buf[..], @mutable cli_flight[..]);
+    let ok14: bool8 = ch14 > 200 && wca14 && cli.negotiated_group == |tls|::GROUP_X25519 && e14b.kind == |tls|::EV_ERROR && e14b.error == |tls|::ERR_CERT_MISMATCH
+        && cli.state == |tls|::STATE_FAILED && cli.cert_verified == 0u8;
+
+    transition {
+        !ok11 -> 71,
+        !ok12 -> 72,
+        !ok13 -> 73,
+        !ok14 -> 74,
+        _ -> 0
+    }
+}
+
 public machine main()
     blocks?
     terminates?
 {
-    mutable arg_buf: [u8; 128];
+    mutable arg_buf: [u8; 160];
     let read: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable arg_buf[..]);
     let arg_len: u64 = match read {
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0
     };
     let is_selftest: bool8 = arg_len == 10 && |slice|::bytes_equal(@arg_buf[0..10], "--selftest");
-    mutable ca_pub: [u8; 32];
-    let have_ca: bool8 = !is_selftest && arg_len == 64 && parse_hex32(@arg_buf[0..64], @mutable ca_pub, 0);
+    mutable cfg: ClientConfig;
+    let have_ed_ca: bool8 = !is_selftest && arg_len == 64 && parse_hex32(@arg_buf[0..64], @mutable cfg.ca_ed, 0);
+    let have_p256_ca: bool8 = !is_selftest && arg_len == 130 && parse_hex65(@arg_buf[0..130], @mutable cfg.ca_p256, 0);
+    cfg.ca_kind = match {
+        have_ed_ca -> |tls|::KEY_KIND_ED25519,
+        have_p256_ca -> |tls|::KEY_KIND_P256,
+        _ -> |tls|::KEY_KIND_NONE
+    };
+    let have_ca: bool8 = have_ed_ca || have_p256_ca;
 
     mutable utc_buf: [u8; 32];
     let utc_read: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2, @mutable utc_buf[..]);
@@ -945,8 +1263,8 @@ public machine main()
         true -> parse_u64_dec(@utc_buf[0..utc_len], 0, 0),
         false -> 0
     };
-    let has_utc: bool8 = parsed_utc > 0 && parsed_utc <= 9999999999999;
-    let utc_now: i64 = match has_utc {
+    cfg.has_utc = parsed_utc > 0 && parsed_utc <= 9999999999999;
+    cfg.utc_now = match cfg.has_utc {
         true -> parsed_utc as i64,
         false -> 0i64
     };
@@ -966,18 +1284,34 @@ public machine main()
         false -> 30770u16
     };
 
-    mutable mode_buf: [u8; 16];
+    mutable mode_buf: [u8; 24];
     let mode_read: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(4, @mutable mode_buf[..]);
     let mode_len: u64 = match mode_read {
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0
     };
-    let use_hybrid: bool8 = mode_len == 6 && |slice|::bytes_equal(@mode_buf[0..6], "hybrid");
-    let preferred_cipher: u16 = match {
+    let is_hybrid: bool8 = mode_len == 6 && |slice|::bytes_equal(@mode_buf[0..6], "hybrid");
+    let is_p256: bool8 = mode_len == 4 && |slice|::bytes_equal(@mode_buf[0..4], "p256");
+    let is_p256_aes256: bool8 = mode_len == 11 && |slice|::bytes_equal(@mode_buf[0..11], "p256-aes256");
+    let is_dual: bool8 = mode_len == 4 && |slice|::bytes_equal(@mode_buf[0..4], "dual");
+    let is_nginx: bool8 = mode_len == 5 && |slice|::bytes_equal(@mode_buf[0..5], "nginx");
+    let is_nginx_p256: bool8 = mode_len == 10 && |slice|::bytes_equal(@mode_buf[0..10], "nginx-p256");
+    cfg.kex_mode = match {
+        is_hybrid -> KEX_HYBRID,
+        is_p256 || is_p256_aes256 || is_nginx_p256 -> KEX_P256,
+        is_dual -> KEX_DUAL,
+        _ -> KEX_X25519
+    };
+    cfg.preferred_cipher = match {
         mode_len == 6 && |slice|::bytes_equal(@mode_buf[0..6], "aes128") -> |tls|::CIPHER_AES_128_GCM_SHA256,
-        mode_len == 6 && |slice|::bytes_equal(@mode_buf[0..6], "aes256") -> |tls|::CIPHER_AES_256_GCM_SHA384,
+        (mode_len == 6 && |slice|::bytes_equal(@mode_buf[0..6], "aes256")) || is_p256_aes256 -> |tls|::CIPHER_AES_256_GCM_SHA384,
         _ -> 0u16
     };
+    cfg.expect_group = match is_p256 || is_p256_aes256 || is_dual || is_nginx_p256 {
+        true -> |tls|::GROUP_SECP256R1,
+        false -> 0u16
+    };
+    cfg.expect_nginx = is_nginx || is_nginx_p256;
 
     let code: i32 = match {
         is_selftest -> run_ed25519_selftest(),
@@ -985,7 +1319,7 @@ public machine main()
         _ -> {
             let peer: [|race|::Candidate; 1] = [|race|::Candidate { family: 4, octets: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port: port, scope: 0, grant: 77 }];
             mutable race_state: |race|::Race = |dial|::begin(@peer[..], 4, 50, 10000);
-            blocks? connect_tcp(@mutable race_state, |dial|::Live::Idle { }, @ca_pub, has_utc, utc_now, use_hybrid, preferred_cipher)
+            blocks? connect_tcp(@mutable race_state, |dial|::Live::Idle { }, @cfg)
         }
     };
     |proc|::ProcessExit::exit_process(code)
