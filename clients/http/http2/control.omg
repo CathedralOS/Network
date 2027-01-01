@@ -6,8 +6,8 @@ use events.omg;
 data Event = |events|::Event;
 data Kind = |events|::Kind;
 
-// Track peer send windows (connection + stream 1) for outgoing DATA frames
-// and receive debt for incoming DATA frames.
+// Track peer send windows (connection + active stream) for outgoing DATA frames
+// and receive debt (connection + active stream) for incoming DATA frames.
 public data Peer {
     acknowledged: bool8;
     submitted: bool8;
@@ -21,6 +21,20 @@ public data Peer {
     last: u64;
     stream_sent: u64;
     body_done: bool8;
+    stream_id: u64;
+    stream_debt: u64;
+}
+
+machine active_stream(
+    peer: @Peer
+) -> u64
+    ensures result >= 1
+    reaches none
+{
+    transition peer.stream_id == 0 {
+        true -> 1,
+        false -> peer.stream_id
+    }
 }
 
 machine integer(
@@ -96,6 +110,7 @@ machine manage(
 ) -> Event {
     let ack: bool8 = (frame.flags & 1) != 0;
     let kind: u8 = frame.kind;
+    let sid: u64 = active_stream(@$peer);
     let progress: Event = Event { kind: Kind::Progress, .. };
     let invalid: Event = Event { kind: Kind::Invalid, .. };
     let limit: Event = Event { kind: Kind::Limit, .. };
@@ -125,13 +140,14 @@ machine manage(
                 false -> invalid
             }
         },
-        kind == |frame|::WINDOW_UPDATE && frame.stream == 1 && peer.submitted -> {
+        kind == |frame|::WINDOW_UPDATE && frame.stream == sid && peer.submitted -> {
             peer.extra = peer.extra +| frame.value;
             match peer.initial +| peer.extra <= 2147483647 {
                 true -> progress,
                 false -> invalid
             }
         },
+        kind == |frame|::WINDOW_UPDATE && frame.stream >= 1 && frame.stream < sid && (frame.stream % 2) == 1 && peer.submitted -> progress,
         kind == |frame|::GOAWAY -> {
             let last: u64 = integer(payload, 0) & 0x7fffffff;
             let increased: bool8 = peer.draining && last > peer.last;
@@ -139,11 +155,12 @@ machine manage(
             peer.draining = true;
             match {
                 increased -> invalid,
-                frame.value != 0 || last == 0 || !peer.submitted -> Event { kind: Kind::Reset, .. },
+                frame.value != 0 || last < sid || !peer.submitted -> Event { kind: Kind::Reset, .. },
                 _ -> progress
             }
         },
-        kind == |frame|::RST_STREAM && frame.stream == 1 && peer.submitted -> Event { kind: Kind::Reset, .. },
+        kind == |frame|::RST_STREAM && frame.stream == sid && peer.submitted -> Event { kind: Kind::Reset, .. },
+        kind == |frame|::RST_STREAM && frame.stream >= 1 && frame.stream < sid && (frame.stream % 2) == 1 && peer.submitted -> progress,
         kind == |frame|::PRIORITY || kind > 9 -> progress,
         _ -> invalid
     };
@@ -156,19 +173,47 @@ machine charge(
     output: @mutable [u8],
     event: @mutable Event
 ) {
+    let sid: u64 = active_stream(@$peer);
     peer.debt = peer.debt +| length;
+    peer.stream_debt = peer.stream_debt +| length;
+    let send_conn: bool8 = peer.debt >= 32768;
+    let send_stream: bool8 = !event.complete && peer.stream_debt >= 32768;
     match {
-        peer.debt > 65535 -> {
+        peer.debt > 65535 || peer.stream_debt > 65535 -> {
             event.kind = Kind::Invalid;
             event.complete = false;
         },
-        peer.debt < 32768 || event.complete -> {},
-        output.length >= 26 && |write|::window(output, 0, peer.debt) && |write|::window(@mutable output[13..], 1, peer.debt) -> {
-            peer.debt = 0;
-            event.write = 26;
-        },
-        _ -> {
-            event.kind = Kind::Limit;
-        }
+        event.complete || (!send_conn && !send_stream) -> {},
+        send_conn && send_stream ->
+            match output.length >= 26 && |write|::window(output, 0, peer.debt) && |write|::window(@mutable output[13..], sid, peer.stream_debt) {
+                true -> {
+                    peer.debt = 0;
+                    peer.stream_debt = 0;
+                    event.write = 26;
+                },
+                false -> {
+                    event.kind = Kind::Limit;
+                }
+            },
+        send_conn ->
+            match output.length >= 13 && |write|::window(output, 0, peer.debt) {
+                true -> {
+                    peer.debt = 0;
+                    event.write = 13;
+                },
+                false -> {
+                    event.kind = Kind::Limit;
+                }
+            },
+        _ ->
+            match output.length >= 13 && |write|::window(output, sid, peer.stream_debt) {
+                true -> {
+                    peer.stream_debt = 0;
+                    event.write = 13;
+                },
+                false -> {
+                    event.kind = Kind::Limit;
+                }
+            }
     };
 }

@@ -20,6 +20,7 @@ public data Session {
     frames: u64;
     started: bool8;
     stopped: bool8;
+    failed: bool8;
 }
 
 public machine begin(
@@ -33,6 +34,7 @@ public machine begin(
         && |write|::preface(output);
     session.started = true;
     session.stopped = !allowed;
+    session.failed = !allowed;
     session.response.limit = limit;
     session.response.head_request = false;
     session.peer.initial = 65535;
@@ -40,6 +42,8 @@ public machine begin(
     session.peer.headers = 4294967295;
     session.peer.concurrent = 4294967295;
     session.peer.body_done = true;
+    session.peer.stream_id = 1;
+    session.peer.stream_debt = 0;
     transition allowed {
         true -> 39,
         false -> 0
@@ -47,7 +51,7 @@ public machine begin(
 }
 
 // Start a full-method HTTP/2 request (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS)
-// with optional caller headers and optional flow-controlled DATA upload.
+// with optional caller headers and optional flow-controlled DATA upload on stream 1.
 public machine begin_request(
     session: @mutable Session,
     target: @|url|::Target,
@@ -60,7 +64,7 @@ public machine begin_request(
 ) -> u64
     ensures result == 0 || result == 39
     ensures result == 0
-        || (session.started && !session.stopped && session.peer.connection == 65535 && session.peer.initial == 65535 && session.peer.stream_sent == 0)
+        || (session.started && !session.stopped && !session.failed && session.peer.stream_id == 1 && session.peer.connection == 65535 && session.peer.initial == 65535 && session.peer.stream_sent == 0)
     reaches none
 {
     let allowed: bool8 = !session.started && !session.stopped && limit <= 16777216 && |request|::prepare_request(
@@ -74,6 +78,7 @@ public machine begin_request(
     ) && |write|::preface(output);
     session.started = true;
     session.stopped = !allowed;
+    session.failed = !allowed;
     session.response.limit = limit;
     session.response.head_request = session.request.head_request;
     session.peer.initial = 65535;
@@ -83,13 +88,135 @@ public machine begin_request(
     session.peer.headers = 4294967295;
     session.peer.concurrent = 4294967295;
     session.peer.body_done = !has_body;
+    session.peer.stream_id = 1;
+    session.peer.stream_debt = 0;
     transition allowed {
         true -> 39,
         false -> 0
     }
 }
 
-// Effective outgoing stream-1 send window (bounded by both connection and stream windows).
+// Start the next sequential odd client stream (3, 5, 7, ...) on an already-connected
+// HTTP/2 session after the previous stream completed cleanly.
+// Preserves the connection HPACK dynamic table, server SETTINGS, and connection send window.
+// Emits any pending connection WINDOW_UPDATE (>= 32768 debt) followed by the new HEADERS frame.
+// Refuses fail-closed on unstarted, active, failed, draining (GOAWAY), or exhausted-stream-ID sessions
+// without mutating `peer.stream_id` or `peer.connection`.
+public machine next_request(
+    session: @mutable Session,
+    target: @|url|::Target,
+    method: @[u8],
+    extra_headers: @[u8],
+    has_body: bool8,
+    content_length: u64,
+    limit: u64,
+    output: @mutable [u8]
+) -> u64
+    ensures result <= output.length
+    ensures result == 0
+        || (session.started && !session.stopped && !session.failed && session.peer.submitted && embed(session.peer.stream_id) == embed(old(session.peer.stream_id)) + 2 && session.peer.stream_id % 2 == 1 && session.peer.stream_sent == 0 && session.peer.stream_debt == 0 && session.peer.connection == old(session.peer.connection))
+    ensures result != 0 || (session.peer.stream_id == old(session.peer.stream_id) && session.peer.connection == old(session.peer.connection))
+    reaches none
+{
+    let cur_id: u64 = session.peer.stream_id;
+    let id_ok: bool8 = cur_id >= 1 && cur_id <= 0x7ffffffdu64 && (cur_id % 2) == 1;
+    let next_id: u64 = match id_ok {
+        true -> cur_id + 2,
+        false -> 1
+    };
+    let can_reuse: bool8 = session.started && session.stopped && !session.failed && session.peer.submitted && !session.peer.draining && session.peer.concurrent > 0
+        && id_ok && (next_id % 2) == 1 && limit <= 16777216 && session.frames < 65536;
+    transition !can_reuse {
+        true -> 0,
+        false -> prepare_next(session, next_id, target, method, extra_headers, has_body, content_length, limit, output)
+    }
+
+    machine prepare_next(
+        s: @mutable Session,
+        next_id: u64,
+        tgt: @|url|::Target,
+        meth: @[u8],
+        xhdr: @[u8],
+        has_b: bool8,
+        clen: u64,
+        lim: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires s.started && s.stopped && !s.failed && s.peer.submitted && !s.peer.draining
+        requires s.peer.stream_id >= 1 && s.peer.stream_id <= 0x7ffffffdu64 && (s.peer.stream_id % 2) == 1
+        requires next_id == s.peer.stream_id + 2 && (next_id % 2) == 1 && lim <= 16777216
+        ensures result <= out.length
+        ensures result == 0
+            || (s.started && !s.stopped && !s.failed && s.peer.submitted && s.peer.stream_id == next_id && (s.peer.stream_id % 2) == 1 && s.peer.stream_sent == 0 && s.peer.stream_debt == 0 && s.peer.connection == old(s.peer.connection))
+        ensures result != 0 || (s.peer.stream_id == old(s.peer.stream_id) && s.peer.connection == old(s.peer.connection))
+        reaches none
+    {
+        mutable req: |request|::Request;
+        let prep_ok: bool8 = |request|::prepare_request(@mutable req, tgt, meth, xhdr, has_b, clen, next_id) && req.charge <= s.peer.headers && req.size >= 9
+            && req.size <= 8704;
+        let send_wu: bool8 = s.peer.debt >= 32768 && s.peer.debt <= 65535;
+        let wu_len: u64 = match send_wu {
+            true -> 13,
+            false -> 0
+        };
+        let fits: bool8 = prep_ok && wu_len <= out.length && req.size <= out.length - wu_len;
+        let wu_ok: bool8 = fits && (!send_wu || |write|::window(out, 0, s.peer.debt));
+        let copy_ok: bool8 = wu_ok && |slice|::copy_bytes_range(@req.bytes[..], out, 0, wu_len, req.size);
+        transition !copy_ok {
+            true -> 0,
+            false -> commit_next(s, @req, next_id, send_wu, has_b, lim, wu_len + req.size)
+        }
+    }
+
+    machine commit_next(
+        s: @mutable Session,
+        req: @|request|::Request,
+        next_id: u64,
+        cleared_wu: bool8,
+        has_b: bool8,
+        lim: u64,
+        total_out: u64
+    ) -> u64
+        requires s.started
+            && !s.failed
+            && s.peer.submitted
+            && s.peer.stream_id <= 0x7ffffffdu64
+            && next_id == s.peer.stream_id + 2
+            && (next_id % 2) == 1
+            && total_out > 0
+        ensures result == total_out
+        ensures s.started && !s.stopped && !s.failed && s.peer.submitted && s.peer.stream_id == next_id && (s.peer.stream_id % 2) == 1
+        ensures s.peer.stream_sent == 0 && s.peer.stream_debt == 0 && s.peer.connection == old(s.peer.connection)
+        reaches none
+    {
+        s.request.size = req.size;
+        s.request.charge = req.charge;
+        s.request.head_request = req.head_request;
+        s.request.has_body = req.has_body;
+        mutable fresh_resp: |response|::Response;
+        fresh_resp.limit = lim;
+        fresh_resp.head_request = req.head_request;
+        s.response = fresh_resp;
+        s.decoder.used = 0;
+        s.decoder.ending = false;
+        s.decoder.information = 0;
+        s.peer.extra = 0;
+        s.peer.stream_sent = 0;
+        s.peer.stream_debt = 0;
+        s.peer.body_done = !has_b;
+        s.peer.stream_id = next_id;
+        match cleared_wu {
+            true -> {
+                s.peer.debt = 0;
+            },
+            false -> {}
+        };
+        s.stopped = false;
+        total_out
+    }
+}
+
+// Effective outgoing active-stream send window (bounded by both connection and stream windows).
 public machine send_window(
     session: @Session
 ) -> u64
@@ -105,7 +232,7 @@ public machine send_window(
     }
 }
 
-// Emit one flow-controlled HTTP/2 DATA frame for stream 1 into `output`.
+// Emit one flow-controlled HTTP/2 DATA frame for the active stream into `output`.
 // Returns 0 when blocked on flow control, before HEADERS submission, or after END_STREAM;
 // otherwise returns `9 + payload_len` and deducts exact payload credit from both windows.
 public machine write_data(
@@ -173,7 +300,8 @@ public machine write_data(
             true -> 1u8,
             false -> 0u8
         };
-        let hdr_ok: bool8 = |write|::header(dst, |frame|::DATA, flags, 1, plen);
+        let sid: u64 = |control|::active_stream(@s.peer);
+        let hdr_ok: bool8 = |write|::header(dst, |frame|::DATA, flags, sid, plen);
         let copy_ok: bool8 = hdr_ok && (plen == 0 || |slice|::copy_bytes_range(src, dst, 0, 9, plen));
         transition copy_ok {
             false -> 0,
@@ -214,11 +342,12 @@ machine process(
     let start: u64 = session.input.position;
     let stop: u64 = session.input.stop;
     let kind: u8 = frame.kind;
+    let sid: u64 = |control|::active_stream(@session.peer);
     let result: Event = match {
         start > stop || stop > 16393 -> Event { kind: Kind::Invalid, .. },
         kind != |frame|::HEADERS && kind != |frame|::CONTINUATION && kind != |frame|::DATA ->
             |control|::apply(@mutable session.peer, @session.request, @frame, @session.input.bytes[start..stop], output),
-        frame.stream != 1 || !session.peer.submitted -> Event { kind: Kind::Invalid, .. },
+        frame.stream != sid || !session.peer.submitted -> Event { kind: Kind::Invalid, .. },
         kind == |frame|::DATA -> {
             mutable event: Event = |response|::body(@mutable session.response, frame.size, frame.end_stream);
             match !|events|::failed(event.kind) {
@@ -257,6 +386,8 @@ public machine receive(
             event
         }
     };
-    session.stopped = result.complete || |events|::failed(result.kind);
+    let is_fail: bool8 = |events|::failed(result.kind);
+    session.failed = session.failed || is_fail;
+    session.stopped = result.complete || is_fail;
     result
 }

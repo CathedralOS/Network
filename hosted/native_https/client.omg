@@ -158,6 +158,7 @@ data StreamContext {
     rx_used: u64;
     head_done: bool8;
     is_head_request: bool8;
+    keep_alive: bool8;
     body_mode: u8;
     content_length: u64;
     body_offset: u64;
@@ -245,6 +246,7 @@ machine parse_rx_head(
         },
         parsed.status == |http_stream|::OK -> {
             ctx.head_done = true;
+            ctx.keep_alive = parsed.keep_alive;
             ctx.status_code = parsed.status_code as u64;
             ctx.body_mode = parsed.body_mode;
             ctx.content_length = parsed.content_length;
@@ -513,6 +515,28 @@ machine h2_drain(
     }
 }
 
+machine compact_h2_bytes(
+    arr: @mutable [u8; 16384],
+    src_off: u64,
+    count: u64,
+    idx: u64
+)
+    requires src_off <= 16384 && count <= 16384 && count <= 16384 - src_off && idx <= count
+    terminates by count - idx
+{
+    match idx < count {
+        true -> {
+            let s: u64 = src_off + idx;
+            arr[idx] = arr[s];
+        },
+        false -> {}
+    };
+    transition idx >= count {
+        true -> {},
+        false -> compact_h2_bytes(arr, src_off, count, idx + 1)
+    }
+}
+
 machine h2_turn(
     state: @mutable TransferState,
     ctx: @mutable H2Context,
@@ -525,14 +549,28 @@ machine h2_turn(
     reaches |clock|::TimeHost
     terminates?
 {
+    let off: u64 = ctx.offset;
+    let sz: u64 = ctx.size;
     let valid: bool8 = match {
         eof -> false,
         bytes.length == 0 -> true,
-        ctx.offset != ctx.size || bytes.length > 16384 -> false,
+        off > sz || sz > 16384 -> false,
         _ -> {
-            ctx.offset = 0;
-            ctx.size = bytes.length;
-            |slice|::copy_bytes_range(bytes, @mutable ctx.bytes[..], 0, 0, bytes.length)
+            let rem: u64 = sz - off;
+            match bytes.length <= 16384 - rem {
+                false -> false,
+                true -> {
+                    match off > 0 && rem > 0 {
+                        true -> {
+                            compact_h2_bytes(@mutable ctx.bytes, off, rem, 0);
+                        },
+                        false -> {}
+                    };
+                    ctx.offset = 0;
+                    ctx.size = rem + bytes.length;
+                    |slice|::copy_bytes_range(bytes, @mutable ctx.bytes[..], 0, rem, bytes.length)
+                }
+            }
         }
     };
     transition valid {
@@ -840,4 +878,424 @@ machine run_request(
         }
     };
     resp
+}
+
+// Linear TCP socket wrapper for a persistent pure-Omega TLS 1.3 HTTPS session.
+// Omega's linear resource checker guarantees callers cannot leak an open socket:
+// every `Opened.handle` MUST be consumed by `close(handle, @mutable session, budget)`.
+public data ConnectionHandle {
+    case Closed;
+    case Live(flow: |net|::ConnectedFlow);
+}
+
+// Caller-owned state for a persistent pure-Omega TLS 1.3 HTTPS/1.1 keep-alive
+// or multi-stream HTTP/2 connection. Zero heap allocation, zero large return copies.
+public data SessionState {
+    protocol: u8;
+    origin: [u8; 267];
+    origin_length: u64;
+    port: u16;
+    open: bool8;
+    h2_started: bool8;
+    requests_completed: u64;
+    cipher_suite: u16;
+    negotiated_group: u16;
+    selected: |race|::Candidate;
+    buf: |channel|::ChannelBuffers;
+    h2: H2Context;
+}
+
+public data Opened {
+    handle: ConnectionHandle;
+    response: Response;
+}
+
+// Establish a persistent pure-Omega TLS 1.3 HTTPS connection pinned to `grant`
+// (for example, `"https://app.native.test:30760"`).
+// For `PROTO_HTTP2`, requires RFC 7301 ALPN `"h2"` negotiation during the handshake.
+public machine open(
+    session: @mutable SessionState,
+    protocol: u8,
+    grant: @[u8],
+    endpoints: @[|race|::Candidate],
+    policy: @SecurityPolicy,
+    budget: Window
+) -> Opened
+    blocks?
+    terminates?
+{
+    session.open = false;
+    session.h2_started = false;
+    session.requests_completed = 0;
+    session.protocol = protocol;
+    mutable resp: Response;
+    resp.protocol = protocol;
+    let target: |url|::Target = |url|::prepare(grant);
+    let start: u64 = now_ms();
+    let deadline: u64 = budget.deadline;
+    mutable grants: |race|::Race = |race|::begin(endpoints, budget.preferred, budget.delay_ms as u64, start, deadline);
+    let origin_len: u64 = target.origin_length;
+    let host_len: u64 = target.host_length;
+    let proto_ok: bool8 = protocol == PROTO_HTTP11 || protocol == PROTO_HTTP2;
+    let anchor_ok: bool8 = policy.anchor.kind == KEY_KIND_ED25519 || policy.anchor.kind == KEY_KIND_P256;
+    let req_ok: bool8 = proto_ok && anchor_ok && target.status == |url|::OK && target.host_kind == |url|::DOMAIN && target.tls && origin_len > 0
+        && origin_len <= 267 && |slice|::bytes_equal(@target.origin[..origin_len], grant) && host_len > 0 && host_len <= 253 && grants.status == |race|::RUNNING
+        && grants.count > 0 && grants.entries[0].port == target.port;
+    let pre_err: u8 = match {
+        deadline == 0 || deadline -| start > 300000 || !req_ok -> REFUSED,
+        start >= deadline -> TIMEOUT,
+        _ -> OK
+    };
+    resp.outcome = pre_err;
+    transition pre_err != OK {
+        true -> Opened { handle: ConnectionHandle::Closed { }, response: resp },
+        false -> blocks? dial_persistent(session, protocol, @mutable grants, |dial|::Live::Idle { }, @target, policy, resp)
+    }
+
+    machine dial_persistent(
+        sess: @mutable SessionState,
+        proto: u8,
+        race_state: @mutable |race|::Race,
+        sockets: |dial|::Live,
+        tgt: @|url|::Target,
+        pol: @SecurityPolicy,
+        in_resp: Response
+    ) -> Opened
+        blocks?
+        terminates?
+    {
+        mutable out_resp: Response = in_resp;
+        let progress: |dial|::Progress = blocks? |dial|::step(race_state, sockets, 250);
+        out_resp.attempts = race_state.launched;
+        let fail_code: u8 = match race_state.status == |race|::TIMEOUT || now_ms() >= race_state.deadline {
+            true -> TIMEOUT,
+            false -> CONNECT_FAILED
+        };
+        out_resp.outcome = fail_code;
+        transition progress {
+            |dial|::Progress::Failed -> Opened { handle: ConnectionHandle::Closed { }, response: out_resp },
+            |dial|::Progress::More { sockets as pending } -> blocks? dial_persistent(sess, proto, race_state, pending, tgt, pol, out_resp),
+            |dial|::Progress::Open { flow } -> blocks? handshake_persistent(sess, proto, @$race_state, flow, tgt, pol, out_resp)
+        }
+    }
+
+    machine handshake_persistent(
+        sess: @mutable SessionState,
+        proto: u8,
+        race_state: @|race|::Race,
+        flow: |net|::ConnectedFlow,
+        tgt: @|url|::Target,
+        pol: @SecurityPolicy,
+        in_resp: Response
+    ) -> Opened
+        blocks?
+        terminates?
+    {
+        mutable out_resp: Response = in_resp;
+        let winner: u64 = race_state.winner;
+        let host_len: u64 = tgt.host_length;
+        let origin_len: u64 = tgt.origin_length;
+        let meta_ok: bool8 = winner < 16 && winner < race_state.count && host_len > 0 && host_len <= 253 && origin_len > 0 && origin_len <= 267;
+        let rc: u8 = match !meta_ok {
+            true -> CONNECT_FAILED,
+            false -> {
+                out_resp.selected = race_state.entries[winner];
+                let alpn: @[u8] = match proto == PROTO_HTTP2 {
+                    true -> "h2",
+                    false -> "http/1.1"
+                };
+                let sr: |channel|::SessionResult = blocks? |channel|::handshake(
+                    @mutable sess.buf,
+                    @flow,
+                    @tgt.host [..host_len],
+                    alpn,
+                    proto == PROTO_HTTP2,
+                    pol,
+                    race_state.deadline
+                );
+                out_resp.cipher_suite = sr.cipher_suite;
+                out_resp.negotiated_group = sr.negotiated_group;
+                out_resp.tls_error = sr.tls_error;
+                map_tls_status(sr.status)
+            }
+        };
+        out_resp.outcome = rc;
+        transition rc == OK && meta_ok {
+            true -> commit_open(sess, flow, tgt, out_resp, origin_len),
+            false -> blocks? abort_open(flow, out_resp)
+        }
+    }
+
+    machine abort_open(
+        flow: |net|::ConnectedFlow,
+        out_resp: Response
+    ) -> Opened
+        blocks?
+    {
+        _ = blocks? |net|::NetworkService::close_flow(flow);
+        Opened { handle: ConnectionHandle::Closed { }, response: out_resp }
+    }
+
+    machine commit_open(
+        sess: @mutable SessionState,
+        flow: |net|::ConnectedFlow,
+        tgt: @|url|::Target,
+        out_resp: Response,
+        origin_len: u64
+    ) -> Opened
+        requires origin_len > 0 && origin_len <= 267
+    {
+        _ = |slice|::copy_bytes_range(@tgt.origin[..], @mutable sess.origin[..], 0, 0, origin_len);
+        sess.origin_length = origin_len;
+        sess.port = tgt.port;
+        sess.cipher_suite = out_resp.cipher_suite;
+        sess.negotiated_group = out_resp.negotiated_group;
+        sess.selected = out_resp.selected;
+        mutable fresh_h2: H2Context;
+        sess.h2 = fresh_h2;
+        sess.h2_started = false;
+        sess.requests_completed = 0;
+        sess.open = true;
+        Opened {
+            handle: ConnectionHandle::Live { flow: flow },
+            response: out_resp
+        }
+    }
+}
+
+// Send one HTTP/1.1 (keep-alive) or HTTP/2 (sequential odd stream 1, 3, 5, ...) request
+// over an already-authenticated persistent pure-Omega TLS 1.3 connection.
+// Refuses fail-closed on closed handle/session, origin/port mismatch, or invalid headers
+// without closing or corrupting a healthy session on preflight refusal.
+public machine send(
+    handle: @ConnectionHandle,
+    session: @mutable SessionState,
+    method: @[u8],
+    address: @[u8],
+    extra_headers: @[u8],
+    request_body: @[u8],
+    budget: Window,
+    response_body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    mutable resp: Response;
+    resp.protocol = session.protocol;
+    resp.cipher_suite = session.cipher_suite;
+    resp.negotiated_group = session.negotiated_group;
+    resp.selected = session.selected;
+    resp.outcome = REFUSED;
+    transition handle {
+        ConnectionHandle::Closed -> resp,
+        ConnectionHandle::Live { flow } -> blocks? send_on_flow(flow, session, method, address, extra_headers, request_body, budget, response_body, resp)
+    }
+
+    machine send_on_flow(
+        flow: @|net|::ConnectedFlow,
+        sess: @mutable SessionState,
+        meth: @[u8],
+        addr: @[u8],
+        xhdr: @[u8],
+        req_body: @[u8],
+        bgt: Window,
+        resp_body: @mutable [u8],
+        init_resp: Response
+    ) -> Response
+        blocks?
+        terminates?
+    {
+        mutable r: Response = init_resp;
+        let target: |url|::Target = |url|::prepare(addr);
+        let start: u64 = now_ms();
+        let deadline: u64 = bgt.deadline;
+        let origin_len: u64 = target.origin_length;
+        let sess_olen: u64 = sess.origin_length;
+        let path_len: u64 = target.path_length;
+        let auth_len: u64 = target.authority_length;
+        let proto: u8 = sess.protocol;
+        let origin_ok: bool8 = sess.open && (proto == PROTO_HTTP11 || proto == PROTO_HTTP2) && target.status == |url|::OK && target.host_kind == |url|::DOMAIN
+            && target.tls && origin_len > 0 && origin_len <= 267 && origin_len == sess_olen && sess_olen <= 267 && |slice|::bytes_equal(
+            @target.origin[..origin_len],
+            @sess.origin[..sess_olen]
+        ) && target.port == sess.port && path_len > 0 && path_len <= 4096 && auth_len > 0 && auth_len <= 259 && valid_method(meth) && valid_extra_headers(xhdr)
+            && req_body.length <= MAX_UPLOAD_BYTES;
+        let is_head: bool8 = |slice|::bytes_equal(meth, "HEAD");
+        let has_body: bool8 = req_body.length > 0;
+        mutable head_buf: [u8; 8720];
+        let h1_len: u64 = match origin_ok && proto == PROTO_HTTP11 {
+            true ->
+                |http_stream|::write_request_head(
+                    @mutable head_buf[..],
+                    meth,
+                    @target.path[..path_len],
+                    @target.authority[..auth_len],
+                    false,
+                    has_body,
+                    req_body.length,
+                    false,
+                    true,
+                    xhdr
+                ),
+            false -> 0
+        };
+        let h2_init_len: u64 = match {
+            !origin_ok || proto != PROTO_HTTP2 -> 0,
+            !sess.h2_started -> {
+                mutable preflight: |h2_session|::Session;
+                mutable pre_out: [u8; 39];
+                let ok_pre: bool8 = |h2_session|::begin_request(
+                    @mutable preflight,
+                    @target,
+                    meth,
+                    xhdr,
+                    has_body,
+                    req_body.length,
+                    resp_body.length,
+                    @mutable pre_out[..]
+                ) == 39;
+                match ok_pre {
+                    true ->
+                        |h2_session|::begin_request(
+                            @mutable sess.h2.client,
+                            @target,
+                            meth,
+                            xhdr,
+                            has_body,
+                            req_body.length,
+                            resp_body.length,
+                            @mutable head_buf[..]
+                        ),
+                    false -> 0
+                }
+            },
+            _ -> |h2_session|::next_request(@mutable sess.h2.client, @target, meth, xhdr, has_body, req_body.length, resp_body.length, @mutable head_buf[..])
+        };
+        let init_len: u64 = match proto == PROTO_HTTP11 {
+            true -> h1_len,
+            false -> h2_init_len
+        };
+        let pre_err: u8 = match {
+            deadline == 0 || deadline -| start > 300000 || !origin_ok || init_len == 0 || init_len > 8720 -> REFUSED,
+            start >= deadline -> TIMEOUT,
+            _ -> OK
+        };
+        match pre_err != OK {
+            true -> {
+                r.outcome = pre_err;
+            },
+            false -> {
+                mutable st: TransferState;
+                st.upload_length = req_body.length;
+                st.body_limit = resp_body.length;
+                let up_ok: bool8 = req_body.length == 0 || |slice|::copy_bytes_range(req_body, @mutable st.upload[..], 0, 0, req_body.length);
+                match !up_ok {
+                    true -> {
+                        r.outcome = LIMIT;
+                    },
+                    false -> {
+                        let rc: u8 = match proto == PROTO_HTTP2 {
+                            true -> {
+                                sess.h2_started = true;
+                                sess.h2.status_code = 0;
+                                let sr: |channel|::SessionResult = blocks? |channel|::exchange::<TransferState, H2Context, h2_turn>(
+                                    @mutable sess.buf,
+                                    flow,
+                                    @head_buf[0..init_len],
+                                    deadline,
+                                    @mutable st,
+                                    @mutable sess.h2
+                                );
+                                r.status = sess.h2.status_code;
+                                r.tls_error = sr.tls_error;
+                                let mapped: u8 = map_tls_status(sr.status);
+                                match mapped != OK || sess.h2.client.failed || sess.h2.client.peer.draining {
+                                    true -> {
+                                        sess.open = false;
+                                    },
+                                    false -> {}
+                                };
+                                mapped
+                            },
+                            false -> {
+                                mutable ctx: StreamContext;
+                                ctx.is_head_request = is_head;
+                                let sr: |channel|::SessionResult = blocks? |channel|::exchange::<TransferState, StreamContext, http11_turn>(
+                                    @mutable sess.buf,
+                                    flow,
+                                    @head_buf[0..init_len],
+                                    deadline,
+                                    @mutable st,
+                                    @mutable ctx
+                                );
+                                r.status = ctx.status_code;
+                                r.tls_error = sr.tls_error;
+                                let mapped: u8 = map_tls_status(sr.status);
+                                let exact_end: bool8 = match {
+                                    ctx.body_mode == |http_wire|::BODY_NONE -> ctx.body_offset == ctx.rx_used,
+                                    ctx.body_mode == |http_wire|::BODY_LENGTH -> ctx.body_offset +| ctx.content_length == ctx.rx_used,
+                                    ctx.body_mode == |http_wire|::BODY_CHUNKED -> ctx.chunk_cursor == ctx.rx_used,
+                                    _ -> false
+                                };
+                                match mapped != OK || !ctx.keep_alive || !exact_end {
+                                    true -> {
+                                        sess.open = false;
+                                    },
+                                    false -> {}
+                                };
+                                mapped
+                            }
+                        };
+                        r.outcome = rc;
+                        match rc == OK {
+                            true -> {
+                                let blen: u64 = st.body_length;
+                                let copied: bool8 = blen <= MAX_RESPONSE_BYTES && blen <= resp_body.length && (blen == 0 || |slice|::copy_bytes_range(
+                                    @st.body[..],
+                                    resp_body,
+                                    0,
+                                    0,
+                                    blen
+                                ));
+                                match copied {
+                                    true -> {
+                                        r.length = blen;
+                                        sess.requests_completed = sess.requests_completed +| 1;
+                                    },
+                                    false -> {
+                                        r.outcome = LIMIT;
+                                        r.length = 0;
+                                        sess.open = false;
+                                    }
+                                };
+                            },
+                            false -> {
+                                r.length = 0;
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        r
+    }
+}
+
+// Cleanly close a persistent pure-Omega TLS 1.3 connection (sending close_notify and closing the socket).
+public machine close(
+    handle: ConnectionHandle,
+    session: @mutable SessionState,
+    budget: Window
+)
+    blocks?
+    terminates?
+{
+    session.open = false;
+    match handle {
+        ConnectionHandle::Closed -> {},
+        ConnectionHandle::Live { flow } -> {
+            blocks? |channel|::close(@mutable session.buf, @flow, budget.deadline);
+            _ = blocks? |net|::NetworkService::close_flow(flow);
+        }
+    };
 }

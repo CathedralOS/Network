@@ -31,7 +31,15 @@ filesystem reads**:
   [`clients/http/http2/session.omg`](../../clients/http/http2/session.omg) for
   full-method (`GET`, `HEAD`, 24 KiB streaming `POST`, `PUT`, `DELETE`)
   requests over TLS 1.3.
+- **Persistent connection reuse (`open` / `send` / `close`):** Caller-owned
+  `SessionState` + linear `ConnectionHandle` (compile-time socket-leak
+  prevention) reuse one authenticated TLS 1.3 connection across sequential
+  HTTP/1.1 keep-alive requests (honoring server `Connection: close` retirement)
+  or sequential odd HTTP/2 streams (`1, 3, 5, ...` via `next_request`,
+  preserving HPACK dynamic table state and connection flow-control windows)
+  while enforcing strict origin pinning on every request.
 
 Verify live against non-root `nginx` serving a 2-cert ECDSA P-256 chain
-(including the `ldd` static-ELF `not a dynamic executable` check under a strict
-3 MiB stack) with `make -f tests/native_https/Makefile check`.
+(including single-connection `$connection_requests` keep-alive and HTTP/2
+multi-stream reuse plus the `ldd` static-ELF `not a dynamic executable` check
+under a strict 3 MiB stack) with `make -f tests/native_https/Makefile check`.

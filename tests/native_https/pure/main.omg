@@ -458,6 +458,262 @@ machine run_tests(
     }
 }
 
+// Verify HTTP/1.1 keep-alive reuse over ONE single pure-Omega TLS 1.3 connection:
+// nginx $connection_requests must advance 1 -> 2 (POST 8 KiB) -> 3 -> 4 -> 5 (/bye Connection: close),
+// refusing wrong-origin requests mid-session without tearing down the connection,
+// and cleanly retiring the session after server-initiated Connection: close.
+machine run_persistent_h1_tests(
+    ca_p256: @[u8; 65],
+    now_unix: i64
+) -> i32
+    requires now_unix > 0i64 && now_unix < 4000000000i64
+    blocks?
+    terminates?
+{
+    let budget: |http|::Window = |http|::window(|http|::Options { preferred: 4, delay_ms: 50, total_ms: 15000 });
+    let h1_peers: [|race|::Candidate; 1] = [make_peer(30760, 21)];
+    let pol: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 41u8);
+    mutable sess: |http|::SessionState;
+    mutable body: [u8; 256];
+    mutable up8k: [u8; 8192];
+    up8k[0] = 75u8;
+    up8k[8191] = 86u8;
+
+    let opened: |http|::Opened = blocks? |http|::open(@mutable sess, |http|::PROTO_HTTP11, @ORIGIN_H1[..], @h1_peers[..], @pol, budget);
+    let ok_open: bool8 = opened.response.outcome == |http|::OK && sess.open;
+
+    let r1: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30760/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok1: bool8 = r1.outcome == |http|::OK && r1.status == 200 && r1.length == 5 && |slice|::bytes_equal(@body[..5], "req:1");
+
+    let r2: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "POST",
+        "https://app.native.test:30760/upload",
+        "Content-Type: application/octet-stream\r\nX-Client-Token: omega-token\r\n",
+        @up8k[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok2: bool8 = r2.outcome == |http|::OK && r2.status == 200 && r2.length == 9 && |slice|::bytes_equal(@body[..9], "post:8192");
+
+    let r3: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30760/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok3: bool8 = r3.outcome == |http|::OK && r3.status == 200 && r3.length == 5 && |slice|::bytes_equal(@body[..5], "req:3");
+
+    // Wrong-origin refusal mid-session MUST return REFUSED and keep the healthy session open!
+    let r_bad: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://other.native.test:30760/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok_bad: bool8 = r_bad.outcome == |http|::REFUSED && sess.open;
+
+    let r4: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30760/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok4: bool8 = r4.outcome == |http|::OK && r4.status == 200 && r4.length == 5 && |slice|::bytes_equal(@body[..5], "req:4");
+
+    // /bye returns Connection: close -> response succeeds AND session retires cleanly!
+    let r_bye: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30760/bye",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok_bye: bool8 = r_bye.outcome == |http|::OK && r_bye.status == 200 && r_bye.length == 7 && |slice|::bytes_equal(@body[..7], "closing")
+        && !sess.open;
+
+    // Subsequent send on retired session MUST fail closed with REFUSED!
+    let r_after: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30760/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok_after: bool8 = r_after.outcome == |http|::REFUSED && sess.requests_completed == 5;
+
+    blocks? |http|::close(opened.handle, @mutable sess, budget);
+
+    transition {
+        !ok_open -> 40,
+        !ok1 -> 41,
+        !ok2 -> 42,
+        !ok3 -> 43,
+        !ok_bad -> 44,
+        !ok4 -> 45,
+        !ok_bye -> 46,
+        !ok_after -> 47,
+        _ -> 0
+    }
+}
+
+// Verify HTTP/2 multi-stream reuse (streams 1, 3, 5, 7) over ONE single pure-Omega TLS 1.3 connection:
+// nginx $connection_requests must advance 1 -> 2 (POST 16 KiB on stream 3) -> 3 (PUT 1 KiB on stream 5) -> 4 (GET on stream 7),
+// refusing wrong-origin and RFC 9113 forbidden-header requests mid-session without disrupting the connection.
+machine run_persistent_h2_tests(
+    ca_p256: @[u8; 65],
+    now_unix: i64
+) -> i32
+    requires now_unix > 0i64 && now_unix < 4000000000i64
+    blocks?
+    terminates?
+{
+    let budget: |http|::Window = |http|::window(|http|::Options { preferred: 4, delay_ms: 50, total_ms: 15000 });
+    let h2_peers: [|race|::Candidate; 1] = [make_peer(30761, 22)];
+    let pol: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 52u8);
+    mutable sess: |http|::SessionState;
+    mutable body: [u8; 256];
+    mutable up16k: [u8; 16384];
+    up16k[0] = 72u8;
+    up16k[16383] = 50u8;
+    mutable put1k: [u8; 1024];
+    put1k[0] = 80u8;
+
+    let opened: |http|::Opened = blocks? |http|::open(@mutable sess, |http|::PROTO_HTTP2, @ORIGIN_H2[..], @h2_peers[..], @pol, budget);
+    let ok_open: bool8 = opened.response.outcome == |http|::OK && sess.open;
+
+    // Stream 1: GET /conn -> req:1
+    let r1: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30761/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok1: bool8 = r1.outcome == |http|::OK && r1.status == 200 && r1.length == 5 && |slice|::bytes_equal(@body[..5], "req:1");
+
+    // Stream 3: POST /upload (16,384 bytes streamed over flow-controlled DATA frames on stream 3)
+    let r2: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "POST",
+        "https://app.native.test:30761/upload",
+        "Content-Type: application/octet-stream\r\nX-Client-Token: omega-token\r\n",
+        @up16k[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok2: bool8 = r2.outcome == |http|::OK && r2.status == 200 && r2.length == 13 && |slice|::bytes_equal(@body[..13], "h2-post:16384");
+
+    // Stream 5: PUT /put (1,024 bytes on stream 5)
+    let r3: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "PUT",
+        "https://app.native.test:30761/put",
+        "Content-Type: application/octet-stream\r\n",
+        @put1k[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok3: bool8 = r3.outcome == |http|::OK && r3.status == 200 && r3.length == 11 && |slice|::bytes_equal(@body[..11], "h2-put:1024");
+
+    // Mid-session refusals: wrong origin + RFC 9113 forbidden Connection header MUST refuse and keep H2 session alive!
+    let r_bad_orig: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://other.native.test:30761/h2",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let r_bad_hdr: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "POST",
+        "https://app.native.test:30761/upload",
+        "Connection: keep-alive\r\n",
+        @put1k[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_ref: bool8 = r_bad_orig.outcome == |http|::REFUSED && r_bad_hdr.outcome == |http|::REFUSED && sess.open;
+
+    // Stream 7: GET /conn -> req:4 (proves all 4 streams ran on ONE TCP + TLS 1.3 + HTTP/2 connection!)
+    let r4: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30761/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok4: bool8 = r4.outcome == |http|::OK && r4.status == 200 && r4.length == 5 && |slice|::bytes_equal(@body[..5], "req:4") && sess.requests_completed == 4;
+
+    blocks? |http|::close(opened.handle, @mutable sess, budget);
+
+    // Closed handle refusal check
+    let closed_handle: |http|::ConnectionHandle = |http|::ConnectionHandle::Closed {};
+    let r_closed: |http|::Response = blocks? |http|::send(
+        @closed_handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30761/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    blocks? |http|::close(closed_handle, @mutable sess, budget);
+    let ok_closed: bool8 = r_closed.outcome == |http|::REFUSED;
+
+    transition {
+        !ok_open -> 50,
+        !ok1 -> 51,
+        !ok2 -> 52,
+        !ok3 -> 53,
+        !ok_ref -> 54,
+        !ok4 -> 55,
+        !ok_closed -> 56,
+        _ -> 0
+    }
+}
+
 public machine main()
     blocks?
     terminates?
@@ -485,9 +741,18 @@ public machine main()
         true -> parse_i64(@a3[..n3]),
         false -> 0i64
     };
-    let code: i32 = match ok1 && ok2 && now_unix > 1000000000i64 && now_unix < 4000000000i64 {
+    let args_ok: bool8 = ok1 && ok2 && now_unix > 1000000000i64 && now_unix < 4000000000i64;
+    let c1: i32 = match args_ok {
         true -> blocks? run_tests(@ca_p256, @wrong_p256, now_unix),
         false -> 2
     };
-    |proc|::ProcessExit::exit_process(code)
+    let c2: i32 = match c1 == 0 && args_ok {
+        true -> blocks? run_persistent_h1_tests(@ca_p256, now_unix),
+        false -> c1
+    };
+    let c3: i32 = match c2 == 0 && args_ok {
+        true -> blocks? run_persistent_h2_tests(@ca_p256, now_unix),
+        false -> c2
+    };
+    |proc|::ProcessExit::exit_process(c3)
 }
