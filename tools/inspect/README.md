@@ -85,7 +85,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | List or export a visible TLS 1.2 server certificate with parsed X.509 fields | `--follow FIRST --tls --certificates` | [TLS server certificates](guides/applications.md#export-visible-server-certificates) |
 | Compute JA3/JA3S/JA4/JA4S fingerprints and dissect visible X.509 chains on any port | `--fingerprints` | [X.509 and JA3/JA4](../../protocols/tls/README.md#full-x509-asn1-der-certificate-dissection) |
 | Dissect L2-L3 tunnels, VPN, control-plane, and wireless framing | `--tunnels` | [Tunneling and infra wire codecs](../../protocols/tunnel/README.md) |
-| Dissect L7 RPC, database, remote-access, mail, proxy, media, and DTLS framing | `--services` | [Application wire codecs](../../protocols/app_wire/README.md) |
+| Dissect L7 RPC, database, remote-access, mail, proxy, media, and DTLS framing (with multi-packet TCP stream reassembly for gRPC/HTTP/2, PostgreSQL, MySQL, SMB2/3, and SSH-2) | `--services` | [Application wire codecs](../../protocols/app_wire/README.md) |
 | Find a Git v2 fetch and measure pack line sizes | `--decode git PORT` | [Native Git](guides/git.md) |
 | Inspect pipelined Redis commands and replies | `--decode resp PORT` | [RESP2 structure](guides/resp.md) |
 | Trace MQTT 5 topic aliases and properties | `--decode mqtt5 PORT` | [MQTT 5](guides/events.md#query-mqtt-5) |

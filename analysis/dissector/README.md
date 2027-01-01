@@ -88,3 +88,17 @@ provenance (`none`, `port`, `heuristic`, or `negotiated`) and proves
 that any `detail_offset..detail_offset + detail_length` span stays
 inside the supplied payload bytes.
 
+## Streaming TCP reassembly for L7 dissectors
+
+[service_stream.omg](service_stream.omg) provides a pure (`reaches none`),
+formally verified bounded directional TCP byte-stream reassembler
+(`STREAM_SLOTS = 32` directional 5-tuple slots of `STREAM_CAPACITY = 8192`
+bytes each) for framed L7 dissectors (`tools/inspect --services`:
+gRPC/HTTP/2, PostgreSQL v3, MySQL, SMB2/3, and SSH-2). It proves
+`used <= STREAM_CAPACITY`, exact byte-count conservation and segment-counter
+reset on `consume_prefix`, non-mutation on exact TCP retransmissions
+(`APPEND_DUPLICATE`), partial sequence overlap trimming, 32-bit sequence
+wraparound, forward-gap resync with buffered-fragment accounting
+(`stream_gaps`), and fail-closed overflow reset (`stream_overflows`).
+
+
