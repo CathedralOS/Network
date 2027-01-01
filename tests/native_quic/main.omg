@@ -761,11 +761,20 @@ data PeerStep [copy] {
     req_sent: bool8;
 }
 
-// Live kernel UDP HTTP/3 GET against an independent external QUIC v1 / HTTP/3 server (`aioquic`).
+data AppSecrets0 [copy] {
+    captured: bool8;
+    client_ap0: [u8; 32];
+    server_ap0: [u8; 32];
+}
+
+// Live kernel UDP HTTP/3 GET against an independent external QUIC v1 / HTTP/3 server (`aioquic`),
+// supporting standard handshake, live Retry (`expect_retry`), and bidirectional 1-RTT Key Update (`do_ku`).
 machine run_h3_peer_exchange(
     peer_port: u16,
     ca_pub: @[u8; 32],
     utc_now: i64,
+    expect_retry: bool8,
+    do_ku: bool8,
     pcap_path: @[u8],
     keylog_path: @[u8]
 ) -> i32
@@ -776,7 +785,7 @@ machine run_h3_peer_exchange(
     let cli_res: |net|::DatagramSocketOutcome = blocks? |net|::NetworkService::bind_datagram(cli_bind);
     transition move cli_res {
         |net|::DatagramSocketOutcome::Error { kind } -> 30,
-        |net|::DatagramSocketOutcome::Ok { socket } -> blocks? drive_h3(socket, peer_port, ca_pub, utc_now, pcap_path, keylog_path)
+        |net|::DatagramSocketOutcome::Ok { socket } -> blocks? drive_h3(socket, peer_port, ca_pub, utc_now, expect_retry, do_ku, pcap_path, keylog_path)
     }
 
     machine send_and_record(
@@ -803,6 +812,8 @@ machine run_h3_peer_exchange(
         srv_port: u16,
         ca_key: @[u8; 32],
         now_utc: i64,
+        want_retry: bool8,
+        want_ku: bool8,
         pcap_p: @[u8],
         keylog_p: @[u8]
     ) -> i32
@@ -821,6 +832,7 @@ machine run_h3_peer_exchange(
         let c_priv: [u8; 32] = fill32(0x66u8);
 
         mutable cli: |qsess|::QuicSession;
+        mutable ap0: AppSecrets0;
         mutable tx: [u8; 2048];
         let n_init: u64 = |qsess|::client_begin(
             @mutable cli,
@@ -844,27 +856,44 @@ machine run_h3_peer_exchange(
 
         let loop_code: i32 = match !sent_init {
             true -> 31,
-            false -> blocks? recv_loop(@cli_sock, peer_addr, cli_port, srv_port, @mutable cli, @mutable pcap, false, 110, 48)
+            false -> blocks? recv_loop(@cli_sock, peer_addr, cli_port, srv_port, @mutable cli, @mutable ap0, @mutable pcap, want_ku, false, 110, 64)
         };
 
         _ = blocks? |net|::NetworkService::close_datagram(cli_sock);
 
-        let pcap_ok: bool8 = match loop_code == 0 && pcap_p.length > 0 && pcap.len <= 32768 {
+        let retry_ok: bool8 = !want_retry || cli.retry_received == 1u8;
+        let ku_ok: bool8 = !want_ku || (cli.key_update_count >= 2 && cli.key_phase == 0u8 && cli.rx_key_phase == 0u8);
+        let post_code: i32 = match {
+            loop_code != 0 -> loop_code,
+            !retry_ok -> 37,
+            !ku_ok -> 40,
+            _ -> 0
+        };
+
+        let pcap_ok: bool8 = match post_code == 0 && pcap_p.length > 0 && pcap.len <= 32768 {
             true -> blocks? write_file_checked(pcap_p, @pcap.bytes[0..pcap.len]),
-            false -> loop_code == 0
+            false -> post_code == 0
+        };
+        let c_ap_log: [u8; 32] = match ap0.captured {
+            true -> ap0.client_ap0,
+            false -> cli.client_app_secret
+        };
+        let s_ap_log: [u8; 32] = match ap0.captured {
+            true -> ap0.server_ap0,
+            false -> cli.server_app_secret
         };
         mutable keylog: [u8; 1024];
         let k1: u64 = append_keylog_line(@mutable keylog[..], 0, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", @cli.client_random, @cli.client_hs_secret);
         let k2: u64 = append_keylog_line(@mutable keylog[..], k1, "SERVER_HANDSHAKE_TRAFFIC_SECRET", @cli.client_random, @cli.server_hs_secret);
-        let k3: u64 = append_keylog_line(@mutable keylog[..], k2, "CLIENT_TRAFFIC_SECRET_0", @cli.client_random, @cli.client_app_secret);
-        let k4: u64 = append_keylog_line(@mutable keylog[..], k3, "SERVER_TRAFFIC_SECRET_0", @cli.client_random, @cli.server_app_secret);
+        let k3: u64 = append_keylog_line(@mutable keylog[..], k2, "CLIENT_TRAFFIC_SECRET_0", @cli.client_random, @c_ap_log);
+        let k4: u64 = append_keylog_line(@mutable keylog[..], k3, "SERVER_TRAFFIC_SECRET_0", @cli.client_random, @s_ap_log);
         let keylog_ok: bool8 = match pcap_ok && keylog_p.length > 0 && k4 <= 1024 {
             true -> blocks? write_file_checked(keylog_p, @keylog[0..k4]),
             false -> pcap_ok
         };
 
         let final_code: i32 = match {
-            loop_code != 0 -> loop_code,
+            post_code != 0 -> post_code,
             !pcap_ok -> 38,
             !keylog_ok -> 39,
             _ -> 0
@@ -879,17 +908,23 @@ machine run_h3_peer_exchange(
         srv_port: u16,
         cli: @mutable |qsess|::QuicSession,
         pcap: @mutable PcapBuf,
+        want_ku: bool8,
         ts: u64
     ) -> bool8
         blocks?
     {
         mutable tx: [u8; 256];
-        // Stream 2: Client unidirectional HTTP/3 Control Stream (type 0x00) + empty SETTINGS (0x04, 0x00).
+        // Stream 2: Client unidirectional HTTP/3 Control Stream (type 0x00) + empty SETTINGS (0x04, 0x00) in Key Phase 0.
         let ctrl: [u8; 3] = [0x00u8, 0x04u8, 0x00u8];
         let n_ctrl: u64 = |qsess|::send_stream_packet(cli, 2, @ctrl[..], false, ts, @mutable tx[..]);
         let ok_ctrl: bool8 = match n_ctrl > 0 {
             true -> blocks? send_and_record(sock, dst, pcap, cli_port, srv_port, @tx[0..n_ctrl]),
             false -> false
+        };
+        // If Key Update mode is enabled, initiate RFC 9001 §6 Key Update (Phase 0 -> 1) before Stream 0!
+        let ku_step_ok: bool8 = match ok_ctrl && want_ku {
+            true -> |qsess|::initiate_key_update(cli),
+            false -> ok_ctrl
         };
         // Stream 0: HTTP/3 HEADERS (0x01, len 26) with static QPACK:
         //   RIC=0, DeltaBase=0, :method=GET (0xd1), :scheme=https (0xd7),
@@ -898,7 +933,7 @@ machine run_h3_peer_exchange(
             0x01u8, 0x1au8, 0x00u8, 0x00u8, 0xd1u8, 0xd7u8, 0x50u8, 0x09u8, 0x6cu8, 0x6fu8, 0x63u8, 0x61u8, 0x6cu8, 0x68u8, 0x6fu8, 0x73u8, 0x74u8, 0x51u8,
             0x09u8, 0x2fu8, 0x6fu8, 0x6du8, 0x65u8, 0x67u8, 0x61u8, 0x2du8, 0x68u8, 0x33u8
         ];
-        let n_req: u64 = match ok_ctrl {
+        let n_req: u64 = match ku_step_ok {
             true -> |qsess|::send_stream_packet(cli, 0, @req_h3[..], true, ts +| 1, @mutable tx[..]),
             false -> 0
         };
@@ -915,7 +950,9 @@ machine run_h3_peer_exchange(
         cli_port: u16,
         srv_port: u16,
         cli: @mutable |qsess|::QuicSession,
+        ap0: @mutable AppSecrets0,
         pcap: @mutable PcapBuf,
+        want_ku: bool8,
         req_sent: bool8,
         ts: u64,
         fuel: u64
@@ -925,7 +962,7 @@ machine run_h3_peer_exchange(
     {
         transition fuel == 0 {
             true -> 32,
-            false -> blocks? recv_once_and_continue(sock, dst, cli_port, srv_port, cli, pcap, req_sent, ts, fuel)
+            false -> blocks? recv_once_and_continue(sock, dst, cli_port, srv_port, cli, ap0, pcap, want_ku, req_sent, ts, fuel)
         }
     }
 
@@ -935,7 +972,9 @@ machine run_h3_peer_exchange(
         cli_port: u16,
         srv_port: u16,
         cli: @mutable |qsess|::QuicSession,
+        ap0: @mutable AppSecrets0,
         pcap: @mutable PcapBuf,
+        want_ku: bool8,
         req_sent: bool8,
         ts: u64,
         fuel: u64
@@ -944,10 +983,10 @@ machine run_h3_peer_exchange(
         blocks?
         terminates by fuel
     {
-        let st: PeerStep = blocks? recv_and_process(sock, dst, cli_port, srv_port, cli, pcap, req_sent, ts);
+        let st: PeerStep = blocks? recv_and_process(sock, dst, cli_port, srv_port, cli, ap0, pcap, want_ku, req_sent, ts);
         transition st.done {
             true -> st.code,
-            false -> blocks? recv_loop(sock, dst, cli_port, srv_port, cli, pcap, st.req_sent, ts +| 5, fuel - 1)
+            false -> blocks? recv_loop(sock, dst, cli_port, srv_port, cli, ap0, pcap, want_ku, st.req_sent, ts +| 5, fuel - 1)
         }
     }
 
@@ -957,7 +996,9 @@ machine run_h3_peer_exchange(
         cli_port: u16,
         srv_port: u16,
         cli: @mutable |qsess|::QuicSession,
+        ap0: @mutable AppSecrets0,
         pcap: @mutable PcapBuf,
+        want_ku: bool8,
         req_sent: bool8,
         ts: u64
     ) -> PeerStep
@@ -975,7 +1016,7 @@ machine run_h3_peer_exchange(
         };
         let step_out: PeerStep = match n_rx == 0 {
             true -> PeerStep { done: true, code: 33, req_sent: req_sent },
-            false -> blocks? process_one(sock, dst, cli_port, srv_port, cli, pcap, @rx[0..n_rx], req_sent, ts)
+            false -> blocks? process_one(sock, dst, cli_port, srv_port, cli, ap0, pcap, want_ku, @rx[0..n_rx], req_sent, ts)
         };
         step_out
     }
@@ -986,7 +1027,9 @@ machine run_h3_peer_exchange(
         cli_port: u16,
         srv_port: u16,
         cli: @mutable |qsess|::QuicSession,
+        ap0: @mutable AppSecrets0,
         pcap: @mutable PcapBuf,
+        want_ku: bool8,
         dgram: @[u8],
         req_sent: bool8,
         ts: u64
@@ -994,14 +1037,22 @@ machine run_h3_peer_exchange(
         blocks?
     {
         pcap_record_udp(pcap, srv_port, cli_port, dgram);
-        mutable tx: [u8; 512];
+        mutable tx: [u8; 1400];
         let step: |qsess|::StepOutcome = |qsess|::client_feed_datagram(cli, dgram, ts, @mutable tx[..]);
+        match !ap0.captured && cli.state == |qsess|::STATE_ESTABLISHED {
+            true -> {
+                ap0.client_ap0 = cli.client_app_secret;
+                ap0.server_ap0 = cli.server_app_secret;
+                ap0.captured = true;
+            },
+            false -> {}
+        };
         let hs_sent_ok: bool8 = match step.ok && step.flight_len > 0 {
             true -> blocks? send_and_record(sock, dst, pcap, cli_port, srv_port, @tx[0..step.flight_len]),
             false -> step.ok
         };
         let now_req_sent: bool8 = match hs_sent_ok && !req_sent && cli.state == |qsess|::STATE_ESTABLISHED {
-            true -> blocks? send_h3_request(sock, dst, cli_port, srv_port, cli, pcap, ts +| 2),
+            true -> blocks? send_h3_request(sock, dst, cli_port, srv_port, cli, pcap, want_ku, ts +| 2),
             false -> req_sent
         };
         let ack_pkt_len: u64 = match hs_sent_ok && now_req_sent && cli.state == |qsess|::STATE_ESTABLISHED && cli.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed {
@@ -1067,7 +1118,8 @@ public machine main()
     let l1: u64 = read_arg_slice(1, @mutable a1[..]);
     let l2: u64 = read_arg_slice(2, @mutable a2[..]);
     let is_h3: bool8 = l1 == 9 && |slice|::bytes_equal(@a1[0..9], "--h3-peer");
-    let code: i32 = match is_h3 {
+    let is_h3_rku: bool8 = l1 == 18 && |slice|::bytes_equal(@a1[0..18], "--h3-peer-retry-ku");
+    let code: i32 = match is_h3 || is_h3_rku {
         true -> {
             mutable a3: [u8; 128];
             mutable a4: [u8; 64];
@@ -1082,7 +1134,7 @@ public machine main()
             mutable ca_pub: [u8; 32];
             let hex_ok: bool8 = parse_hex32(@a3[0..l3], @mutable ca_pub);
             match port_u64 > 0 && port_u64 <= 65535 && hex_ok && utc_u64 > 0 && utc_u64 <= 4102444800 {
-                true -> blocks? run_h3_peer_exchange(port_u64 as u16, @ca_pub, utc_u64 as i64, @a5[0..l5], @a6[0..l6]),
+                true -> blocks? run_h3_peer_exchange(port_u64 as u16, @ca_pub, utc_u64 as i64, is_h3_rku, is_h3_rku, @a5[0..l5], @a6[0..l6]),
                 false -> 2
             }
         },

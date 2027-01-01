@@ -65,5 +65,23 @@ check:
 	    kill "$$srv_pid" 2>/dev/null || true; wait "$$srv_pid" 2>/dev/null || true; \
 	    echo "Untrusted CA refusal exit code: $$bad_status"; \
 	    test "$$bad_status" -ne 0; \
-	    echo "PURE-OMEGA QUIC v1 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP + TSHARK DECRYPTION PASSED!"; \
+	    echo "=== Live pure-Omega QUIC v1 / HTTP/3 client <-> aioquic (--retry --key-update) over UDP ==="; \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" --retry --key-update & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    test -s "$$d/port"; \
+	    srv_port=$$(cat "$$d/port"); \
+	    (ulimit -s 3072; timeout 15 build/native_quic/native_quic --h3-peer-retry-ku "$$srv_port" "$$ca_hex" "$$now_unix" "$$d/rku.pcap" "$$d/rku.keys" </dev/null); \
+	    wait "$$srv_pid" || true; \
+	    test -s "$$d/rku.pcap" && test -s "$$d/rku.keys"; \
+	    retry_cnt=$$(tshark -r "$$d/rku.pcap" -Y 'quic.long.packet_type == 3' -T fields -e frame.number | wc -l); \
+	    kp_vals=$$(tshark -r "$$d/rku.pcap" -o "tls.keylog_file:$$d/rku.keys" -Y 'quic.header_form == 0' -T fields -e quic.key_phase | sort -u | tr '\n' ','); \
+	    rku_h3=$$(tshark -r "$$d/rku.pcap" -o "tls.keylog_file:$$d/rku.keys" -Y 'http3.data' -T fields -e http3.data | tr -d ':\n'); \
+	    echo "TShark Retry count=$$retry_cnt, 1-RTT key phases=$$kp_vals, HTTP/3 DATA=$$rku_h3"; \
+	    test "$$retry_cnt" -ge 1; \
+	    echo "$$kp_vals" | grep -qiE '(^|,)(false|0)(,|$$)'; \
+	    echo "$$kp_vals" | grep -qiE '(^|,)(true|1)(,|$$)'; \
+	    test "$$rku_h3" = "$$want_hex"; \
+	    echo "PURE-OMEGA QUIC v1 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP (STANDARD + RETRY + BIDIRECTIONAL KEY UPDATE) + TSHARK PASSED!"; \
 	  fi
