@@ -1,0 +1,950 @@
+// Live Full-ICE (RFC 8445) & DTLS-SRTP (RFC 5764) peer interop harness.
+// Subcommands:
+//   ice <role: 0|1> <tie_u64> <loc_port1> <loc_port2> <rem_port1> <rem_port2>
+//   srtp <client_ext_hex> <server_ext_hex> <profile_u16> <exporter_hex> <stun_b0> <dtls_b0> <rtp_b0>
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as timer;
+use {network_host}/datagram.omg as udp;
+use {network_ice_full}/agent.omg as ice;
+use {network_ice_full}/dtls_srtp.omg as srtp;
+use {network_stun}/envelope.omg as env;
+use {network_stun}/wire.omg as stun;
+use {network_stun_auth}/binding.omg;
+
+data OutBuf [copy] {
+    bytes: [u8; 1024];
+    len: u64;
+}
+
+data LoopState [copy] {
+    pending_check: bool8;
+    pending_pair: u64;
+    pending_tx: [u8; 12];
+    nom_active: bool8;
+    nom_pair: u64;
+    nom_tx: [u8; 12];
+    consent_active: bool8;
+    consent_tx: [u8; 12];
+    consent_ok: bool8;
+    got_media: bool8;
+    sent_media: bool8;
+    sent_487: u64;
+    got_487: u64;
+    switched_role: u64;
+    tx_seq: u64;
+    checks_sent: u64;
+    wait_for_incoming: bool8;
+}
+
+machine now_ms(
+) -> u64 {
+    |timer|::TimeHost::monotonic_ticks() / 1000000
+}
+
+machine append_bytes(
+    buf: @mutable OutBuf,
+    src: @[u8]
+) {
+    let room: u64 = 1024 -| buf.len;
+    let count: u64 = match src.length <= room {
+        true -> src.length,
+        false -> room
+    };
+    match buf.len <= 1024 && count <= 1024 - buf.len && |slice|::copy_bytes_range(src, @mutable buf.bytes[..], 0, buf.len, count) {
+        true -> {
+            buf.len = buf.len + count;
+        },
+        false -> {}
+    };
+}
+
+machine append_u64(
+    buf: @mutable OutBuf,
+    val: u64
+) {
+    mutable digits: [u8; 24];
+    let count: u64 = format_dec(val, @mutable digits, 0);
+    write_rev(buf, @digits, count);
+
+    machine format_dec(
+        rem: u64,
+        dst: @mutable [u8; 24],
+        idx: u64
+    ) -> u64
+        requires idx < 24
+        ensures result <= 24
+        terminates by 24 - idx
+    {
+        dst[idx] = (48u64 + (rem % 10u64)) as u8;
+        let next: u64 = rem / 10;
+        let done_len: u64 = idx + 1;
+        transition idx == 23 || next == 0 {
+            true -> done_len,
+            false -> format_dec(next, dst, idx + 1)
+        }
+    }
+
+    machine write_rev(
+        out: @mutable OutBuf,
+        src: @[u8; 24],
+        rem: u64
+    )
+        requires rem <= 24
+        terminates by rem
+    {
+        match rem > 0 && out.len < 1024 {
+            true -> {
+                out.bytes[out.len] = src[rem - 1];
+                out.len = out.len + 1;
+            },
+            false -> {}
+        };
+        transition rem == 0 {
+            true -> {},
+            false -> write_rev(out, src, rem - 1)
+        }
+    }
+}
+
+machine hex_nibble(
+    v: u8
+) -> u8 {
+    let n: u8 = v & 15u8;
+    transition n < 10u8 {
+        true -> 48u8 + n,
+        false -> 87u8 + n
+    }
+}
+
+machine append_hex(
+    buf: @mutable OutBuf,
+    src: @[u8]
+) {
+    emit(buf, src, 0);
+
+    machine emit(
+        out: @mutable OutBuf,
+        bytes: @[u8],
+        idx: u64
+    )
+        requires idx <= bytes.length
+        terminates by bytes.length - idx
+    {
+        match idx < bytes.length && out.len <= 1022 {
+            true -> {
+                let b: u8 = bytes[idx];
+                out.bytes[out.len] = hex_nibble(b >> 4);
+                out.bytes[out.len + 1] = hex_nibble(b);
+                out.len = out.len + 2;
+            },
+            false -> {}
+        };
+        transition idx == bytes.length {
+            true -> {},
+            false -> emit(out, bytes, idx + 1)
+        }
+    }
+}
+
+machine flush_out(
+    buf: @OutBuf
+) {
+    match buf.len <= 1024 {
+        true -> {
+            let _: |fs|::IoResult = |console|::Console::write_stdout_bytes(@buf.bytes[..buf.len]);
+        },
+        false -> {}
+    };
+}
+
+machine parse_u64(
+    bytes: @[u8]
+) -> u64 {
+    step(bytes, 0, 0)
+
+    machine step(
+        src: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= src.length
+        terminates by src.length - idx
+    {
+        transition {
+            idx == src.length -> acc,
+            src[idx] < 48 || src[idx] > 57 -> 0,
+            _ -> step(src, idx + 1, (acc *| 10) +| ((src[idx] - 48) as u64))
+        }
+    }
+}
+
+machine hex_val(
+    ch: u8
+) -> u8 {
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+{
+    let pair_count: u64 = src.length / 2;
+    let ok_len: bool8 = (src.length % 2) == 0 && pair_count <= 1024 && pair_count <= dst.length && pair_count * 2 <= src.length;
+    transition ok_len {
+        true -> decode_loop(src, dst, 0, pair_count),
+        false -> 0
+    }
+
+    machine decode_loop(
+        s: @[u8],
+        d: @mutable [u8],
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires limit <= 1024 && limit <= d.length && limit * 2 <= s.length && idx <= limit
+        ensures result <= d.length
+        terminates by limit - idx
+    {
+        let pos: u64 = idx * 2;
+        let in_bounds: bool8 = idx < limit && pos + 1 < s.length;
+        let hi: u8 = match in_bounds {
+            true -> hex_val(s[pos]),
+            false -> 0u8
+        };
+        let lo: u8 = match in_bounds {
+            true -> hex_val(s[pos + 1]),
+            false -> 0u8
+        };
+        let bad: bool8 = idx < limit && (!in_bounds || hi == 255u8 || lo == 255u8);
+        match in_bounds && !bad {
+            true -> {
+                d[idx] = ((hi & 15u8) * 16u8) | (lo & 15u8);
+            },
+            false -> {}
+        };
+        transition {
+            bad -> 0,
+            idx == limit -> limit,
+            _ -> decode_loop(s, d, idx + 1, limit)
+        }
+    }
+}
+
+machine read_arg_u64(
+    arg_idx: u64
+) -> u64 {
+    mutable buf: [u8; 32];
+    let val: u64 = match |args|::ProcessArgumentReader::read_argument(arg_idx, @mutable buf[..]) {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= 32 {
+                true -> parse_u64(@buf[..length]),
+                false -> 0
+            },
+        _ -> 0
+    };
+    val
+}
+
+machine make_tx_id(
+    seq: u64,
+    tag: u8
+) -> [u8; 12] {
+    [
+        0x4fu8,
+        0x4du8,
+        0x47u8,
+        tag,
+        ((seq >> 56) & 255u64) as u8,
+        ((seq >> 48) & 255u64) as u8,
+        ((seq >> 40) & 255u64) as u8,
+        ((seq >> 32) & 255u64) as u8,
+        ((seq >> 24) & 255u64) as u8,
+        ((seq >> 16) & 255u64) as u8,
+        ((seq >> 8) & 255u64) as u8,
+        (seq & 255u64) as u8
+    ]
+}
+
+machine make_ipv4_candidate(
+    last_octet: u8,
+    port: u16,
+    local_pref: u16,
+    foundation: u32
+) -> |ice|::Candidate {
+    let prio: u32 = |ice|::candidate_priority(|ice|::TYPE_HOST, local_pref, 1u8);
+    |ice|::Candidate {
+        active: true,
+        family: 4u8,
+        addr: [
+            127u8,
+            0u8,
+            0u8,
+            last_octet,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8
+        ],
+        port: port,
+        component_id: 1u8,
+        cand_type: |ice|::TYPE_HOST,
+        priority: prio,
+        foundation_hash: foundation
+    }
+}
+
+machine send_on_pair(
+    agent: @|ice|::Agent,
+    pair_idx: u64,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+{
+    let valid: bool8 = pair_idx < agent.pair_count && pair_idx < |ice|::MAX_PAIRS;
+    let lidx: u64 = match valid {
+        true -> agent.pairs[pair_idx].local_idx,
+        false -> 0
+    };
+    let ridx: u64 = match valid {
+        true -> agent.pairs[pair_idx].remote_idx,
+        false -> 0
+    };
+    let can: bool8 = valid && lidx < agent.local_count && lidx < |ice|::MAX_CANDIDATES && ridx < agent.remote_count && ridx < |ice|::MAX_CANDIDATES;
+    let peer: |net|::EndpointAddress = match can {
+        true ->
+            |net|::ipv4_endpoint(
+                agent.remote_cands[ridx].addr[0],
+                agent.remote_cands[ridx].addr[1],
+                agent.remote_cands[ridx].addr[2],
+                agent.remote_cands[ridx].addr[3],
+                agent.remote_cands[ridx].port
+            ),
+        false -> |net|::ipv4_endpoint(127, 0, 0, 1, 1)
+    };
+    let sent: bool8 = match {
+        !can -> false,
+        lidx == 0 ->
+            match blocks? |net|::NetworkService::send_datagram_to(sock0, peer, bytes) {
+                |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+                _ -> false
+            },
+        _ ->
+            match blocks? |net|::NetworkService::send_datagram_to(sock1, peer, bytes) {
+                |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+                _ -> false
+            }
+    };
+    sent
+}
+
+machine send_raw(
+    sock: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+{
+    let ok: bool8 = match blocks? |net|::NetworkService::send_datagram_to(sock, peer, bytes) {
+        |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+        _ -> false
+    };
+    ok
+}
+
+machine send_ice_check(
+    agent: @|ice|::Agent,
+    pair_idx: u64,
+    tx_id: @[u8; 12],
+    use_candidate: bool8,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket
+) -> bool8
+    blocks?
+{
+    let valid: bool8 = pair_idx < agent.pair_count && pair_idx < |ice|::MAX_PAIRS;
+    let lidx: u64 = match valid {
+        true -> agent.pairs[pair_idx].local_idx,
+        false -> 0
+    };
+    let prio: u32 = match valid && lidx < |ice|::MAX_CANDIDATES {
+        true -> agent.local_cands[lidx].priority,
+        false -> 1u32
+    };
+    mutable pkt: [u8; 256];
+    let len: u64 = match valid {
+        true ->
+            |binding|::ice_request(
+                @mutable pkt[..],
+                tx_id,
+                "peer:omega",
+                "aioiceFullIcePassword2",
+                |env|::LEGACY,
+                prio,
+                agent.controlling,
+                agent.tie_breaker,
+                use_candidate
+            ),
+        false -> 0
+    };
+    let sent: bool8 = match len > 0 && len <= 256 {
+        true -> blocks? send_on_pair(agent, pair_idx, sock0, sock1, @pkt[..len]),
+        false -> false
+    };
+    sent
+}
+
+machine find_pair_for(
+    agent: @|ice|::Agent,
+    local_idx: u64,
+    sender: |net|::EndpointAddress
+) -> u64
+    ensures result <= |ice|::MAX_PAIRS
+{
+    let count: u64 = match agent.pair_count <= |ice|::MAX_PAIRS {
+        true -> agent.pair_count,
+        false -> |ice|::MAX_PAIRS
+    };
+    scan(agent, count, local_idx, sender, 0)
+
+    machine scan(
+        a: @|ice|::Agent,
+        count: u64,
+        lidx: u64,
+        sender: |net|::EndpointAddress,
+        idx: u64
+    ) -> u64
+        requires count <= |ice|::MAX_PAIRS && idx <= count
+        ensures result <= |ice|::MAX_PAIRS
+        terminates by count - idx
+    {
+        let ridx: u64 = match idx < count {
+            true -> a.pairs[idx].remote_idx,
+            false -> |ice|::MAX_CANDIDATES
+        };
+        let hit: bool8 = idx < count && a.pairs[idx].local_idx == lidx && ridx < |ice|::MAX_CANDIDATES && a.remote_cands[ridx].port == sender.port
+            && a.remote_cands[ridx].addr[3] == sender.octets[3];
+        transition {
+            idx == count -> |ice|::MAX_PAIRS,
+            hit -> idx,
+            _ -> scan(a, count, lidx, sender, idx + 1)
+        }
+    }
+}
+
+machine handle_datagram(
+    agent: @mutable |ice|::Agent,
+    st: @mutable LoopState,
+    sock_idx: u64,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket,
+    sender: |net|::EndpointAddress,
+    pkt: @[u8]
+)
+    blocks?
+{
+    let kind: u8 = match pkt.length > 0 {
+        true -> |srtp|::demux_datagram(pkt[0]),
+        false -> |srtp|::DEMUX_UNKNOWN
+    };
+    match kind == |srtp|::DEMUX_STUN {
+        true -> blocks? handle_stun(agent, st, sock_idx, sock0, sock1, sender, pkt),
+        false -> {
+            let is_media: bool8 = agent.selected_pair < agent.pair_count && |slice|::bytes_equal(pkt, "aioice-media-ping");
+            match is_media {
+                true -> {
+                    st.got_media = true;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine reply_sock(
+    sock_idx: u64,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+{
+    let ok: bool8 = match sock_idx == 0 {
+        true -> blocks? send_raw(sock0, peer, bytes),
+        false -> blocks? send_raw(sock1, peer, bytes)
+    };
+    ok
+}
+
+machine handle_stun(
+    agent: @mutable |ice|::Agent,
+    st: @mutable LoopState,
+    sock_idx: u64,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket,
+    sender: |net|::EndpointAddress,
+    pkt: @[u8]
+)
+    blocks?
+{
+    let req: |binding|::Request = |binding|::accept(pkt, "omega:peer", "omegaFullIcePassword01", |env|::LEGACY);
+    match req.verified {
+        true -> blocks? handle_incoming_request(agent, st, sock_idx, sock0, sock1, sender, @req),
+        false -> blocks? handle_incoming_response(agent, st, sock0, sock1, pkt)
+    };
+}
+
+machine handle_incoming_request(
+    agent: @mutable |ice|::Agent,
+    st: @mutable LoopState,
+    sock_idx: u64,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket,
+    sender: |net|::EndpointAddress,
+    req: @|binding|::Request
+)
+    blocks?
+{
+    let peer_ctrl: bool8 = req.role == 0x802a;
+    let has_role: bool8 = req.role == 0x802a || req.role == 0x8029;
+    let conflict: u8 = match has_role {
+        true -> |ice|::resolve_role_conflict(agent.controlling, peer_ctrl, agent.tie_breaker, req.tie),
+        false -> |ice|::CONFLICT_NONE
+    };
+    mutable resp: [u8; 128];
+    let mapped: |stun|::Address = |stun|::Address { family: 1u8, port: sender.port, bytes: sender.octets };
+    match conflict == |ice|::CONFLICT_REPLY_487 {
+        true -> {
+            let err_len: u64 = |binding|::error_response(@mutable resp[..], @req.id, 487u16, "omegaFullIcePassword01", |env|::LEGACY);
+            match err_len > 0 && err_len <= 128 {
+                true -> {
+                    _ = blocks? reply_sock(sock_idx, sock0, sock1, sender, @resp[..err_len]);
+                    st.sent_487 = st.sent_487 +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            match conflict == |ice|::CONFLICT_SWITCH_ROLE {
+                true -> {
+                    _ = |ice|::switch_role(agent);
+                    st.pending_check = false;
+                    st.nom_active = false;
+                    st.switched_role = st.switched_role +| 1;
+                },
+                false -> {}
+            };
+            let ok_len: u64 = |binding|::success(@mutable resp[..], @req.id, @mapped, "omegaFullIcePassword01", |env|::LEGACY);
+            match ok_len > 0 && ok_len <= 128 {
+                true -> {
+                    _ = blocks? reply_sock(sock_idx, sock0, sock1, sender, @resp[..ok_len]);
+                },
+                false -> {}
+            };
+            // Controlled peer honors incoming USE-CANDIDATE nomination
+            match !agent.controlling && req.nominated && agent.selected_pair == |ice|::MAX_PAIRS {
+                true -> {
+                    let matched: u64 = find_pair_for(agent, sock_idx, sender);
+                    match matched < agent.pair_count && matched < |ice|::MAX_PAIRS {
+                        true -> {
+                            match agent.pairs[matched].state != |ice|::PAIR_SUCCEEDED {
+                                true -> {
+                                    agent.pairs[matched].state = |ice|::PAIR_IN_PROGRESS;
+                                    _ = |ice|::on_check_response(agent, matched, true, now_ms());
+                                },
+                                false -> {}
+                            };
+                            _ = |ice|::nominate_pair(agent, matched);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine handle_incoming_response(
+    agent: @mutable |ice|::Agent,
+    st: @mutable LoopState,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket,
+    pkt: @[u8]
+)
+    blocks?
+{
+    let err_pending: bool8 = st.pending_check && |binding|::error_code(pkt, @st.pending_tx, "aioiceFullIcePassword2", |env|::LEGACY) == 487u16;
+    let err_nom: bool8 = st.nom_active && |binding|::error_code(pkt, @st.nom_tx, "aioiceFullIcePassword2", |env|::LEGACY) == 487u16;
+    match err_pending || err_nom {
+        true -> {
+            st.got_487 = st.got_487 +| 1;
+            st.switched_role = st.switched_role +| 1;
+            st.pending_check = false;
+            st.nom_active = false;
+            _ = |ice|::switch_role(agent);
+        },
+        false -> {
+            let ok_pending: bool8 = st.pending_check && |binding|::result(pkt, @st.pending_tx, "aioiceFullIcePassword2", |env|::LEGACY).family != 0u8;
+            let ok_nom: bool8 = st.nom_active && |binding|::result(pkt, @st.nom_tx, "aioiceFullIcePassword2", |env|::LEGACY).family != 0u8;
+            let ok_consent: bool8 = st.consent_active && |binding|::result(pkt, @st.consent_tx, "aioiceFullIcePassword2", |env|::LEGACY).family != 0u8;
+            match {
+                ok_pending -> {
+                    let pair_idx: u64 = st.pending_pair;
+                    st.pending_check = false;
+                    _ = |ice|::on_check_response(agent, pair_idx, true, now_ms());
+                    match agent.controlling && agent.selected_pair == |ice|::MAX_PAIRS {
+                        true -> {
+                            st.tx_seq = st.tx_seq +| 1;
+                            st.nom_tx = make_tx_id(st.tx_seq, 0x4eu8);
+                            st.nom_pair = pair_idx;
+                            st.nom_active = true;
+                            _ = blocks? send_ice_check(agent, pair_idx, @st.nom_tx, true, sock0, sock1);
+                        },
+                        false -> {}
+                    };
+                },
+                ok_nom -> {
+                    let pair_idx: u64 = st.nom_pair;
+                    st.nom_active = false;
+                    _ = |ice|::nominate_pair(agent, pair_idx);
+                },
+                ok_consent -> {
+                    st.consent_active = false;
+                    let ts: u64 = now_ms();
+                    let refreshed: bool8 = |ice|::refresh_consent(agent, ts);
+                    let fresh: bool8 = refreshed && !|ice|::consent_expired(agent, ts);
+                    st.consent_ok = fresh;
+                },
+                _ -> {}
+            };
+        }
+    };
+}
+
+machine poll_socket(
+    agent: @mutable |ice|::Agent,
+    st: @mutable LoopState,
+    sock_idx: u64,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket
+)
+    blocks?
+{
+    mutable rx: [u8; 2048];
+    let outcome: |net|::DatagramReceiveOutcome = match sock_idx == 0 {
+        true -> blocks? |udp|::receive(sock0, @mutable rx[..], 25),
+        false -> blocks? |udp|::receive(sock1, @mutable rx[..], 25)
+    };
+    match outcome {
+        |net|::DatagramReceiveOutcome::Ok { count, peer as sender } ->
+            match count <= 2048 {
+                true -> blocks? handle_datagram(agent, st, sock_idx, sock0, sock1, sender, @rx[..count]),
+                false -> {}
+            },
+        _ -> {}
+    };
+}
+
+machine run_ice_loop(
+    agent: @mutable |ice|::Agent,
+    st: @mutable LoopState,
+    sock0: @mutable |net|::DatagramSocket,
+    sock1: @mutable |net|::DatagramSocket,
+    turn: u64
+) -> bool8
+    requires turn <= 200
+    blocks?
+    terminates by 200u64 - turn
+{
+    // 1. Drive outbound checks until a pair is nominated
+    let outbound_ready: bool8 = !st.wait_for_incoming || st.sent_487 > 0 || turn >= 20;
+    match outbound_ready && agent.selected_pair == |ice|::MAX_PAIRS && !st.pending_check && !st.nom_active {
+        true -> {
+            let next_pair: u64 = |ice|::next_check(agent);
+            match next_pair < agent.pair_count && next_pair < |ice|::MAX_PAIRS {
+                true -> {
+                    st.tx_seq = st.tx_seq +| 1;
+                    st.pending_tx = make_tx_id(st.tx_seq, 0x43u8);
+                    st.pending_pair = next_pair;
+                    st.pending_check = true;
+                    st.checks_sent = st.checks_sent +| 1;
+                    _ = blocks? send_ice_check(agent, next_pair, @st.pending_tx, false, sock0, sock1);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    // Periodic retransmit while awaiting response
+    match agent.selected_pair == |ice|::MAX_PAIRS && st.pending_check && turn > 0 && (turn % 6) == 0 {
+        true -> {
+            _ = blocks? send_ice_check(agent, st.pending_pair, @st.pending_tx, false, sock0, sock1);
+        },
+        false -> {}
+    };
+    match agent.selected_pair == |ice|::MAX_PAIRS && st.nom_active && turn > 0 && (turn % 6) == 0 {
+        true -> {
+            _ = blocks? send_ice_check(agent, st.nom_pair, @st.nom_tx, true, sock0, sock1);
+        },
+        false -> {}
+    };
+    // 2. Reply to media datagram once nominated and send RFC 7675 consent refresh
+    match agent.selected_pair < agent.pair_count && st.got_media && !st.sent_media {
+        true -> {
+            let ok: bool8 = blocks? send_on_pair(agent, agent.selected_pair, sock0, sock1, "omega-media-pong");
+            st.sent_media = ok;
+        },
+        false -> {}
+    };
+    match agent.selected_pair < agent.pair_count && st.sent_media && !st.consent_active && !st.consent_ok {
+        true -> {
+            st.tx_seq = st.tx_seq +| 1;
+            st.consent_tx = make_tx_id(st.tx_seq, 0x4bu8);
+            st.consent_active = true;
+            _ = blocks? send_ice_check(agent, agent.selected_pair, @st.consent_tx, false, sock0, sock1);
+        },
+        false -> {}
+    };
+    match agent.selected_pair < agent.pair_count && st.consent_active && turn > 0 && (turn % 6) == 0 {
+        true -> {
+            _ = blocks? send_ice_check(agent, agent.selected_pair, @st.consent_tx, false, sock0, sock1);
+        },
+        false -> {}
+    };
+    // 3. Poll both host candidate UDP sockets
+    blocks? poll_socket(agent, st, 0, sock0, sock1);
+    blocks? poll_socket(agent, st, 1, sock0, sock1);
+    let done: bool8 = agent.selected_pair < agent.pair_count && st.got_media && st.sent_media && st.consent_ok;
+    transition {
+        done -> true,
+        turn == 200 -> false,
+        _ -> blocks? run_ice_loop(agent, st, sock0, sock1, turn + 1)
+    }
+}
+
+machine run_ice_mode(
+) -> i32
+    blocks?
+{
+    let role_num: u64 = read_arg_u64(2);
+    let tie: u64 = read_arg_u64(3);
+    let lp0: u64 = read_arg_u64(4);
+    let lp1: u64 = read_arg_u64(5);
+    let rp0: u64 = read_arg_u64(6);
+    let rp1: u64 = read_arg_u64(7);
+    let wait_incoming: bool8 = read_arg_u64(8) != 0;
+    let ports_ok: bool8 = lp0 >= 1024 && lp0 <= 65535 && lp1 >= 1024 && lp1 <= 65535 && rp0 >= 1024 && rp0 <= 65535 && rp1 >= 1024 && rp1 <= 65535;
+    let code: i32 = match ports_ok {
+        false -> 64,
+        true -> {
+            mutable agent: |ice|::Agent = |ice|::init(role_num != 0, tie);
+            let added: bool8 = |ice|::add_local_candidate(@mutable agent, make_ipv4_candidate(1u8, lp0 as u16, 65535u16, 1u32)) && |ice|::add_local_candidate(
+                @mutable agent,
+                make_ipv4_candidate(2u8, lp1 as u16, 65534u16, 2u32)
+            ) && |ice|::add_remote_candidate(@mutable agent, make_ipv4_candidate(1u8, rp0 as u16, 65535u16, 3u32)) && |ice|::add_remote_candidate(
+                @mutable agent,
+                make_ipv4_candidate(2u8, rp1 as u16, 65534u16, 4u32)
+            );
+            let pair_n: u64 = |ice|::form_checklist(@mutable agent);
+            match added && pair_n == 4 {
+                false -> 65,
+                true -> blocks? bind_and_run(@mutable agent, lp0 as u16, lp1 as u16, wait_incoming)
+            }
+        }
+    };
+    code
+
+    machine bind_and_run(
+        agent: @mutable |ice|::Agent,
+        lp0: u16,
+        lp1: u16,
+        wait_incoming: bool8
+    ) -> i32
+        blocks?
+    {
+        let code: i32 = match blocks? |net|::NetworkService::bind_datagram(|net|::ipv4_endpoint(127, 0, 0, 1, lp0)) {
+            |net|::DatagramSocketOutcome::Ok { socket as s0 } -> {
+                mutable sock0: |net|::DatagramSocket = move s0;
+                let inner: i32 = match blocks? |net|::NetworkService::bind_datagram(|net|::ipv4_endpoint(127, 0, 0, 2, lp1)) {
+                    |net|::DatagramSocketOutcome::Ok { socket as s1 } -> {
+                        mutable sock1: |net|::DatagramSocket = move s1;
+                        mutable st: LoopState;
+                        st.wait_for_incoming = wait_incoming;
+                        let ok: bool8 = blocks? run_ice_loop(agent, @mutable st, @mutable sock0, @mutable sock1, 0);
+                        let c1: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(sock1);
+                        mutable out: OutBuf;
+                        append_bytes(@mutable out, "{\"controlling\":");
+                        match agent.controlling {
+                            true -> append_bytes(@mutable out, "true"),
+                            false -> append_bytes(@mutable out, "false")
+                        };
+                        append_bytes(@mutable out, ",\"pair_count\":");
+                        append_u64(@mutable out, agent.pair_count);
+                        append_bytes(@mutable out, ",\"selected_pair\":");
+                        append_u64(@mutable out, agent.selected_pair);
+                        append_bytes(@mutable out, ",\"sent_487\":");
+                        append_u64(@mutable out, st.sent_487);
+                        append_bytes(@mutable out, ",\"got_487\":");
+                        append_u64(@mutable out, st.got_487);
+                        append_bytes(@mutable out, ",\"switched_role\":");
+                        append_u64(@mutable out, st.switched_role);
+                        append_bytes(@mutable out, ",\"consent_ok\":");
+                        match st.consent_ok {
+                            true -> append_bytes(@mutable out, "true"),
+                            false -> append_bytes(@mutable out, "false")
+                        };
+                        append_bytes(@mutable out, "}\n");
+                        flush_out(@out);
+                        match ok && (c1 in |net|::NetworkUnitOutcome::Ok) {
+                            true -> 0,
+                            false -> 3
+                        }
+                    },
+                    _ -> 2
+                };
+                let c0: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(sock0);
+                match inner == 0 && (c0 in |net|::NetworkUnitOutcome::Ok) {
+                    true -> 0,
+                    false ->
+                        match inner != 0 {
+                            true -> inner,
+                            false -> 4
+                        }
+                }
+            },
+            _ -> 1
+        };
+        code
+    }
+}
+
+machine run_srtp_mode(
+) -> i32 {
+    mutable c_hex: [u8; 64];
+    mutable s_hex: [u8; 64];
+    mutable exp_hex: [u8; 256];
+    let c_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2, @mutable c_hex[..]);
+    let s_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3, @mutable s_hex[..]);
+    let profile_num: u64 = read_arg_u64(4);
+    let e_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5, @mutable exp_hex[..]);
+    let stun_b0: u64 = read_arg_u64(6);
+    let dtls_b0: u64 = read_arg_u64(7);
+    let rtp_b0: u64 = read_arg_u64(8);
+    let c_hlen: u64 = match c_arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= 64 {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    let s_hlen: u64 = match s_arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= 64 {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    let e_hlen: u64 = match e_arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= 256 {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    mutable c_bytes: [u8; 32];
+    mutable s_bytes: [u8; 32];
+    mutable exp_bytes: [u8; 128];
+    let c_len: u64 = decode_hex(@c_hex[..c_hlen], @mutable c_bytes[..]);
+    let s_len: u64 = decode_hex(@s_hex[..s_hlen], @mutable s_bytes[..]);
+    let e_len: u64 = decode_hex(@exp_hex[..e_hlen], @mutable exp_bytes[..]);
+    let c_ext: |srtp|::UseSrtpExt = |srtp|::parse_use_srtp_ext(@c_bytes[..c_len]);
+    let s_ext: |srtp|::UseSrtpExt = |srtp|::parse_use_srtp_ext(@s_bytes[..s_len]);
+    mutable rt_buf: [u8; 32];
+    let rt_len: u64 = match c_ext.status == |srtp|::OK {
+        true -> |srtp|::write_use_srtp_ext(@mutable rt_buf[..], @c_ext.profiles[..c_ext.profile_count]),
+        false -> 0
+    };
+    let rt_match: bool8 = rt_len == c_len && |slice|::bytes_equal(@rt_buf[..rt_len], @c_bytes[..c_len]);
+    let prof_u16: u16 = (profile_num & 0xffffu64) as u16;
+    let ks: |srtp|::SrtpKeySet = |srtp|::slice_srtp_keys(prof_u16, @exp_bytes[..e_len]);
+    let trunc_len: u64 = match e_len > 0 {
+        true -> e_len - 1,
+        false -> 0
+    };
+    let ks_short: |srtp|::SrtpKeySet = |srtp|::slice_srtp_keys(prof_u16, @exp_bytes[..trunc_len]);
+    let ks_unk: |srtp|::SrtpKeySet = |srtp|::slice_srtp_keys(0x9999u16, @exp_bytes[..e_len]);
+    let demux_ok: bool8 = stun_b0 <= 255 && dtls_b0 <= 255 && rtp_b0 <= 255 && |srtp|::demux_datagram(stun_b0 as u8) == |srtp|::DEMUX_STUN && |srtp|::demux_datagram(dtls_b0 as u8) == |srtp|::DEMUX_DTLS
+        && |srtp|::demux_datagram(rtp_b0 as u8) == |srtp|::DEMUX_RTP_RTCP;
+    let all_ok: bool8 = c_len > 0 && s_len > 0 && e_len > 0 && c_ext.status == |srtp|::OK && s_ext.status == |srtp|::OK && s_ext.profile_count == 1
+        && s_ext.profiles[0] == prof_u16 && rt_match && ks.status == |srtp|::OK && ks.key_length <= 32 && ks.salt_length <= 14 && ks_short.status == |srtp|::INVALID
+        && ks_short.key_length == 0 && ks_unk.status == |srtp|::UNSUPPORTED && ks_unk.key_length == 0 && demux_ok;
+    let code: i32 = match all_ok {
+        false -> 10,
+        true -> {
+            mutable out: OutBuf;
+            append_bytes(@mutable out, "{\"client_profile_count\":");
+            append_u64(@mutable out, c_ext.profile_count);
+            append_bytes(@mutable out, ",\"server_profile\":");
+            append_u64(@mutable out, s_ext.profiles[0] as u64);
+            append_bytes(@mutable out, ",\"key_length\":");
+            append_u64(@mutable out, ks.key_length);
+            append_bytes(@mutable out, ",\"salt_length\":");
+            append_u64(@mutable out, ks.salt_length);
+            append_bytes(@mutable out, ",\"client_write_key\":\"");
+            append_hex(@mutable out, @ks.client_write_key[..ks.key_length]);
+            append_bytes(@mutable out, "\",\"server_write_key\":\"");
+            append_hex(@mutable out, @ks.server_write_key[..ks.key_length]);
+            append_bytes(@mutable out, "\",\"client_write_salt\":\"");
+            append_hex(@mutable out, @ks.client_write_salt[..ks.salt_length]);
+            append_bytes(@mutable out, "\",\"server_write_salt\":\"");
+            append_hex(@mutable out, @ks.server_write_salt[..ks.salt_length]);
+            append_bytes(@mutable out, "\",\"demux_ok\":true}\n");
+            flush_out(@out);
+            0
+        }
+    };
+    code
+}
+
+public machine main()
+    blocks?
+{
+    mutable cmd: [u8; 16];
+    let read: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable cmd[..]);
+    let code: i32 = match read {
+        |args|::ArgumentRead::Ok { length } ->
+            match {
+                length == 3 && |slice|::bytes_equal(@cmd[..3], "ice") -> blocks? run_ice_mode(),
+                length == 4 && |slice|::bytes_equal(@cmd[..4], "srtp") -> run_srtp_mode(),
+                _ -> 64
+            },
+        _ -> 64
+    };
+    |proc|::ProcessExit::exit_process(code)
+}

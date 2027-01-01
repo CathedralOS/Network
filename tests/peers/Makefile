@@ -30,6 +30,7 @@ check: resolver
 	$(MAKE) -f tests/wss_browser/Makefile
 	$(MAKE) -f tests/stun_auth/Makefile
 	$(MAKE) -f tests/ice/Makefile
+	$(MAKE) -f tests/ice_full/Makefile check
 	$(MAKE) -f tools/capture/Makefile check
 	$(MAKE) -f tools/segments/Makefile compare
 	$(MAKE) inspect
