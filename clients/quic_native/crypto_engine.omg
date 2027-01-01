@@ -1,0 +1,936 @@
+// Pure-Omega RFC 9001 (QUIC v1) & RFC 9369 (QUIC v2) Packet Protection & Header Protection Engine
+// (`reaches none`):
+//   - RFC 9001 §5.2 Initial secret/key/IV/HP derivation (AES-128-GCM + AES-128-ECB HP)
+//   - RFC 9001 §5.1/§5.3/§5.4.4 Handshake & 1-RTT key derivation (ChaCha20-Poly1305 + ChaCha20 HP)
+//   - RFC 9001 §6 Key Update ("quic ku" / "quicv2 ku")
+//   - Formally verified protect/unprotect for Long Headers (Initial, Handshake) and Short Headers (1-RTT)
+//     proving output bounds, PN width in 1..4, and zero plaintext release on AEAD authentication failure.
+use aes128_gcm.omg as aes128;
+use {network_quic}/wire.omg as qwire;
+use {network_quic}/protection.omg as qprot;
+use {network_quic_dispatch}/transport.omg as qtr;
+use {network_tls13}/sha256.omg as kdf;
+use {network_tls13}/chacha20_poly1305.omg as chacha;
+use {omega}/language/core/collections/slice.omg;
+
+public const CIPHER_AES128_GCM: u8 = 1u8;
+public const CIPHER_CHACHA20_POLY1305: u8 = 2u8;
+
+public const MAX_QUIC_PACKET_PLAIN: u64 = 4096;
+
+public data PacketKeys [copy] {
+    # 1 valid: bool8;
+    # 2 cipher: u8;
+    # 3 key: [u8; 32];
+    # 4 iv: [u8; 12];
+    # 5 hp: [u8; 32];
+}
+
+public data InitialSecrets [copy] {
+    # 1 valid: bool8;
+    # 2 client_secret: [u8; 32];
+    # 3 server_secret: [u8; 32];
+    # 4 client_keys: PacketKeys;
+    # 5 server_keys: PacketKeys;
+}
+
+public data UnprotectResult [copy] {
+    # 1 ok: bool8;
+    # 2 packet_kind: u8;
+    # 3 packet_number: u64;
+    # 4 pn_length: u64;
+    # 5 key_phase: bool8;
+    # 6 plaintext_len: u64;
+    # 7 packet_extent: u64;
+}
+
+machine load_le32(
+    b: @[u8],
+    off: u64
+) -> u32
+    requires off <= b.length && b.length - off >= 4
+    reaches none
+{
+    (b[off] as u32) | ((b[off + 1] as u32) <<% 8u32) | ((b[off + 2] as u32) <<% 16u32) | ((b[off + 3] as u32) <<% 24u32)
+}
+
+// Derive QUIC packet protection keys (key, iv, hp) from a 32-byte traffic secret per RFC 9001 §5.1.
+public machine derive_packet_keys(
+    version: u32,
+    secret: @[u8; 32],
+    cipher: u8
+) -> PacketKeys
+    reaches none
+{
+    let is_aes: bool8 = cipher == CIPHER_AES128_GCM;
+    let is_chacha: bool8 = cipher == CIPHER_CHACHA20_POLY1305;
+    mutable lbl_key: [u8; 16];
+    mutable lbl_iv: [u8; 16];
+    mutable lbl_hp: [u8; 16];
+    let lk: u64 = |qprot|::label_bytes(version, |qprot|::LABEL_KEY, @mutable lbl_key);
+    let li: u64 = |qprot|::label_bytes(version, |qprot|::LABEL_IV, @mutable lbl_iv);
+    let lh: u64 = |qprot|::label_bytes(version, |qprot|::LABEL_HP, @mutable lbl_hp);
+    let ok: bool8 = (is_aes || is_chacha) && lk > 0 && li > 0 && lh > 0;
+    transition !ok {
+        true -> PacketKeys { .. },
+        false -> build_keys(secret, cipher, @lbl_key[0..lk], @lbl_iv[0..li], @lbl_hp[0..lh])
+    }
+
+    machine build_keys(
+        sec: @[u8; 32],
+        alg: u8,
+        k_lbl: @[u8],
+        iv_lbl: @[u8],
+        hp_lbl: @[u8]
+    ) -> PacketKeys
+        requires alg == CIPHER_AES128_GCM || alg == CIPHER_CHACHA20_POLY1305
+    {
+        mutable pk: PacketKeys;
+        pk.cipher = alg;
+        let klen: u64 = match alg == CIPHER_AES128_GCM {
+            true -> 16,
+            false -> 32
+        };
+        let ok1: bool8 = |kdf|::hkdf_expand_label(sec, k_lbl, "", @mutable pk.key[0..klen]);
+        let ok2: bool8 = |kdf|::hkdf_expand_label(sec, iv_lbl, "", @mutable pk.iv[0..12]);
+        let ok3: bool8 = |kdf|::hkdf_expand_label(sec, hp_lbl, "", @mutable pk.hp[0..klen]);
+        pk.valid = ok1 && ok2 && ok3;
+        pk
+    }
+}
+
+// Derive QUIC v1/v2 Initial client & server secrets and AES-128-GCM packet keys from DCID (RFC 9001 §5.2).
+public machine derive_initial_secrets(
+    version: u32,
+    dcid: @[u8]
+) -> InitialSecrets
+    reaches none
+{
+    mutable salt: [u8; 20];
+    let has_salt: bool8 = |qprot|::initial_salt(version, @mutable salt);
+    transition !has_salt || dcid.length > |qprot|::MAX_DCID_LENGTH {
+        true -> InitialSecrets { .. },
+        false -> derive_both(version, @salt, dcid)
+    }
+
+    machine derive_both(
+        ver: u32,
+        slt: @[u8; 20],
+        dest_cid: @[u8]
+    ) -> InitialSecrets {
+        let initial_secret: [u8; 32] = |kdf|::hkdf_extract(@slt[..], dest_cid);
+        mutable out: InitialSecrets;
+        let ok_c: bool8 = |kdf|::hkdf_expand_label(@initial_secret, "client in", "", @mutable out.client_secret[..]);
+        let ok_s: bool8 = |kdf|::hkdf_expand_label(@initial_secret, "server in", "", @mutable out.server_secret[..]);
+        out.client_keys = derive_packet_keys(ver, @out.client_secret, CIPHER_AES128_GCM);
+        out.server_keys = derive_packet_keys(ver, @out.server_secret, CIPHER_AES128_GCM);
+        out.valid = ok_c && ok_s && out.client_keys.valid && out.server_keys.valid;
+        out
+    }
+}
+
+// RFC 9001 §6 Key Update: derive next 1-RTT application traffic secret ("quic ku" / "quicv2 ku").
+public machine derive_next_app_secret(
+    version: u32,
+    current: @[u8; 32]
+) -> [u8; 32]
+    reaches none
+{
+    mutable lbl_ku: [u8; 16];
+    let lku: u64 = |qprot|::label_bytes(version, |qprot|::LABEL_KU, @mutable lbl_ku);
+    mutable next: [u8; 32];
+    match lku > 0 {
+        true -> {
+            _ = |kdf|::hkdf_expand_label(current, @lbl_ku[0..lku], "", @mutable next[..]);
+        },
+        false -> {}
+    };
+    next
+}
+
+// Compute the 5-byte RFC 9001 §5.4 Header Protection mask for AES-128-ECB or ChaCha20.
+public machine hp_mask(
+    keys: @PacketKeys,
+    sample: @[u8; 16]
+) -> [u8; 5]
+    reaches none
+{
+    transition keys.cipher == CIPHER_AES128_GCM {
+        true -> aes_mask(keys, sample),
+        false -> chacha_mask(keys, sample)
+    }
+
+    machine aes_mask(
+        k: @PacketKeys,
+        smp: @[u8; 16]
+    ) -> [u8; 5] {
+        let hp16: [u8; 16] = [
+            k.hp[0],
+            k.hp[1],
+            k.hp[2],
+            k.hp[3],
+            k.hp[4],
+            k.hp[5],
+            k.hp[6],
+            k.hp[7],
+            k.hp[8],
+            k.hp[9],
+            k.hp[10],
+            k.hp[11],
+            k.hp[12],
+            k.hp[13],
+            k.hp[14],
+            k.hp[15]
+        ];
+        |aes128|::aes128_ecb_hp_mask(@hp16, smp)
+    }
+
+    machine chacha_mask(
+        k: @PacketKeys,
+        smp: @[u8; 16]
+    ) -> [u8; 5] {
+        // RFC 9001 §5.4.4: counter = sample[0..4] (LE32), nonce = sample[4..16].
+        let counter: u32 = load_le32(@smp[..], 0);
+        let nonce: [u8; 12] = [
+            smp[4],
+            smp[5],
+            smp[6],
+            smp[7],
+            smp[8],
+            smp[9],
+            smp[10],
+            smp[11],
+            smp[12],
+            smp[13],
+            smp[14],
+            smp[15]
+        ];
+        let blk: [u8; 64] = |chacha|::chacha20_block(@k.hp, counter, @nonce);
+        [blk[0], blk[1], blk[2], blk[3], blk[4]]
+    }
+}
+
+machine aead_seal_dispatch(
+    keys: @PacketKeys,
+    nonce: @[u8; 12],
+    aad: @[u8],
+    plaintext: @[u8],
+    out: @mutable [u8]
+) -> u64
+    requires keys.valid && (keys.cipher == CIPHER_AES128_GCM || keys.cipher == CIPHER_CHACHA20_POLY1305)
+    requires out.length >= |qprot|::AEAD_TAG_LENGTH && plaintext.length <= out.length - |qprot|::AEAD_TAG_LENGTH
+    requires plaintext.length <= MAX_QUIC_PACKET_PLAIN && aad.length <= |qprot|::MAX_AAD_LENGTH
+    ensures result == plaintext.length + |qprot|::AEAD_TAG_LENGTH && result <= out.length
+    reaches none
+{
+    transition keys.cipher == CIPHER_AES128_GCM {
+        true -> seal_aes(keys, nonce, aad, plaintext, out),
+        false -> |chacha|::seal(@keys.key, nonce, aad, plaintext, out)
+    }
+
+    machine seal_aes(
+        k: @PacketKeys,
+        nc: @[u8; 12],
+        ad: @[u8],
+        pt: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires dst.length >= |qprot|::AEAD_TAG_LENGTH && pt.length <= dst.length - |qprot|::AEAD_TAG_LENGTH
+        requires pt.length <= MAX_QUIC_PACKET_PLAIN && ad.length <= |qprot|::MAX_AAD_LENGTH
+        ensures result == pt.length + |qprot|::AEAD_TAG_LENGTH && result <= dst.length
+    {
+        let k16: [u8; 16] = [
+            k.key[0],
+            k.key[1],
+            k.key[2],
+            k.key[3],
+            k.key[4],
+            k.key[5],
+            k.key[6],
+            k.key[7],
+            k.key[8],
+            k.key[9],
+            k.key[10],
+            k.key[11],
+            k.key[12],
+            k.key[13],
+            k.key[14],
+            k.key[15]
+        ];
+        |aes128|::seal(@k16, nc, ad, pt, dst)
+    }
+}
+
+machine aead_open_preserving_dispatch(
+    keys: @PacketKeys,
+    nonce: @[u8; 12],
+    aad: @[u8],
+    sealed: @[u8],
+    plaintext_out: @mutable [u8; 4096],
+    preserved [erased]: u64
+) -> bool8
+    requires preserved < 4096 && keys.valid && (keys.cipher == CIPHER_AES128_GCM || keys.cipher == CIPHER_CHACHA20_POLY1305)
+    requires aad.length <= |qprot|::MAX_AAD_LENGTH
+    ensures sealed.length >= |qprot|::AEAD_TAG_LENGTH || !result
+    ensures sealed.length < |qprot|::AEAD_TAG_LENGTH || sealed.length - |qprot|::AEAD_TAG_LENGTH <= 4096 || !result
+    ensures result || plaintext_out[preserved] == old(plaintext_out[preserved])
+    reaches none
+{
+    transition keys.cipher == CIPHER_AES128_GCM {
+        true -> open_aes(keys, nonce, aad, sealed, plaintext_out, preserved),
+        false -> open_chacha(keys, nonce, aad, sealed, plaintext_out, preserved)
+    }
+
+    machine open_aes(
+        k: @PacketKeys,
+        nc: @[u8; 12],
+        ad: @[u8],
+        ct_tag: @[u8],
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> bool8
+        requires keep < 4096 && ad.length <= |qprot|::MAX_AAD_LENGTH
+        ensures ct_tag.length >= |qprot|::AEAD_TAG_LENGTH || !result
+        ensures ct_tag.length < |qprot|::AEAD_TAG_LENGTH || ct_tag.length - |qprot|::AEAD_TAG_LENGTH <= 4096 || !result
+        ensures result || dst[keep] == old(dst[keep])
+    {
+        let k16: [u8; 16] = [
+            k.key[0],
+            k.key[1],
+            k.key[2],
+            k.key[3],
+            k.key[4],
+            k.key[5],
+            k.key[6],
+            k.key[7],
+            k.key[8],
+            k.key[9],
+            k.key[10],
+            k.key[11],
+            k.key[12],
+            k.key[13],
+            k.key[14],
+            k.key[15]
+        ];
+        |aes128|::open_preserving(@k16, nc, ad, ct_tag, dst, keep)
+    }
+
+    machine open_chacha(
+        k: @PacketKeys,
+        nc: @[u8; 12],
+        ad: @[u8],
+        ct_tag: @[u8],
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> bool8
+        requires keep < 4096
+        ensures ct_tag.length >= |qprot|::AEAD_TAG_LENGTH || !result
+        ensures ct_tag.length < |qprot|::AEAD_TAG_LENGTH || ct_tag.length - |qprot|::AEAD_TAG_LENGTH <= 4096 || !result
+        ensures result || dst[keep] == old(dst[keep])
+    {
+        let ok_len: bool8 = ct_tag.length >= |qprot|::AEAD_TAG_LENGTH && ct_tag.length - |qprot|::AEAD_TAG_LENGTH <= 4096;
+        transition !ok_len {
+            true -> false,
+            false -> run_chacha(k, nc, ad, ct_tag, dst, keep)
+        }
+    }
+
+    machine run_chacha(
+        k: @PacketKeys,
+        nc: @[u8; 12],
+        ad: @[u8],
+        ct_tag: @[u8],
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> bool8
+        requires keep < 4096 && ct_tag.length >= |qprot|::AEAD_TAG_LENGTH && ct_tag.length - |qprot|::AEAD_TAG_LENGTH <= 4096
+        ensures result || dst[keep] == old(dst[keep])
+    {
+        mutable scratch: [u8; 16640];
+        let ok: bool8 = |chacha|::open_preserving(@k.key, nc, ad, ct_tag, @mutable scratch, 0);
+        transition !ok {
+            true -> false,
+            false -> copy_plain(@scratch, dst, ct_tag.length - |qprot|::AEAD_TAG_LENGTH)
+        }
+    }
+
+    machine copy_plain(
+        src: @[u8; 16640],
+        dst: @mutable [u8; 4096],
+        len: u64
+    ) -> bool8
+        requires len <= 4096
+        ensures result == true
+    {
+        match len > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@src[0..len], @mutable dst[..], 0, 0, len);
+            },
+            false -> {}
+        };
+        true
+    }
+}
+
+machine write_pn_bytes(
+    out: @mutable [u8],
+    pn_offset: u64,
+    pn: u64,
+    pn_length: u64
+)
+    requires pn_length >= 1 && pn_length <= 4 && pn_offset <= out.length && pn_length <= out.length - pn_offset
+    reaches none
+{
+    transition pn_length == 1 {
+        true -> write1(out, pn_offset, pn),
+        false -> write234(out, pn_offset, pn, pn_length)
+    }
+
+    machine write1(
+        dst: @mutable [u8],
+        off: u64,
+        val: u64
+    )
+        requires off < dst.length
+    {
+        dst[off] = (val & 0xffu64) as u8;
+    }
+
+    machine write234(
+        dst: @mutable [u8],
+        off: u64,
+        val: u64,
+        len: u64
+    )
+        requires len >= 2 && len <= 4 && off <= dst.length && len <= dst.length - off
+    {
+        transition len == 2 {
+            true -> write2(dst, off, val),
+            false -> write34(dst, off, val, len)
+        }
+    }
+
+    machine write2(
+        dst: @mutable [u8],
+        off: u64,
+        val: u64
+    )
+        requires off <= dst.length && dst.length - off >= 2
+    {
+        dst[off] = ((val >> 8u64) & 0xffu64) as u8;
+        dst[off + 1] = (val & 0xffu64) as u8;
+    }
+
+    machine write34(
+        dst: @mutable [u8],
+        off: u64,
+        val: u64,
+        len: u64
+    )
+        requires len >= 3 && len <= 4 && off <= dst.length && len <= dst.length - off
+    {
+        transition len == 3 {
+            true -> write3(dst, off, val),
+            false -> write4(dst, off, val)
+        }
+    }
+
+    machine write3(
+        dst: @mutable [u8],
+        off: u64,
+        val: u64
+    )
+        requires off <= dst.length && dst.length - off >= 3
+    {
+        dst[off] = ((val >> 16u64) & 0xffu64) as u8;
+        dst[off + 1] = ((val >> 8u64) & 0xffu64) as u8;
+        dst[off + 2] = (val & 0xffu64) as u8;
+    }
+
+    machine write4(
+        dst: @mutable [u8],
+        off: u64,
+        val: u64
+    )
+        requires off <= dst.length && dst.length - off >= 4
+    {
+        dst[off] = ((val >> 24u64) & 0xffu64) as u8;
+        dst[off + 1] = ((val >> 16u64) & 0xffu64) as u8;
+        dst[off + 2] = ((val >> 8u64) & 0xffu64) as u8;
+        dst[off + 3] = (val & 0xffu64) as u8;
+    }
+}
+
+machine apply_header_protection_in_place(
+    keys: @PacketKeys,
+    out: @mutable [u8],
+    pn_offset: u64,
+    pn_length: u64,
+    total_len: u64
+) -> bool8
+    requires pn_offset > 0 && pn_length >= 1 && pn_length <= 4 && total_len <= out.length
+    requires pn_offset <= total_len && total_len - pn_offset >= 20
+    reaches none
+{
+    mutable sample: [u8; 16];
+    let got_sample: bool8 = |qprot|::extract_sample(@out[0..total_len], pn_offset, @mutable sample);
+    let ok: bool8 = match !got_sample {
+        true -> false,
+        false -> {
+            let mask: [u8; 5] = hp_mask(keys, @sample);
+            out[0] = |qprot|::unmask_first_byte(out[0], mask[0]);
+            out[pn_offset] = out[pn_offset] ^ mask[1];
+            match pn_length >= 2 {
+                true -> {
+                    out[pn_offset + 1] = out[pn_offset + 1] ^ mask[2];
+                },
+                false -> {}
+            };
+            match pn_length >= 3 {
+                true -> {
+                    out[pn_offset + 2] = out[pn_offset + 2] ^ mask[3];
+                },
+                false -> {}
+            };
+            match pn_length == 4 {
+                true -> {
+                    out[pn_offset + 3] = out[pn_offset + 3] ^ mask[4];
+                },
+                false -> {}
+            };
+            true
+        }
+    };
+    ok
+}
+
+// Protect a QUIC v1/v2 Long Header packet (Initial or Handshake) with AEAD + Header Protection.
+// Requires `pn_length + payload.length >= 4` so the 16-byte HP sample lies inside ciphertext+tag (RFC 9001 §5.4.2).
+public machine protect_long_packet(
+    keys: @PacketKeys,
+    version: u32,
+    kind: u8,
+    dcid: @[u8],
+    scid: @[u8],
+    token: @[u8],
+    pn: u64,
+    pn_length: u64,
+    payload: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let valid_alg: bool8 = keys.valid && (keys.cipher == CIPHER_AES128_GCM || keys.cipher == CIPHER_CHACHA20_POLY1305);
+    let valid_args: bool8 = valid_alg && pn <= |qprot|::MAX_PACKET_NUMBER && pn_length >= 1 && pn_length <= 4 && payload.length <= MAX_QUIC_PACKET_PLAIN
+        && pn_length + payload.length >= 4;
+    transition !valid_args {
+        true -> 0,
+        false -> build_and_seal(keys, version, kind, dcid, scid, token, pn, pn_length, payload, out)
+    }
+
+    machine build_and_seal(
+        k: @PacketKeys,
+        ver: u32,
+        pkt_kind: u8,
+        d_id: @[u8],
+        s_id: @[u8],
+        tok: @[u8],
+        pkt_num: u64,
+        pn_len: u64,
+        pt: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires pn_len >= 1 && pn_len <= 4 && pt.length <= MAX_QUIC_PACKET_PLAIN && pn_len + pt.length >= 4
+        ensures result <= dst.length
+    {
+        let quic_len_field: u64 = pn_len + pt.length + |qprot|::AEAD_TAG_LENGTH;
+        let pn_offset: u64 = |qtr|::encode_long_header(ver, pkt_kind, d_id, s_id, tok, quic_len_field, dst);
+        let fits: bool8 = pn_offset > 0 && pn_offset <= |qprot|::MAX_AAD_LENGTH - 4 && quic_len_field <= dst.length - pn_offset;
+        transition !fits {
+            true -> 0,
+            false -> finish_long(k, pkt_num, pn_len, pn_offset, quic_len_field, pt, dst)
+        }
+    }
+
+    machine finish_long(
+        k: @PacketKeys,
+        pkt_num: u64,
+        pn_len: u64,
+        pn_off: u64,
+        qlen: u64,
+        pt: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires pn_len >= 1 && pn_len <= 4 && pt.length <= MAX_QUIC_PACKET_PLAIN && pn_len + pt.length >= 4
+        requires pn_off > 0 && pn_off <= |qprot|::MAX_AAD_LENGTH - 4 && qlen == pn_len + pt.length + |qprot|::AEAD_TAG_LENGTH
+        requires pn_off <= dst.length && qlen <= dst.length - pn_off
+        ensures result <= dst.length
+    {
+        // Set low 2 bits of byte 0 to (pn_len - 1) before AEAD AAD & HP mask.
+        dst[0] = (dst[0] & 0xfcu8) | ((pn_len - 1) as u8);
+        write_pn_bytes(dst, pn_off, pkt_num, pn_len);
+        let aad_len: u64 = pn_off + pn_len;
+        mutable aad_copy: [u8; 512];
+        _ = |slice|::copy_range::<u8>(@dst[0..aad_len], @mutable aad_copy[..], 0, 0, aad_len);
+
+        mutable nonce: [u8; 12];
+        |qprot|::packet_nonce(@k.iv, pkt_num, @mutable nonce);
+        let sealed_len: u64 = aead_seal_dispatch(k, @nonce, @aad_copy[0..aad_len], pt, @mutable dst[aad_len..(pn_off + qlen)]);
+        let total: u64 = aad_len + sealed_len;
+        let hp_ok: bool8 = apply_header_protection_in_place(k, dst, pn_off, pn_len, total);
+        transition hp_ok {
+            true -> total,
+            false -> 0
+        }
+    }
+}
+
+// Protect a QUIC 1-RTT Short Header packet with AEAD + Header Protection.
+public machine protect_short_packet(
+    keys: @PacketKeys,
+    dcid: @[u8],
+    key_phase: bool8,
+    pn: u64,
+    pn_length: u64,
+    payload: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let valid_alg: bool8 = keys.valid && (keys.cipher == CIPHER_AES128_GCM || keys.cipher == CIPHER_CHACHA20_POLY1305);
+    let valid_args: bool8 = valid_alg && dcid.length <= |qprot|::MAX_DCID_LENGTH && pn <= |qprot|::MAX_PACKET_NUMBER && pn_length >= 1 && pn_length <= 4
+        && payload.length <= MAX_QUIC_PACKET_PLAIN && pn_length + payload.length >= 4;
+    transition !valid_args {
+        true -> 0,
+        false -> build_short(keys, dcid, key_phase, pn, pn_length, payload, out)
+    }
+
+    machine build_short(
+        k: @PacketKeys,
+        d_id: @[u8],
+        kp: bool8,
+        pkt_num: u64,
+        pn_len: u64,
+        pt: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires d_id.length <= |qprot|::MAX_DCID_LENGTH && pn_len >= 1 && pn_len <= 4
+        requires pt.length <= MAX_QUIC_PACKET_PLAIN && pn_len + pt.length >= 4
+        ensures result <= dst.length
+    {
+        let pn_off: u64 = 1 + d_id.length;
+        let aad_len: u64 = pn_off + pn_len;
+        let ct_tag_len: u64 = pt.length + |qprot|::AEAD_TAG_LENGTH;
+        let total: u64 = aad_len + ct_tag_len;
+        transition total > dst.length {
+            true -> 0,
+            false -> finish_short(k, d_id, kp, pkt_num, pn_len, pn_off, aad_len, total, pt, dst)
+        }
+    }
+
+    machine finish_short(
+        k: @PacketKeys,
+        d_id: @[u8],
+        kp: bool8,
+        pkt_num: u64,
+        pn_len: u64,
+        pn_off: u64,
+        aad_len: u64,
+        total: u64,
+        pt: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires d_id.length <= |qprot|::MAX_DCID_LENGTH && pn_len >= 1 && pn_len <= 4
+        requires pt.length <= MAX_QUIC_PACKET_PLAIN && pn_len + pt.length >= 4
+        requires pn_off == 1 + d_id.length && aad_len == pn_off + pn_len && total == aad_len + pt.length + |qprot|::AEAD_TAG_LENGTH
+        requires total <= dst.length
+        ensures result <= dst.length
+    {
+        let hdr_written: u64 = |qtr|::encode_short_header(d_id, kp, pkt_num, pn_len, dst);
+        transition hdr_written != aad_len {
+            true -> 0,
+            false -> seal_short(k, pkt_num, pn_len, pn_off, aad_len, total, pt, dst)
+        }
+    }
+
+    machine seal_short(
+        k: @PacketKeys,
+        pkt_num: u64,
+        pn_len: u64,
+        pn_off: u64,
+        aad_len: u64,
+        total: u64,
+        pt: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires pn_len >= 1 && pn_len <= 4 && pt.length <= MAX_QUIC_PACKET_PLAIN && pn_len + pt.length >= 4
+        requires pn_off > 0 && pn_off <= 21 && aad_len == pn_off + pn_len && total == aad_len + pt.length + |qprot|::AEAD_TAG_LENGTH
+        requires total <= dst.length
+        ensures result <= dst.length
+    {
+        mutable aad_copy: [u8; 512];
+        _ = |slice|::copy_range::<u8>(@dst[0..aad_len], @mutable aad_copy[..], 0, 0, aad_len);
+        mutable nonce: [u8; 12];
+        |qprot|::packet_nonce(@k.iv, pkt_num, @mutable nonce);
+        _ = aead_seal_dispatch(k, @nonce, @aad_copy[0..aad_len], pt, @mutable dst[aad_len..total]);
+        let hp_ok: bool8 = apply_header_protection_in_place(k, dst, pn_off, pn_len, total);
+        transition hp_ok {
+            true -> total,
+            false -> 0
+        }
+    }
+}
+
+// Unprotect the leading QUIC v1/v2 Long Header packet from a datagram (supports coalesced datagrams!).
+// Proves zero plaintext release on authentication failure via `preserved`.
+public machine unprotect_long_packet(
+    keys: @PacketKeys,
+    raw_datagram: @[u8],
+    largest_pn: u64,
+    has_largest: bool8,
+    plaintext_out: @mutable [u8; 4096],
+    preserved [erased]: u64
+) -> UnprotectResult
+    requires preserved < 4096 && largest_pn <= |qprot|::MAX_PACKET_NUMBER
+    ensures result.ok || plaintext_out[preserved] == old(plaintext_out[preserved])
+    ensures !result.ok
+        || (result.plaintext_len <= 4096 && result.packet_extent <= raw_datagram.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    reaches none
+{
+    let valid_alg: bool8 = keys.valid && (keys.cipher == CIPHER_AES128_GCM || keys.cipher == CIPHER_CHACHA20_POLY1305);
+    transition !valid_alg || raw_datagram.length == 0 || raw_datagram.length > 65527 {
+        true -> UnprotectResult { .. },
+        false -> parse_and_open(keys, raw_datagram, largest_pn, has_largest, plaintext_out, preserved)
+    }
+
+    machine parse_and_open(
+        k: @PacketKeys,
+        dgram: @[u8],
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires dgram.length > 0 && dgram.length <= 65527
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent <= dgram.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        let pkt: |qwire|::Packet = |qwire|::read(dgram, dgram.length);
+        let ok_hdr: bool8 = (pkt.status in |qwire|::Status::Complete) && (pkt.kind == |qwire|::INITIAL || pkt.kind == |qwire|::HANDSHAKE);
+        transition !ok_hdr {
+            true -> UnprotectResult { .. },
+            false -> open_long_slice(k, @dgram[0..pkt.extent], pkt.kind, pkt.prefix, lpn, has_lpn, dst, keep)
+        }
+    }
+
+    machine open_long_slice(
+        k: @PacketKeys,
+        pkt_bytes: @[u8],
+        pkt_kind: u8,
+        pn_off: u64,
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        mutable sample: [u8; 16];
+        let got_sample: bool8 = |qprot|::extract_sample(pkt_bytes, pn_off, @mutable sample);
+        transition !got_sample {
+            true -> UnprotectResult { .. },
+            false -> unmask_and_open(k, pkt_bytes, pkt_kind, pn_off, @sample, lpn, has_lpn, dst, keep)
+        }
+    }
+
+    machine unmask_and_open(
+        k: @PacketKeys,
+        pkt_bytes: @[u8],
+        pkt_kind: u8,
+        pn_off: u64,
+        smp: @[u8; 16],
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        let mask: [u8; 5] = hp_mask(k, smp);
+        mutable aad: [u8; 512];
+        let um: |qprot|::UnmaskedHeader = |qprot|::unmask_header(pkt_bytes, pn_off, @mask, @mutable aad);
+        transition !um.valid || um.ciphertext_length > 4096 {
+            true -> UnprotectResult { .. },
+            false -> decrypt_long(k, pkt_bytes, pkt_kind, @aad, um, lpn, has_lpn, dst, keep)
+        }
+    }
+
+    machine decrypt_long(
+        k: @PacketKeys,
+        pkt_bytes: @[u8],
+        pkt_kind: u8,
+        aad: @[u8; 512],
+        um: |qprot|::UnmaskedHeader,
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires um.valid && um.pn_length >= 1 && um.pn_length <= 4 && um.aad_length <= |qprot|::MAX_AAD_LENGTH
+        requires um.ciphertext_offset <= um.tag_offset && um.tag_offset <= pkt_bytes.length
+        requires um.ciphertext_length == um.tag_offset - um.ciphertext_offset && um.ciphertext_length <= 4096
+        requires pkt_bytes.length - um.tag_offset == |qprot|::AEAD_TAG_LENGTH
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        let full_pn: u64 = |qprot|::decode_packet_number(lpn, has_lpn, um.truncated_pn, um.pn_length);
+        mutable nonce: [u8; 12];
+        |qprot|::packet_nonce(@k.iv, full_pn, @mutable nonce);
+        let ok: bool8 = aead_open_preserving_dispatch(k, @nonce, @aad[0..um.aad_length], @pkt_bytes[um.ciphertext_offset..pkt_bytes.length], dst, keep);
+        transition !ok {
+            true -> UnprotectResult { .. },
+            false ->
+                UnprotectResult {
+                    ok: true,
+                    packet_kind: pkt_kind,
+                    packet_number: full_pn,
+                    pn_length: um.pn_length,
+                    key_phase: false,
+                    plaintext_len: um.ciphertext_length,
+                    packet_extent: pkt_bytes.length
+                }
+        }
+    }
+}
+
+// Unprotect a QUIC 1-RTT Short Header packet with formal zero-plaintext-release witness.
+public machine unprotect_short_packet(
+    keys: @PacketKeys,
+    raw_packet: @[u8],
+    dcid_length: u64,
+    largest_pn: u64,
+    has_largest: bool8,
+    plaintext_out: @mutable [u8; 4096],
+    preserved [erased]: u64
+) -> UnprotectResult
+    requires preserved < 4096 && largest_pn <= |qprot|::MAX_PACKET_NUMBER
+    ensures result.ok || plaintext_out[preserved] == old(plaintext_out[preserved])
+    ensures !result.ok
+        || (result.plaintext_len <= 4096 && result.packet_extent == raw_packet.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    reaches none
+{
+    let valid_alg: bool8 = keys.valid && (keys.cipher == CIPHER_AES128_GCM || keys.cipher == CIPHER_CHACHA20_POLY1305);
+    let sh: |qprot|::ShortHeader = |qprot|::read_short_header(raw_packet, dcid_length);
+    transition !valid_alg || !sh.valid {
+        true -> UnprotectResult { .. },
+        false -> open_short(keys, raw_packet, sh.pn_offset, largest_pn, has_largest, plaintext_out, preserved)
+    }
+
+    machine open_short(
+        k: @PacketKeys,
+        pkt_bytes: @[u8],
+        pn_off: u64,
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        mutable sample: [u8; 16];
+        let got_sample: bool8 = |qprot|::extract_sample(pkt_bytes, pn_off, @mutable sample);
+        transition !got_sample {
+            true -> UnprotectResult { .. },
+            false -> unmask_short(k, pkt_bytes, pn_off, @sample, lpn, has_lpn, dst, keep)
+        }
+    }
+
+    machine unmask_short(
+        k: @PacketKeys,
+        pkt_bytes: @[u8],
+        pn_off: u64,
+        smp: @[u8; 16],
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        let mask: [u8; 5] = hp_mask(k, smp);
+        mutable aad: [u8; 512];
+        let um: |qprot|::UnmaskedHeader = |qprot|::unmask_header(pkt_bytes, pn_off, @mask, @mutable aad);
+        transition !um.valid || um.ciphertext_length > 4096 {
+            true -> UnprotectResult { .. },
+            false -> decrypt_short(k, pkt_bytes, @aad, um, lpn, has_lpn, dst, keep)
+        }
+    }
+
+    machine decrypt_short(
+        k: @PacketKeys,
+        pkt_bytes: @[u8],
+        aad: @[u8; 512],
+        um: |qprot|::UnmaskedHeader,
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires um.valid && um.pn_length >= 1 && um.pn_length <= 4 && um.aad_length <= |qprot|::MAX_AAD_LENGTH
+        requires um.ciphertext_offset <= um.tag_offset && um.tag_offset <= pkt_bytes.length
+        requires um.ciphertext_length == um.tag_offset - um.ciphertext_offset && um.ciphertext_length <= 4096
+        requires pkt_bytes.length - um.tag_offset == |qprot|::AEAD_TAG_LENGTH
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        let full_pn: u64 = |qprot|::decode_packet_number(lpn, has_lpn, um.truncated_pn, um.pn_length);
+        mutable nonce: [u8; 12];
+        |qprot|::packet_nonce(@k.iv, full_pn, @mutable nonce);
+        let ok: bool8 = aead_open_preserving_dispatch(k, @nonce, @aad[0..um.aad_length], @pkt_bytes[um.ciphertext_offset..pkt_bytes.length], dst, keep);
+        transition !ok {
+            true -> UnprotectResult { .. },
+            false ->
+                UnprotectResult {
+                    ok: true,
+                    packet_kind: 0u8,
+                    packet_number: full_pn,
+                    pn_length: um.pn_length,
+                    key_phase: um.key_phase,
+                    plaintext_len: um.ciphertext_length,
+                    packet_extent: pkt_bytes.length
+                }
+        }
+    }
+}
