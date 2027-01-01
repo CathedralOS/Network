@@ -1,8 +1,9 @@
-// Headless indexed capture session engine (`inspect FILE --session [--capacity N]`).
-// Performs one bounded streaming pass to build a compact OS-paged PacketEntry index,
-// then answers O(1) random-access packet/tree/bytes, indexed query/timeline/flow/
-// conversations/follow commands over stdio JSONL without re-scanning the capture.
+// Headless indexed capture session engine (`inspect FILE --session [--attach FILE]... [--capacity N]`).
+// Performs one bounded streaming pass (or chronological K-way merge across up to 8 attached captures)
+// to build a compact OS-paged PacketEntry index, then answers O(1) random-access packet/tree/bytes,
+// indexed query/timeline/flow/conversations/captures/follow commands over stdio JSONL or Protobuf.
 use command/diagnostic.omg;
+use command/options.omg;
 use file_checks.omg;
 use input.omg;
 use output.omg as out;
@@ -14,6 +15,7 @@ use {network_conversations}/packet_index.omg as pidx;
 use {network_conversations}/packet_index_wire.omg as idx_wire;
 use {network_packet}/inspect.omg as packet;
 use {network_pcap}/record.omg as rec;
+use {network_pcapng}/order.omg as ord;
 use {network_query}/display.omg as query;
 use {network_query}/projection.omg as proj;
 use {network_tcp_observe}/export.omg as raw;
@@ -30,6 +32,27 @@ const MAX_SCAN_STEPS: u64 = 16777216;
 const MAX_FRAME_BYTES: u64 = 65536;
 const MAX_HEX_SLICE: u64 = 4096;
 const MAX_FOLLOW_BYTES: u64 = 65536;
+const STREAM_NEED_RECORD: u8 = 0;
+const STREAM_READY: u8 = 1;
+const STREAM_EOF: u8 = 2;
+
+data SessionFiles [copy] {
+    # 1 count: u64;
+    # 2 handles: [|fs|::File; 8];
+}
+
+data OpenAttempt [copy] {
+    # 1 ok: bool8;
+    # 2 file: |fs|::File;
+}
+
+data CaptureStream {
+    # 1 window: |input|::Window;
+    # 2 cursor: |input|::Cursor;
+    # 3 head: |rec|::Record;
+    # 4 head_instant: |ord|::Instant;
+    # 5 state: u8;
+}
 
 data SessionWork {
     # 1 window: |input|::Window;
@@ -46,6 +69,9 @@ data SessionWork {
     # 12 pb_scratch: |out|::Line;
     # 13 protobuf: bool8;
     # 14 protobuf_in: bool8;
+    # 15 capture_count: u64;
+    # 16 capture_packets: [u64; 8];
+    # 17 capture_indexed: [u64; 8];
 }
 
 data ScanStep [copy] {
@@ -60,18 +86,20 @@ public machine run(
     capacity: u64,
     protobuf: bool8,
     protobuf_in: bool8,
-    index_file: @[u8]
+    index_file: @[u8],
+    attach_args: @[u64]
 ) -> i32
     blocks?
     terminates?
-    reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
+    reaches |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
 {
     let index_ok: bool8 = index_file.length == 0 || |obs|::no_nul(index_file);
     let result: i32 = match {
-        capacity == 0 || capacity > |pidx|::MAX_CAPACITY -> |diagnostic|::usage(),
+        capacity == 0 || capacity > |pidx|::MAX_CAPACITY || attach_args.length > 7 -> |diagnostic|::usage(),
+        index_file.length > 0 && attach_args.length > 0 -> |diagnostic|::usage(),
         !|obs|::no_nul(path) -> |diagnostic|::fail("inspect: invalid capture path", 3),
         !index_ok -> |diagnostic|::fail("inspect: invalid index file path", 3),
-        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf, protobuf_in, index_file)
+        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf, protobuf_in, index_file, attach_args)
     };
     result
 
@@ -80,12 +108,13 @@ public machine run(
         capacity: u64,
         protobuf: bool8,
         protobuf_in: bool8,
-        index_file: @[u8]
+        index_file: @[u8],
+        attach_args: @[u64]
     ) -> i32
-        requires capacity > 0 && capacity <= |pidx|::MAX_CAPACITY
+        requires capacity > 0 && capacity <= |pidx|::MAX_CAPACITY && attach_args.length <= 7
         blocks?
         terminates?
-        reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
+        reaches |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
     {
         let code: i32 = match |pages|::allocate_zeroed::<SessionWork>(1) {
             |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate session workspace", 4),
@@ -101,7 +130,7 @@ public machine run(
                             true -> {
                                 work_slice[0].protobuf = protobuf;
                                 work_slice[0].protobuf_in = protobuf_in;
-                                blocks? open_and_serve(@mutable work_slice[0], entries, capture_path, index_file)
+                                blocks? open_and_serve(@mutable work_slice[0], entries, capture_path, index_file, attach_args)
                             },
                             false -> |diagnostic|::fail("inspect: session allocation mismatch", 4)
                         };
@@ -117,27 +146,165 @@ public machine run(
     }
 }
 
+machine close_all_files(
+    files: @SessionFiles,
+    idx: u64,
+    all_ok: bool8
+) -> bool8
+    requires files.count <= 8 && idx <= files.count
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    terminates by files.count - idx
+{
+    let step_ok: bool8 = match idx < files.count {
+        true ->
+            match blocks? |fs|::Filesystem::close(files.handles[idx]) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            },
+        false -> true
+    };
+    transition idx >= files.count {
+        true -> all_ok,
+        false -> blocks? close_all_files(files, idx + 1, all_ok && step_ok)
+    }
+}
+
+machine open_attached_files(
+    work: @mutable SessionWork,
+    files: @mutable SessionFiles,
+    attach_args: @[u64],
+    idx: u64
+) -> bool8
+    requires attach_args.length <= 7 && idx <= attach_args.length && files.count == idx + 1
+    ensures files.count >= 1 && files.count <= 8 && (!result || files.count == attach_args.length + 1)
+    blocks?
+    reaches |io|::ProcessArguments + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    terminates by attach_args.length - idx
+{
+    transition idx >= attach_args.length {
+        true -> true,
+        false -> blocks? open_one_attached(work, files, attach_args, idx)
+    }
+
+    machine open_one_attached(
+        work: @mutable SessionWork,
+        files: @mutable SessionFiles,
+        attach_args: @[u64],
+        idx: u64
+    ) -> bool8
+        requires attach_args.length <= 7 && idx < attach_args.length && files.count == idx + 1
+        ensures files.count >= 1 && files.count <= 8 && (!result || files.count == attach_args.length + 1)
+        blocks?
+        reaches |io|::ProcessArguments + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+        terminates by attach_args.length - idx
+    {
+        let path_len: u64 = |options|::argument(attach_args[idx], @mutable work.frame_buf[..4096]);
+        transition path_len == 0 || path_len > 4096 {
+            true -> false,
+            false -> blocks? open_path_slice(work, files, attach_args, idx, path_len)
+        }
+    }
+
+    machine open_raw_path(
+        raw_path: @[u8]
+    ) -> OpenAttempt
+        blocks?
+        reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let has_no_nul: bool8 = |obs|::no_nul(raw_path);
+        transition !has_no_nul {
+            true -> OpenAttempt { ok: false, .. },
+            false -> blocks? do_open(raw_path as + |paths|::Path)
+        }
+    }
+
+    machine do_open(
+        p: @[u8] in |paths|::Path
+    ) -> OpenAttempt
+        blocks?
+        reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let res: |fs|::OpenResult = blocks? |fs|::Filesystem::open(p);
+        transition res {
+            |fs|::OpenResult::Ok { file } -> OpenAttempt { ok: true, file: file },
+            _ -> OpenAttempt { ok: false, .. }
+        }
+    }
+
+    machine open_path_slice(
+        work: @mutable SessionWork,
+        files: @mutable SessionFiles,
+        attach_args: @[u64],
+        idx: u64,
+        path_len: u64
+    ) -> bool8
+        requires attach_args.length <= 7 && idx < attach_args.length && files.count == idx + 1 && path_len > 0 && path_len <= 4096
+        ensures files.count >= 1 && files.count <= 8 && (!result || files.count == attach_args.length + 1)
+        blocks?
+        reaches |io|::ProcessArguments + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+        terminates by attach_args.length - idx
+    {
+        let open_res: OpenAttempt = blocks? open_raw_path(@work.frame_buf[..path_len]);
+        transition !open_res.ok {
+            true -> false,
+            false -> blocks? store_and_next(work, files, attach_args, idx, open_res.file)
+        }
+    }
+
+    machine store_and_next(
+        work: @mutable SessionWork,
+        files: @mutable SessionFiles,
+        attach_args: @[u64],
+        idx: u64,
+        file: |fs|::File
+    ) -> bool8
+        requires attach_args.length <= 7 && idx < attach_args.length && files.count == idx + 1
+        ensures files.count >= 1 && files.count <= 8 && (!result || files.count == attach_args.length + 1)
+        blocks?
+        reaches |io|::ProcessArguments + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+        terminates by attach_args.length - idx
+    {
+        let slot: u64 = files.count;
+        files.handles[slot] = file;
+        files.count = slot + 1;
+        blocks? open_attached_files(work, files, attach_args, idx + 1)
+    }
+}
+
 machine open_and_serve(
     work: @mutable SessionWork,
     entries: @mutable [|pidx|::PacketEntry],
     capture_path: @[u8] in |paths|::Path,
-    index_file: @[u8]
+    index_file: @[u8],
+    attach_args: @[u64]
 ) -> i32
-    requires entries.length >= 1 && entries.length <= |pidx|::MAX_CAPACITY
+    requires entries.length >= 1 && entries.length <= |pidx|::MAX_CAPACITY && attach_args.length <= 7
     blocks?
     terminates?
-    reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
+    reaches |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
 {
     let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
         |fs|::OpenResult::Ok { file } -> {
-            let final_code: i32 = match index_file.length == 0 {
-                true -> blocks? scan_and_serve(work, entries, file, |idx_wire|::SOURCE_NONE),
-                false -> blocks? serve_with_index_file(work, entries, file, index_file)
+            mutable sfiles: SessionFiles;
+            sfiles.handles[0] = file;
+            sfiles.count = 1;
+            let attached_ok: bool8 = blocks? open_attached_files(work, @mutable sfiles, attach_args, 0);
+            let final_code: i32 = match !attached_ok {
+                true -> |diagnostic|::fail("inspect: unable to open attached capture file", 3),
+                false -> {
+                    work.capture_count = sfiles.count;
+                    match {
+                        sfiles.count > 1 -> blocks? federated_scan_and_serve(work, entries, @sfiles),
+                        index_file.length == 0 -> blocks? scan_and_serve(work, entries, @sfiles, |idx_wire|::SOURCE_NONE),
+                        _ -> blocks? serve_with_index_file(work, entries, @sfiles, index_file)
+                    }
+                }
             };
-            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            let closed_ok: bool8 = blocks? close_all_files(@sfiles, 0, true);
             match {
                 final_code != 0 -> final_code,
-                !(closed in |fs|::UnitResult::Ok) -> |diagnostic|::fail("inspect: failed to close capture file", 3),
+                !closed_ok -> |diagnostic|::fail("inspect: failed to close capture file", 3),
                 _ -> 0
             }
         },
@@ -146,28 +313,46 @@ machine open_and_serve(
     result
 }
 
+machine probe_all_seekable(
+    files: @SessionFiles,
+    idx: u64
+) -> bool8
+    requires files.count <= 8 && idx <= files.count
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by files.count - idx
+{
+    let ok_here: bool8 = match idx < files.count {
+        true -> blocks? probe_random_read(files.handles[idx], 0),
+        false -> true
+    };
+    transition {
+        idx >= files.count -> true,
+        !ok_here -> false,
+        _ -> blocks? probe_all_seekable(files, idx + 1)
+    }
+}
+
 machine serve_ready(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     index_source: u8
 ) -> i32
+    requires files.count >= 1 && files.count <= 8
     blocks?
     terminates?
     reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead
 {
-    // Verify the capture descriptor supports positioned random-access reads.
-    let seek_ok: bool8 = match work.summary.indexed > 0 && entries.length > 0 {
-        true -> blocks? probe_random_read(file, entries[0].file_offset),
-        false -> true
-    };
+    // Verify every capture descriptor supports positioned random-access reads.
+    let seek_ok: bool8 = blocks? probe_all_seekable(files, 0);
     let code: i32 = match !seek_ok {
         true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
         false -> {
-            emit_ready(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count, index_source);
+            emit_ready(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count, index_source, work.capture_count);
             match work.protobuf_in {
-                true -> blocks? serve_protobuf_loop(work, entries, file, 0),
-                false -> blocks? serve_loop(work, entries, file, 0)
+                true -> blocks? serve_protobuf_loop(work, entries, files, 0),
+                false -> blocks? serve_loop(work, entries, files, 0)
             }
         }
     };
@@ -177,31 +362,35 @@ machine serve_ready(
 machine scan_and_serve(
     work: @mutable SessionWork,
     entries: @mutable [|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     index_source: u8
 ) -> i32
+    requires files.count == 1
     blocks?
     terminates?
     reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead
 {
-    let index_code: i32 = blocks? index_scan(work, entries, file, 0, MAX_SCAN_STEPS);
+    let index_code: i32 = blocks? index_scan(work, entries, files.handles[0], 0, MAX_SCAN_STEPS);
+    work.capture_packets[0] = work.summary.total_packets;
+    work.capture_indexed[0] = work.summary.indexed;
     transition index_code != 0 {
         true -> report_open_error(index_code),
-        false -> blocks? serve_ready(work, @entries[..], file, index_source)
+        false -> blocks? serve_ready(work, @entries[..], files, index_source)
     }
 }
 
 machine serve_with_index_file(
     work: @mutable SessionWork,
     entries: @mutable [|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     index_file: @[u8]
 ) -> i32
-    requires entries.length >= 1 && entries.length <= |pidx|::MAX_CAPACITY
+    requires files.count == 1 && entries.length >= 1 && entries.length <= |pidx|::MAX_CAPACITY
     blocks?
     terminates?
     reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
 {
+    let file: |fs|::File = files.handles[0];
     let code: i32 = match !|obs|::no_nul(index_file) {
         true -> |diagnostic|::fail("inspect: invalid index file path", 3),
         false -> {
@@ -224,11 +413,17 @@ machine serve_with_index_file(
                         @mutable work.frame_buf[..]
                     );
                     match {
-                        load_status == |store|::LOAD_REUSED -> blocks? serve_ready(work, @entries[..], file, |idx_wire|::SOURCE_LOADED),
+                        load_status == |store|::LOAD_REUSED -> {
+                            work.capture_packets[0] = work.summary.total_packets;
+                            work.capture_indexed[0] = work.summary.indexed;
+                            blocks? serve_ready(work, @entries[..], files, |idx_wire|::SOURCE_LOADED)
+                        },
                         load_status == |store|::LOAD_CORRUPT -> |diagnostic|::fail("inspect: invalid or corrupted index file", 5),
                         load_status == |store|::LOAD_IO_ERROR -> |diagnostic|::fail("inspect: unable to read index file", 3),
                         _ -> {
                             let index_code: i32 = blocks? index_scan(work, entries, file, 0, MAX_SCAN_STEPS);
+                            work.capture_packets[0] = work.summary.total_packets;
+                            work.capture_indexed[0] = work.summary.indexed;
                             match index_code != 0 {
                                 true -> report_open_error(index_code),
                                 false -> {
@@ -247,7 +442,7 @@ machine serve_with_index_file(
                                     };
                                     match !saved {
                                         true -> |diagnostic|::fail("inspect: unable to write index file", 3),
-                                        false -> blocks? serve_ready(work, @entries[..], file, src)
+                                        false -> blocks? serve_ready(work, @entries[..], files, src)
                                     }
                                 }
                             }
@@ -258,6 +453,245 @@ machine serve_with_index_file(
         }
     };
     code
+}
+
+machine federated_scan_and_serve(
+    work: @mutable SessionWork,
+    entries: @mutable [|pidx|::PacketEntry],
+    files: @SessionFiles
+) -> i32
+    requires files.count >= 2 && files.count <= 8
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead
+{
+    let seek_ok: bool8 = blocks? probe_all_seekable(files, 0);
+    let code: i32 = match !seek_ok {
+        true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
+        false ->
+            match |pages|::allocate_zeroed::<CaptureStream>(files.count) {
+                |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate federated merge streams", 4),
+                |pages|::ZeroedAllocation::Ready { storage as stream_storage } -> {
+                    mutable stream_pages: |pages|::PageBuffer<CaptureStream> = move stream_storage;
+                    let streams: @mutable [CaptureStream] = |pages|::as_mut_slice::<CaptureStream>(@mutable stream_pages);
+                    let scan_code: i32 = match streams.length == files.count {
+                        true -> blocks? federated_merge_loop(work, entries, files, streams, 0, MAX_SCAN_STEPS),
+                        false -> 4
+                    };
+                    |pages|::release_plain::<CaptureStream>(move stream_pages);
+                    match scan_code != 0 {
+                        true -> report_open_error(scan_code),
+                        false -> blocks? serve_ready(work, @entries[..], files, |idx_wire|::SOURCE_NONE)
+                    }
+                }
+            }
+    };
+    code
+}
+
+machine advance_stream_to_packet(
+    stream: @mutable CaptureStream,
+    file: |fs|::File,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by budget
+{
+    let base: u64 = stream.window.base;
+    let used: u64 = stream.window.used;
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
+        true -> |input|::read(@mutable stream.cursor, @stream.window.bytes[..used], base),
+        false -> |rec|::Record { status: |rec|::Status::Invalid, .. }
+    };
+    let pos_after: u64 = |input|::position(@stream.cursor);
+    let step: ScanStep = match budget == 0 {
+        true -> ScanStep { action: 0, code: 4, .. },
+        false ->
+            match record.status {
+                |rec|::Status::Packet -> {
+                    stream.head = record;
+                    stream.head_instant = |ord|::instant(record);
+                    stream.state = STREAM_READY;
+                    ScanStep { action: 0, code: 0, .. }
+                },
+                |rec|::Status::Metadata -> ScanStep { action: 1, .. },
+                |rec|::Status::End ->
+                    match stream.window.eof {
+                        true -> {
+                            stream.state = STREAM_EOF;
+                            ScanStep { action: 0, code: 0, .. }
+                        },
+                        false -> ScanStep { action: 2, position: pos_after, .. }
+                    },
+                |rec|::Status::Truncated ->
+                    match stream.window.eof {
+                        true -> ScanStep { action: 0, code: 5, .. },
+                        false -> ScanStep { action: 2, position: pos_after, .. }
+                    },
+                |rec|::Status::Limit -> ScanStep { action: 0, code: 4, .. },
+                _ -> ScanStep { action: 0, code: 5, .. }
+            }
+    };
+    transition {
+        budget == 0 -> 4,
+        step.action == 1 -> blocks? advance_stream_to_packet(stream, file, budget - 1),
+        step.action == 2 -> blocks? refill_stream(stream, file, step.position, budget - 1),
+        _ -> step.code
+    }
+
+    machine refill_stream(
+        stream: @mutable CaptureStream,
+        file: |fs|::File,
+        position: u64,
+        budget: u64
+    ) -> i32
+        blocks?
+        reaches |files|::FilesystemContentRead
+        terminates by budget
+    {
+        let status: i32 = blocks? |input|::refill(@mutable stream.window, file, position);
+        transition {
+            budget == 0 -> 4,
+            status == 0 -> blocks? advance_stream_to_packet(stream, file, budget - 1),
+            _ -> status
+        }
+    }
+}
+
+machine prime_streams(
+    files: @SessionFiles,
+    streams: @mutable [CaptureStream],
+    idx: u64
+) -> i32
+    requires files.count <= 8 && streams.length == files.count && idx <= files.count
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by files.count - idx
+{
+    let step_code: i32 = match idx < files.count {
+        true ->
+            match streams[idx].state == STREAM_NEED_RECORD {
+                true -> blocks? advance_stream_to_packet(@mutable streams[idx], files.handles[idx], 65536),
+                false -> 0
+            },
+        false -> 0
+    };
+    transition {
+        idx >= files.count -> 0,
+        step_code != 0 -> step_code,
+        _ -> blocks? prime_streams(files, streams, idx + 1)
+    }
+}
+
+machine fill_merge_heads(
+    streams: @[CaptureStream],
+    ready: @mutable [bool8; 8],
+    instants: @mutable [|ord|::Instant; 8],
+    count: u64,
+    idx: u64
+)
+    requires count <= 8 && streams.length == count && idx <= count
+    terminates by count - idx
+    reaches none
+{
+    match idx < count {
+        true -> {
+            ready[idx] = streams[idx].state == STREAM_READY;
+            instants[idx] = streams[idx].head_instant;
+        },
+        false -> {}
+    };
+    transition idx >= count {
+        true -> {},
+        false -> fill_merge_heads(streams, ready, instants, count, idx + 1)
+    }
+}
+
+machine federated_merge_loop(
+    work: @mutable SessionWork,
+    entries: @mutable [|pidx|::PacketEntry],
+    files: @SessionFiles,
+    streams: @mutable [CaptureStream],
+    packet_number: u64,
+    budget: u64
+) -> i32
+    requires files.count >= 2 && files.count <= 8 && streams.length == files.count
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by budget
+{
+    let prime_code: i32 = match budget == 0 {
+        true -> 4,
+        false -> blocks? prime_streams(files, streams, 0)
+    };
+    mutable ready: [bool8; 8];
+    mutable instants: [|ord|::Instant; 8];
+    fill_merge_heads(@streams[..], @mutable ready, @mutable instants, files.count, 0);
+    let winner: u64 = |ord|::select_earliest(@ready[..files.count], @instants[..files.count], files.count);
+    let step_ok: bool8 = match prime_code == 0 && winner < files.count {
+        false -> prime_code == 0,
+        true -> {
+            let record: |rec|::Record = streams[winner].head;
+            let base: u64 = streams[winner].window.base;
+            let used: u64 = streams[winner].window.used;
+            let next_number: u64 = packet_number +| 1;
+            let start: u64 = record.offset -| base;
+            let stop: u64 = start +| record.captured;
+            let ok: bool8 = match record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY {
+                true -> false,
+                false -> {
+                    let report: |packet|::Report = |packet|::inspect(@streams[winner].window.bytes[start..stop], record.link_type, record.original);
+                    // Unified cross-capture scope so flows split across rotated files reassemble as one conversation.
+                    let scope: |flows|::Scope = |flows|::Scope { section: 0, interface_id: 0 };
+                    let item: |flows|::Observation = |flows|::observe(@mutable work.flows_table, scope, next_number, @report);
+                    let stream_id: u64 = match item.slot > 0 && item.slot <= |flows|::CAPACITY {
+                        true -> work.flows_table.entries[item.slot - 1].stream,
+                        false -> 0
+                    };
+                    let raw_entry: |pidx|::PacketEntry = |pidx|::build_entry(
+                        record.offset,
+                        record.captured,
+                        record.original,
+                        record.link_type,
+                        record.section,
+                        record.interface_id,
+                        record.has_time,
+                        record.timestamp,
+                        record.resolution,
+                        record.offset_seconds,
+                        @report,
+                        item,
+                        stream_id
+                    );
+                    let entry: |pidx|::PacketEntry = |pidx|::with_capture_index(raw_entry, winner);
+                    work.capture_packets[winner] = work.capture_packets[winner] +| 1;
+                    match work.summary.indexed <= entries.length && work.summary.indexed <= work.summary.total_packets {
+                        true -> {
+                            let stored: bool8 = |pidx|::record_packet(entries, @mutable work.summary, entry);
+                            match stored {
+                                true -> {
+                                    work.capture_indexed[winner] = work.capture_indexed[winner] +| 1;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    streams[winner].state = STREAM_NEED_RECORD;
+                    true
+                }
+            };
+            ok
+        }
+    };
+    transition {
+        budget == 0 -> 4,
+        prime_code != 0 -> prime_code,
+        winner >= files.count -> 0,
+        !step_ok -> 5,
+        _ -> blocks? federated_merge_loop(work, entries, files, streams, packet_number +| 1, budget - 1)
+    }
 }
 
 machine report_open_error(
@@ -432,20 +866,21 @@ machine finish_session(
 machine serve_loop(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     requests: u64
 ) -> i32
+    requires files.count >= 1 && files.count <= 8
     blocks?
     terminates?
     reaches |io|::StandardInput + |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let read_res: |console|::LineReadResult = blocks? |console|::Console::read_line(@mutable work.cmd_buf[..]);
     let action: u8 = match read_res {
-        |console|::LineReadResult::LineComplete { count } -> blocks? dispatch_line(work, entries, file, count),
+        |console|::LineReadResult::LineComplete { count } -> blocks? dispatch_line(work, entries, files, count),
         |console|::LineReadResult::EndOfInput { count } ->
             match count > 0 {
                 true -> {
-                    _ = blocks? dispatch_line(work, entries, file, count);
+                    _ = blocks? dispatch_line(work, entries, files, count);
                     0
                 },
                 false -> 0
@@ -463,7 +898,7 @@ machine serve_loop(
     };
     transition {
         action == 0 -> finish_session(@mutable work.line, work.protobuf, requests),
-        _ -> blocks? serve_loop(work, entries, file, next_reqs)
+        _ -> blocks? serve_loop(work, entries, files, next_reqs)
     }
 
     machine drain_until_newline()
@@ -576,9 +1011,10 @@ machine read_stdin_exact(
 machine serve_protobuf_loop(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     requests: u64
 ) -> i32
+    requires files.count >= 1 && files.count <= 8
     blocks?
     terminates?
     reaches |io|::StandardInput + |io|::StandardOutput + |files|::FilesystemContentRead
@@ -613,7 +1049,7 @@ machine serve_protobuf_loop(
         },
         _ -> {
             let parsed: |cmd|::Command = |cmd|::parse_protobuf(@work.cmd_buf[..len_v.value]);
-            blocks? dispatch_command(work, entries, file, parsed)
+            blocks? dispatch_command(work, entries, files, parsed)
         }
     };
     let next_reqs: u64 = match action == 1 {
@@ -622,7 +1058,7 @@ machine serve_protobuf_loop(
     };
     transition {
         action == 0 || action == 3 -> finish_session(@mutable work.line, work.protobuf, requests),
-        _ -> blocks? serve_protobuf_loop(work, entries, file, next_reqs)
+        _ -> blocks? serve_protobuf_loop(work, entries, files, next_reqs)
     }
 }
 
@@ -630,24 +1066,24 @@ machine serve_protobuf_loop(
 machine dispatch_line(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     count: u64
 ) -> u8
-    requires count <= |cmd|::MAX_LINE_BYTES
+    requires count <= |cmd|::MAX_LINE_BYTES && files.count >= 1 && files.count <= 8
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let parsed: |cmd|::Command = |cmd|::parse(@work.cmd_buf[..count]);
-    blocks? dispatch_command(work, entries, file, parsed)
+    blocks? dispatch_command(work, entries, files, parsed)
 }
 
 machine dispatch_command(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     parsed: |cmd|::Command
 ) -> u8
-    requires parsed.expr_start <= parsed.expr_end && parsed.expr_end <= |cmd|::MAX_LINE_BYTES
+    requires parsed.expr_start <= parsed.expr_end && parsed.expr_end <= |cmd|::MAX_LINE_BYTES && files.count >= 1 && files.count <= 8
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
@@ -656,27 +1092,31 @@ machine dispatch_command(
         kind == |cmd|::KIND_EMPTY -> 2,
         kind == |cmd|::KIND_QUIT -> 0,
         kind == |cmd|::KIND_SUMMARY -> {
-            emit_summary(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count);
+            emit_summary(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count, work.capture_count);
+            1
+        },
+        kind == |cmd|::KIND_CAPTURES -> {
+            handle_captures_cmd(work);
             1
         },
         kind == |cmd|::KIND_PACKET -> {
-            blocks? handle_packet_cmd(work, entries, file, parsed.arg1, false);
+            blocks? handle_packet_cmd(work, entries, files, parsed.arg1, false);
             1
         },
         kind == |cmd|::KIND_TREE -> {
-            blocks? handle_packet_cmd(work, entries, file, parsed.arg1, true);
+            blocks? handle_packet_cmd(work, entries, files, parsed.arg1, true);
             1
         },
         kind == |cmd|::KIND_BYTES -> {
-            blocks? handle_bytes_cmd(work, entries, file, parsed.arg1, parsed.arg2, parsed.limit);
+            blocks? handle_bytes_cmd(work, entries, files, parsed.arg1, parsed.arg2, parsed.limit);
             1
         },
         kind == |cmd|::KIND_QUERY -> {
-            blocks? handle_query_cmd(work, entries, file, parsed.expr_start, parsed.expr_end, parsed.limit, parsed.offset);
+            blocks? handle_query_cmd(work, entries, files, parsed.expr_start, parsed.expr_end, parsed.limit, parsed.offset, parsed.capture_filter);
             1
         },
         kind == |cmd|::KIND_TIMELINE -> {
-            handle_timeline_cmd(work, entries, parsed.arg1, parsed.arg2, parsed.limit, parsed.offset);
+            handle_timeline_cmd(work, entries, parsed.arg1, parsed.arg2, parsed.limit, parsed.offset, parsed.capture_filter);
             1
         },
         kind == |cmd|::KIND_CONVERSATIONS -> {
@@ -688,7 +1128,7 @@ machine dispatch_command(
             1
         },
         kind == |cmd|::KIND_FOLLOW -> {
-            blocks? handle_follow_cmd(work, entries, file, parsed.arg1);
+            blocks? handle_follow_cmd(work, entries, files, parsed.arg1);
             1
         },
         _ -> {
@@ -697,6 +1137,62 @@ machine dispatch_command(
         }
     };
     status
+}
+
+machine handle_captures_cmd(
+    work: @mutable SessionWork
+)
+    reaches |io|::StandardOutput
+{
+    let total: u64 = match work.capture_count <= 8 {
+        true -> work.capture_count,
+        false -> 8
+    };
+    cap_loop(work, total, 0);
+
+    machine cap_loop(
+        work: @mutable SessionWork,
+        total: u64,
+        idx: u64
+    )
+        requires total <= 8 && idx <= total
+        reaches |io|::StandardOutput
+        terminates by total - idx
+    {
+        match idx < total {
+            true -> {
+                let pkts: u64 = work.capture_packets[idx];
+                let idxd: u64 = work.capture_indexed[idx];
+                match work.protobuf {
+                    true -> {
+                        _ = |pb|::emit_session_capture(@mutable work.line, idx + 1, pkts, idxd);
+                    },
+                    false -> {
+                        |out|::begin(@mutable work.line, "session_capture");
+                        |out|::attribute(@mutable work.line, "capture", idx + 1);
+                        |out|::attribute(@mutable work.line, "packets", pkts);
+                        |out|::attribute(@mutable work.line, "indexed", idxd);
+                        json_end(@mutable work.line);
+                    }
+                };
+            },
+            false ->
+                match work.protobuf {
+                    true -> {
+                        _ = |pb|::emit_session_captures_done(@mutable work.line, total);
+                    },
+                    false -> {
+                        |out|::begin(@mutable work.line, "captures_done");
+                        |out|::attribute(@mutable work.line, "total", total);
+                        json_end(@mutable work.line);
+                    }
+                }
+        };
+        transition idx >= total {
+            true -> {},
+            false -> cap_loop(work, total, idx + 1)
+        }
+    }
 }
 
 machine entry_to_record(
@@ -719,18 +1215,20 @@ machine entry_to_record(
 
 machine read_indexed_frame(
     work: @mutable SessionWork,
-    file: |fs|::File,
+    files: @SessionFiles,
     entry: |pidx|::PacketEntry
 ) -> u64
+    requires files.count >= 1 && files.count <= 8
     ensures result <= MAX_FRAME_BYTES
     blocks?
     reaches |files|::FilesystemContentRead
 {
     let cap: u64 = entry.captured as u64;
-    let loaded: u64 = match cap == 0 || cap > MAX_FRAME_BYTES {
+    let cap_idx: u64 = |pidx|::entry_capture_index(@entry);
+    let loaded: u64 = match cap == 0 || cap > MAX_FRAME_BYTES || cap_idx >= files.count {
         true -> 0,
         false ->
-            match blocks? |file_checks|::fill(file, entry.file_offset, @mutable work.frame_buf[..cap], 0) {
+            match blocks? |file_checks|::fill(files.handles[cap_idx], entry.file_offset, @mutable work.frame_buf[..cap], 0) {
                 |fs|::IoResult::Ok { count } ->
                     match count == cap {
                         true -> cap,
@@ -745,10 +1243,11 @@ machine read_indexed_frame(
 machine handle_packet_cmd(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     number: u64,
     as_tree: bool8
 )
+    requires files.count >= 1 && files.count <= 8
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
@@ -756,7 +1255,7 @@ machine handle_packet_cmd(
         true -> emit_error(@mutable work.line, work.protobuf, 8, "packet number out of range"),
         false -> {
             let entry: |pidx|::PacketEntry = entries[number - 1];
-            let cap: u64 = blocks? read_indexed_frame(work, file, entry);
+            let cap: u64 = blocks? read_indexed_frame(work, files, entry);
             match cap == 0 && entry.captured > 0 {
                 true -> emit_error(@mutable work.line, work.protobuf, 3, "failed to read packet bytes"),
                 false -> {
@@ -785,11 +1284,12 @@ machine handle_packet_cmd(
 machine handle_bytes_cmd(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     number: u64,
     byte_offset: u64,
     req_length: u64
 )
+    requires files.count >= 1 && files.count <= 8
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
@@ -797,7 +1297,7 @@ machine handle_bytes_cmd(
         true -> emit_error(@mutable work.line, work.protobuf, 8, "packet number out of range"),
         false -> {
             let entry: |pidx|::PacketEntry = entries[number - 1];
-            let cap: u64 = blocks? read_indexed_frame(work, file, entry);
+            let cap: u64 = blocks? read_indexed_frame(work, files, entry);
             match {
                 cap == 0 && entry.captured > 0 -> emit_error(@mutable work.line, work.protobuf, 3, "failed to read packet bytes"),
                 byte_offset > cap -> emit_error(@mutable work.line, work.protobuf, 2, "byte offset exceeds captured length"),
@@ -811,6 +1311,10 @@ machine handle_bytes_cmd(
                         true -> capped_req,
                         false -> avail
                     };
+                    let cap_id: u64 = match work.capture_count > 1 {
+                        true -> |pidx|::entry_capture_index(@entry) + 1,
+                        false -> 0
+                    };
                     match work.protobuf {
                         true -> {
                             _ = |pb|::emit_session_bytes(
@@ -819,7 +1323,8 @@ machine handle_bytes_cmd(
                                 number,
                                 cap,
                                 byte_offset,
-                                @work.frame_buf[byte_offset..byte_offset + take]
+                                @work.frame_buf[byte_offset..byte_offset + take],
+                                cap_id
                             );
                         },
                         false -> {
@@ -828,6 +1333,10 @@ machine handle_bytes_cmd(
                             |out|::attribute(@mutable work.line, "captured", cap);
                             |out|::attribute(@mutable work.line, "offset", byte_offset);
                             |out|::attribute(@mutable work.line, "length", take);
+                            match cap_id > 0 {
+                                true -> |out|::attribute(@mutable work.line, "capture", cap_id),
+                                false -> {}
+                            };
                             |out|::text(@mutable work.line, ",\"hex\":\"");
                             append_hex(@mutable work.line, @work.frame_buf[byte_offset..byte_offset + take], 0);
                             |out|::text(@mutable work.line, "\"");
@@ -867,20 +1376,22 @@ machine append_hex(
 machine handle_query_cmd(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     expr_start: u64,
     expr_end: u64,
     limit: u64,
-    skip_offset: u64
+    skip_offset: u64,
+    capture_filter: u64
 )
-    requires expr_start <= expr_end && expr_end <= |cmd|::MAX_LINE_BYTES
+    requires expr_start <= expr_end && expr_end <= |cmd|::MAX_LINE_BYTES && files.count >= 1 && files.count <= 8
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let predicate: |query|::Program = |query|::parse(@work.cmd_buf[expr_start..expr_end]);
-    match !predicate.valid || predicate.scope != 0 {
-        true -> emit_error(@mutable work.line, work.protobuf, 2, "invalid packet query expression"),
-        false -> {
+    match {
+        !predicate.valid || predicate.scope != 0 -> emit_error(@mutable work.line, work.protobuf, 2, "invalid packet query expression"),
+        capture_filter > work.capture_count -> emit_error(@mutable work.line, work.protobuf, 8, "capture number out of range"),
+        _ -> {
             let indexed_count: u64 = match work.summary.indexed <= entries.length {
                 true -> work.summary.indexed,
                 false -> entries.length
@@ -902,7 +1413,7 @@ machine handle_query_cmd(
                             json_end(@mutable work.line);
                         }
                     },
-                false -> blocks? query_loop(work, entries, file, @predicate, required_mask, indexed_count, limit, skip_offset, 0, 0, 0, 0)
+                false -> blocks? query_loop(work, entries, files, @predicate, required_mask, capture_filter, indexed_count, limit, skip_offset, 0, 0, 0, 0)
             };
         }
     };
@@ -910,9 +1421,10 @@ machine handle_query_cmd(
     machine query_loop(
         work: @mutable SessionWork,
         entries: @[|pidx|::PacketEntry],
-        file: |fs|::File,
+        files: @SessionFiles,
         predicate: @|query|::Program,
         required_mask: u64,
+        capture_filter: u64,
         total: u64,
         limit: u64,
         skip_offset: u64,
@@ -921,13 +1433,13 @@ machine handle_query_cmd(
         matched: u64,
         emitted: u64
     )
-        requires total <= entries.length && idx <= total && inspected <= idx
+        requires files.count >= 1 && files.count <= 8 && total <= entries.length && idx <= total && inspected <= idx
         blocks?
         reaches |io|::StandardOutput + |files|::FilesystemContentRead
         terminates by total - idx
     {
         let done: bool8 = idx >= total || emitted >= limit;
-        let candidate: bool8 = !done && |pidx|::matches_mask(@entries[idx], required_mask);
+        let candidate: bool8 = !done && |pidx|::matches_capture(@entries[idx], capture_filter) && |pidx|::matches_mask(@entries[idx], required_mask);
         let next_inspected: u64 = match candidate {
             true -> inspected + 1,
             false -> inspected
@@ -936,7 +1448,7 @@ machine handle_query_cmd(
             false -> matched,
             true -> {
                 let entry: |pidx|::PacketEntry = entries[idx];
-                let cap: u64 = blocks? read_indexed_frame(work, file, entry);
+                let cap: u64 = blocks? read_indexed_frame(work, files, entry);
                 let record: |rec|::Record = entry_to_record(entry);
                 let report: |packet|::Report = match work.protobuf {
                     true -> |packet|::inspect_tree(@work.frame_buf[..cap], record.link_type, record.original),
@@ -1002,9 +1514,10 @@ machine handle_query_cmd(
                 blocks? query_loop(
                     work,
                     entries,
-                    file,
+                    files,
                     predicate,
                     required_mask,
+                    capture_filter,
                     total,
                     limit,
                     skip_offset,
@@ -1023,23 +1536,45 @@ machine handle_timeline_cmd(
     start_ticks: u64,
     end_ticks: u64,
     limit: u64,
-    skip_offset: u64
+    skip_offset: u64,
+    capture_filter: u64
 )
     reaches |io|::StandardOutput
 {
-    let indexed_count: u64 = match work.summary.indexed <= entries.length {
-        true -> work.summary.indexed,
-        false -> entries.length
+    match capture_filter > work.capture_count {
+        true -> emit_error(@mutable work.line, work.protobuf, 8, "capture number out of range"),
+        false -> {
+            let indexed_count: u64 = match work.summary.indexed <= entries.length {
+                true -> work.summary.indexed,
+                false -> entries.length
+            };
+            timeline_loop(
+                @mutable work.line,
+                work.protobuf,
+                work.capture_count > 1,
+                entries,
+                indexed_count,
+                start_ticks,
+                end_ticks,
+                capture_filter,
+                limit,
+                skip_offset,
+                0,
+                0,
+                0
+            );
+        }
     };
-    timeline_loop(@mutable work.line, work.protobuf, entries, indexed_count, start_ticks, end_ticks, limit, skip_offset, 0, 0, 0);
 
     machine timeline_loop(
         line: @mutable |out|::Line,
         protobuf: bool8,
+        multi_capture: bool8,
         entries: @[|pidx|::PacketEntry],
         total: u64,
         start_ticks: u64,
         end_ticks: u64,
+        capture_filter: u64,
         limit: u64,
         skip_offset: u64,
         idx: u64,
@@ -1051,10 +1586,10 @@ machine handle_timeline_cmd(
         terminates by total - idx
     {
         let done: bool8 = idx >= total || emitted >= limit;
-        let hit: bool8 = !done && |pidx|::in_time_range(@entries[idx], start_ticks, end_ticks);
+        let hit: bool8 = !done && |pidx|::matches_capture(@entries[idx], capture_filter) && |pidx|::in_time_range(@entries[idx], start_ticks, end_ticks);
         let should_emit: bool8 = hit && matched >= skip_offset;
         match should_emit {
-            true -> emit_packet_ref(line, protobuf, idx + 1, entries[idx]),
+            true -> emit_packet_ref(line, protobuf, multi_capture, idx + 1, entries[idx]),
             false -> {}
         };
         match done {
@@ -1083,7 +1618,22 @@ machine handle_timeline_cmd(
         };
         transition done {
             true -> {},
-            false -> timeline_loop(line, protobuf, entries, total, start_ticks, end_ticks, limit, skip_offset, idx + 1, next_matched, next_emitted)
+            false ->
+                timeline_loop(
+                    line,
+                    protobuf,
+                    multi_capture,
+                    entries,
+                    total,
+                    start_ticks,
+                    end_ticks,
+                    capture_filter,
+                    limit,
+                    skip_offset,
+                    idx + 1,
+                    next_matched,
+                    next_emitted
+                )
         }
     }
 }
@@ -1181,11 +1731,12 @@ machine handle_flow_cmd(
         true -> work.summary.indexed,
         false -> entries.length
     };
-    flow_loop(@mutable work.line, work.protobuf, entries, indexed_count, flow_first, limit, skip_offset, 0, 0, 0);
+    flow_loop(@mutable work.line, work.protobuf, work.capture_count > 1, entries, indexed_count, flow_first, limit, skip_offset, 0, 0, 0);
 
     machine flow_loop(
         line: @mutable |out|::Line,
         protobuf: bool8,
+        multi_capture: bool8,
         entries: @[|pidx|::PacketEntry],
         total: u64,
         flow_first: u64,
@@ -1203,7 +1754,7 @@ machine handle_flow_cmd(
         let hit: bool8 = !done && |pidx|::matches_flow(@entries[idx], flow_first);
         let should_emit: bool8 = hit && matched >= skip_offset;
         match should_emit {
-            true -> emit_packet_ref(line, protobuf, idx + 1, entries[idx]),
+            true -> emit_packet_ref(line, protobuf, multi_capture, idx + 1, entries[idx]),
             false -> {}
         };
         match done {
@@ -1232,7 +1783,7 @@ machine handle_flow_cmd(
         };
         transition done {
             true -> {},
-            false -> flow_loop(line, protobuf, entries, total, flow_first, limit, skip_offset, idx + 1, next_matched, next_emitted)
+            false -> flow_loop(line, protobuf, multi_capture, entries, total, flow_first, limit, skip_offset, idx + 1, next_matched, next_emitted)
         }
     }
 }
@@ -1260,9 +1811,10 @@ machine zero_bytes(
 machine handle_follow_cmd(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
-    file: |fs|::File,
+    files: @SessionFiles,
     flow_first: u64
 )
+    requires files.count >= 1 && files.count <= 8
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
@@ -1274,7 +1826,7 @@ machine handle_follow_cmd(
         true -> work.summary.indexed,
         false -> entries.length
     };
-    let packets_read: u64 = blocks? follow_loop(work, entries, file, indexed_count, flow_first, 0, 0);
+    let packets_read: u64 = blocks? follow_loop(work, entries, files, indexed_count, flow_first, 0, 0);
     match packets_read == 0 {
         true -> emit_error(@mutable work.line, work.protobuf, 8, "tcp flow not found in index"),
         false -> {
@@ -1351,13 +1903,13 @@ machine handle_follow_cmd(
     machine follow_loop(
         work: @mutable SessionWork,
         entries: @[|pidx|::PacketEntry],
-        file: |fs|::File,
+        files: @SessionFiles,
         total: u64,
         flow_first: u64,
         idx: u64,
         seen: u64
     ) -> u64
-        requires total <= entries.length && idx <= total
+        requires files.count >= 1 && files.count <= 8 && total <= entries.length && idx <= total
         blocks?
         reaches |files|::FilesystemContentRead
         terminates by total - idx
@@ -1369,7 +1921,7 @@ machine handle_follow_cmd(
                 match |pidx|::matches_flow(@entry, flow_first) && entry.transport_protocol == 6 {
                     false -> seen,
                     true -> {
-                        let cap: u64 = blocks? read_indexed_frame(work, file, entry);
+                        let cap: u64 = blocks? read_indexed_frame(work, files, entry);
                         let record: |rec|::Record = entry_to_record(entry);
                         let report: |packet|::Report = |packet|::inspect(@work.frame_buf[..cap], record.link_type, record.original);
                         let t: |packet|::Transport = report.transport;
@@ -1391,7 +1943,7 @@ machine handle_follow_cmd(
         };
         transition idx >= total {
             true -> seen,
-            false -> blocks? follow_loop(work, entries, file, total, flow_first, idx + 1, next_seen)
+            false -> blocks? follow_loop(work, entries, files, total, flow_first, idx + 1, next_seen)
         }
     }
 }
@@ -1399,14 +1951,19 @@ machine handle_follow_cmd(
 machine emit_packet_ref(
     line: @mutable |out|::Line,
     protobuf: bool8,
+    multi_capture: bool8,
     number: u64,
     entry: |pidx|::PacketEntry
 )
     reaches |io|::StandardOutput
 {
+    let cap_id: u64 = match multi_capture {
+        true -> |pidx|::entry_capture_index(@entry) + 1,
+        false -> 0
+    };
     match protobuf {
         true -> {
-            _ = |pb|::emit_session_packet_ref(line, number, entry);
+            _ = |pb|::emit_session_packet_ref(line, number, entry, cap_id);
         },
         false -> {
             |out|::begin(line, "session_packet_ref");
@@ -1423,6 +1980,10 @@ machine emit_packet_ref(
                 true -> |out|::quoted(line, "timestamp", entry.timestamp),
                 false -> |out|::text(line, ",\"timestamp\":null")
             };
+            match cap_id > 0 {
+                true -> |out|::attribute(line, "capture", cap_id),
+                false -> {}
+            };
             json_end(line);
         }
     };
@@ -1434,11 +1995,12 @@ machine emit_ready(
     summary: @|pidx|::IndexSummary,
     capacity: u64,
     flows_count: u64,
-    index_source: u8
+    index_source: u8,
+    captures_count: u64
 )
     reaches |io|::StandardOutput
 {
-    emit_meta(line, protobuf, true, "session_ready", summary, capacity, flows_count, index_source);
+    emit_meta(line, protobuf, true, "session_ready", summary, capacity, flows_count, index_source, captures_count);
 }
 
 machine emit_summary(
@@ -1446,11 +2008,12 @@ machine emit_summary(
     protobuf: bool8,
     summary: @|pidx|::IndexSummary,
     capacity: u64,
-    flows_count: u64
+    flows_count: u64,
+    captures_count: u64
 )
     reaches |io|::StandardOutput
 {
-    emit_meta(line, protobuf, false, "session_summary", summary, capacity, flows_count, |idx_wire|::SOURCE_NONE);
+    emit_meta(line, protobuf, false, "session_summary", summary, capacity, flows_count, |idx_wire|::SOURCE_NONE, captures_count);
 }
 
 machine emit_meta(
@@ -1461,13 +2024,14 @@ machine emit_meta(
     summary: @|pidx|::IndexSummary,
     capacity: u64,
     flows_count: u64,
-    index_source: u8
+    index_source: u8,
+    captures_count: u64
 )
     reaches |io|::StandardOutput
 {
     match protobuf {
         true -> {
-            _ = |pb|::emit_session_meta(line, is_ready, summary, capacity, flows_count, index_source);
+            _ = |pb|::emit_session_meta(line, is_ready, summary, capacity, flows_count, index_source, captures_count);
         },
         false -> {
             |out|::begin(line, kind);
@@ -1500,6 +2064,10 @@ machine emit_meta(
                     |out|::text(line, |idx_wire|::source_label(index_source));
                     |out|::text(line, "\"");
                 },
+                false -> {}
+            };
+            match captures_count > 1 {
+                true -> |out|::attribute(line, "captures", captures_count),
                 false -> {}
             };
             json_end(line);

@@ -144,4 +144,85 @@ check:
 	cp tests/replay/dns.pcap $(D)/not-idx.pcap
 	status=0; timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --index-file $(D)/not-idx.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
 	test $$status = 5; test ! -s $(D)/refused; cmp $(D)/not-idx.pcap tests/replay/dns.pcap
+
+	# 10. Multi-capture federated sessions (`--session --attach FILE2 ...`):
+	# 10a. Rotated TCP conversation stitching across 3 split PCAP files (`export.pcap` 7 packets -> 2 + 3 + 2).
+	python3 -c 'import struct; data=open("$(FIXTURES)/export.pcap","rb").read(); hdr=data[:24]; recs=[]; off=24; \
+	  exec("while off+16<=len(data):\n  _,_,c,_=struct.unpack_from(\"<IIII\",data,off)\n  recs.append(data[off:off+16+c]); off+=16+c"); \
+	  assert len(recs)==7; \
+	  open("$(D)/rot1.pcap","wb").write(hdr+b"".join(recs[:2])); \
+	  open("$(D)/rot2.pcap","wb").write(hdr+b"".join(recs[2:5])); \
+	  open("$(D)/rot3.pcap","wb").write(hdr+b"".join(recs[5:]))'
+	(ulimit -s 3072; printf 'summary\ncaptures\nflow 1\nfollow 1\nbytes 6 0 14\nquery --capture 2 tcp\ntimeline 0 9999999999 --capture 3\nquery --capture 4 tcp\nquery --capture 0 tcp\nquit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2.pcap --attach $(D)/rot3.pcap) >$(D)/rot-fed.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==3 and .indexed==7 and .packets==7 and .flows==1 and .truncated==false' $(D)/rot-fed.jsonl >/dev/null
+	jq -e 'select(.kind=="session_summary") | .captures==3 and .indexed==7 and .packets==7 and .flows==1' $(D)/rot-fed.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_capture") | [.capture,.packets,.indexed]] == [[1,2,2],[2,3,3],[3,2,2]]' -s $(D)/rot-fed.jsonl >/dev/null
+	jq -e 'select(.kind=="captures_done") | .total==3' $(D)/rot-fed.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_packet_ref")][0:7] | map(.capture) == [1,1,2,2,2,3,3]' -s $(D)/rot-fed.jsonl >/dev/null
+	jq -e 'select(.kind=="session_follow") | .first==1 and .packets==7 and .bytes_a==5 and .bytes_b==1 and .complete_a==true and .complete_b==true and .preview_a_hex=="00ff41420a" and .preview_b_hex=="52"' $(D)/rot-fed.jsonl >/dev/null
+	jq -e 'select(.kind=="session_bytes" and .packet==6) | .capture==3 and .length==14' $(D)/rot-fed.jsonl >/dev/null
+	jq -e 'select(.kind=="query_done") | .scanned==7 and .inspected==3 and .skipped==4 and .matched==3 and .emitted==3' $(D)/rot-fed.jsonl >/dev/null
+	jq -e 'select(.kind=="timeline_done") | .scanned==7 and .matched==2 and .emitted==2' $(D)/rot-fed.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_error") | .code] == [8, 2]' -s $(D)/rot-fed.jsonl >/dev/null
+
+	# 10b. Interleaved chronological K-way merge across mixed classic PCAP (us) + PCAPNG (ns) captures, verified differentially against mergecap + TShark!
+	printf '%s\n' \
+	  'import struct, socket' \
+	  'def csum(b):' \
+	  '    b = b + (b"\x00" if len(b) % 2 else b"")' \
+	  '    s = sum(struct.unpack(f"!{len(b)//2}H", b))' \
+	  '    s = (s >> 16) + (s & 0xffff)' \
+	  '    s += (s >> 16)' \
+	  '    return (~s) & 0xffff' \
+	  'def udp_pkt(sp, dp, pay):' \
+	  '    u = struct.pack("!HHHH", sp, dp, 8 + len(pay), 0) + pay' \
+	  '    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 1, 0, 64, 17, 0, socket.inet_aton("10.1.0.1"), socket.inet_aton("10.1.0.2"))' \
+	  '    ip = ip[:10] + struct.pack("!H", csum(ip)) + ip[12:]' \
+	  '    return b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00" + ip + u' \
+	  'def tcp_pkt(sp, dp, seq):' \
+	  '    t = struct.pack("!HHIIBBHHH", sp, dp, seq, 0, 0x50, 0x02, 65535, 0, 0)' \
+	  '    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(t), 2, 0, 64, 6, 0, socket.inet_aton("10.2.0.1"), socket.inet_aton("10.2.0.2"))' \
+	  '    ip = ip[:10] + struct.pack("!H", csum(ip)) + ip[12:]' \
+	  '    return b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00" + ip + t' \
+	  'def write_pcap(p, items):' \
+	  '    out = bytearray(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))' \
+	  '    for sec, us, f in items: out += struct.pack("<IIII", sec, us, len(f), len(f)) + f' \
+	  '    open(p, "wb").write(out)' \
+	  'def write_pcapng_ns(p, items):' \
+	  '    shb = struct.pack("<IIIHHqI", 0x0a0d0d0a, 28, 0x1a2b3c4d, 1, 0, -1, 28)' \
+	  '    opt = struct.pack("<HHBxxxHH", 9, 1, 9, 0, 0)' \
+	  '    idb_len = 20 + len(opt)' \
+	  '    idb = struct.pack("<IIHHII", 1, idb_len, 1, 0, 65535, 0)[:16] + opt + struct.pack("<I", idb_len)' \
+	  '    out = bytearray(shb + idb)' \
+	  '    for ns, f in items:' \
+	  '        pad = (4 - (len(f) % 4)) % 4; blen = 32 + len(f) + pad' \
+	  '        out += struct.pack("<IIIIIII", 6, blen, 0, (ns >> 32) & 0xffffffff, ns & 0xffffffff, len(f), len(f)) + f + (b"\x00" * pad) + struct.pack("<I", blen)' \
+	  '    open(p, "wb").write(out)' \
+	  'write_pcap("$(D)/fed_a.pcap", [(1, 0, udp_pkt(1001, 5300, b"A1")), (3, 0, udp_pkt(1003, 5300, b"A3")), (5, 0, udp_pkt(1005, 5300, b"A5"))])' \
+	  'write_pcapng_ns("$(D)/fed_b.pcapng", [(1500000000, tcp_pkt(2001, 443, 10)), (2500000000, tcp_pkt(2002, 443, 20)), (4500000000, tcp_pkt(2003, 443, 30))])' \
+	  'write_pcap("$(D)/fed_c.pcap", [(2, 0, udp_pkt(3001, 9000, b"C1")), (3, 1, udp_pkt(3002, 9000, b"C2")), (6, 0, udp_pkt(3003, 9000, b"C3"))])' \
+	  | python3 -
+	timeout 15 mergecap -w $(D)/fed_merged.pcapng $(D)/fed_a.pcap $(D)/fed_b.pcapng $(D)/fed_c.pcap
+	tshark_order=$$(timeout 15 $(TSHARK) -n -r $(D)/fed_merged.pcapng -T fields -e udp.srcport -e tcp.srcport | awk '{print ($$1!=""?$$1:$$2)}' | paste -sd, -); \
+	(ulimit -s 3072; printf 'query ipv4\nquery --capture 2 tcp\nquery --capture 2 udp\nquit\n' | timeout 10 $(INSPECT) $(D)/fed_a.pcap --session --attach $(D)/fed_b.pcapng --attach $(D)/fed_c.pcap) >$(D)/fed-merge.jsonl; \
+	session_order=$$(jq -r 'select(.fields != null) | (.fields[] | select(.name=="udp.src_port" or .name=="tcp.src_port") | .value)' $(D)/fed-merge.jsonl | head -n 9 | paste -sd, -); \
+	test "$$session_order" = "1001,2001,3001,2002,1003,3002,2003,1005,3003"; \
+	test "$$session_order" = "$$tshark_order"; \
+	jq -e '[.[] | select(.kind=="query_done")] | .[0].matched==9 and .[1].inspected==3 and .[1].skipped==6 and .[1].matched==3 and .[2].inspected==0 and .[2].skipped==9 and .[2].matched==0' -s $(D)/fed-merge.jsonl >/dev/null
+
+	# 10c. 8-capture max federation and fail-closed refusals (>8 captures, --attach + --index-file, missing/pipe/corrupt attached file).
+	(ulimit -s 3072; printf 'captures\nquit\n' | timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap) >$(D)/max8.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==8 and .indexed==16 and .packets==16' $(D)/max8.jsonl >/dev/null
+	jq -e 'select(.kind=="captures_done") | .total==8' $(D)/max8.jsonl >/dev/null
+	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 2; test ! -s $(D)/refused
+	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach $(D)/rot2.pcap --index-file $(D)/bad.idx </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 2; test ! -s $(D)/refused
+	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach $(D)/does-not-exist.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 3; test ! -s $(D)/refused
+	status=0; cat tests/replay/dns.pcap | timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach /dev/stdin >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 3; test ! -s $(D)/refused
+	printf 'not-a-valid-pcap' >$(D)/bad-attached.pcap
+	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach $(D)/bad-attached.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 5; test ! -s $(D)/refused
 	@echo "session differential suite passed"

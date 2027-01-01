@@ -211,4 +211,33 @@ check:
 	grep -qx '    index_source: "loaded"' $(D)/pb-idx-2.txt
 	# Every decoded field except `index_source` matches identically across built vs loaded!
 	grep -v 'index_source:' $(D)/pb-idx-1.txt | cmp - <(grep -v 'index_source:' $(D)/pb-idx-2.txt)
+
+	# 10. Multi-capture federated full-duplex binary Protobuf (`--session --attach FILE2 --protobuf --protobuf-in`):
+	#     protoc encodes CapturesRequest, capture-filtered QueryRequest/TimelineRequest, BytesRequest, FlowRequest, FollowRequest -> canonical round-trip!
+	python3 -c 'import struct; data=open("$(FIXTURES)/export.pcap","rb").read(); hdr=data[:24]; recs=[]; off=24; \
+	  exec("while off+16<=len(data):\n  _,_,c,_=struct.unpack_from(\"<IIII\",data,off)\n  recs.append(data[off:off+16+c]); off+=16+c"); \
+	  open("$(D)/fed1.pcap","wb").write(hdr+b"".join(recs[:3])); \
+	  open("$(D)/fed2.pcap","wb").write(hdr+b"".join(recs[3:]))'
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) $(D)/fed1.pcap --session --attach $(D)/fed2.pcap --protobuf --protobuf-in >$(D)/pb-fed.pb
+	requests { captures {} }
+	requests { bytes { packet: 5 offset: 0 length: 14 } }
+	requests { query { expression: "tcp" limit: 10 offset: 0 capture: 2 } }
+	requests { timeline { start_time: 0 end_time: 9999999999 limit: 10 offset: 0 capture: 1 } }
+	requests { flow { first: 1 limit: 10 offset: 0 } }
+	requests { follow { packet: 1 } }
+	requests { quit {} }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-fed.pb >$(D)/pb-fed.txt
+	$(ENCODE_SESSION) <$(D)/pb-fed.txt | cmp - $(D)/pb-fed.pb
+	grep -qx '    captures: 2' $(D)/pb-fed.txt
+	grep -qx '  capture_info {' $(D)/pb-fed.txt
+	grep -qx '  captures_done {' $(D)/pb-fed.txt
+	grep -qx '    total: 2' $(D)/pb-fed.txt
+	grep -qx '    capture: 2' $(D)/pb-fed.txt
+	grep -qx '    inspected: 4' $(D)/pb-fed.txt
+	grep -qx '    skipped: 3' $(D)/pb-fed.txt
+	grep -qx '    bytes_a: 5' $(D)/pb-fed.txt
+	grep -qx '    bytes_b: 1' $(D)/pb-fed.txt
+	grep -qx '    preview_a: "\\000\\377AB\\n"' $(D)/pb-fed.txt
+	grep -qx '    preview_b: "R"' $(D)/pb-fed.txt
 	@echo "session-stream protobuf schema suite passed"
