@@ -1,0 +1,409 @@
+// Pure-Omega (`reaches none`) RFC 10024 X25519MLKEM768 post-quantum hybrid
+// key exchange layer over `{network_tls13}/handshake.omg`, powered by
+// `{crypto_native}/pq/x25519_mlkem768.omg` and `{crypto_native}/wipe.omg`.
+//
+// Enforces:
+//   - FIPS 203 §7.2 encapsulation-key validation on the server and §7.3
+//     decapsulation-key validation on the client via linear `DecapsulationKey`.
+//   - Low-order X25519 rejection on both client and server shares.
+//   - Observable wiping (`|wipe|::wipe`) of the 2,432-byte hybrid decapsulation
+//     key and 64-byte intermediate shared secret as soon as `STATE_WAIT_SH`
+//     terminates (on success, classical fallback, downgrade refusal, or error).
+use {crypto_native}/pq/x25519_mlkem768.omg as pq;
+use {crypto_native}/wipe.omg;
+use {network_tls13}/handshake.omg as tls;
+use {network_tls13}/record.omg as rec;
+
+public data HybridClient {
+    conn: |tls|::Connection;
+    pq_secret_key: [u8; 2432];
+    has_pq_secret: u8;
+}
+
+machine clear_bytes_2432(
+    buf: @mutable [u8; 2432],
+    idx: u64
+)
+    requires idx <= 2432
+    terminates by 2432 - idx
+    reaches none
+{
+    match idx < 2432 {
+        true -> {
+            buf[idx] = 0u8;
+        },
+        false -> {}
+    };
+    transition idx >= 2432 {
+        true -> {},
+        false -> clear_bytes_2432(buf, idx + 1)
+    }
+}
+
+machine wipe_secret_bytes(
+    buf: @mutable [u8; 2432]
+)
+    reaches none
+{
+    |wipe|::wipe(@mutable buf[..]);
+    clear_bytes_2432(buf, 0);
+}
+
+public machine wipe_pq_secret(
+    client: @mutable HybridClient
+)
+    ensures client.has_pq_secret == 0u8
+    ensures client.conn.state == old(client.conn.state)
+    ensures client.conn.negotiated_group == old(client.conn.negotiated_group)
+    ensures client.conn.require_cert == old(client.conn.require_cert)
+    ensures client.conn.require_pq == old(client.conn.require_pq)
+    ensures client.conn.has_trusted_ca == old(client.conn.has_trusted_ca)
+    ensures client.conn.cert_verified == old(client.conn.cert_verified)
+    ensures client.conn.cv_verified == old(client.conn.cv_verified)
+    ensures client.conn.has_utc_time == old(client.conn.has_utc_time)
+    ensures client.conn.time_verified == old(client.conn.time_verified)
+    ensures client.conn.tx_cipher.active == old(client.conn.tx_cipher.active)
+    ensures client.conn.tx_cipher.seq == old(client.conn.tx_cipher.seq)
+    ensures client.conn.rx_cipher.active == old(client.conn.rx_cipher.active)
+    ensures client.conn.rx_cipher.seq == old(client.conn.rx_cipher.seq)
+    reaches none
+{
+    wipe_secret_bytes(@mutable client.pq_secret_key);
+    client.has_pq_secret = 0u8;
+}
+
+machine decapsulate_and_wipe_pq(
+    secret: @mutable [u8; 2432],
+    server_share: @[u8; 1120],
+    out_shared64: @mutable [u8; 64]
+) -> u8
+    reaches none
+{
+    mutable ss_out: |pq|::SharedSecret = |pq|::SharedSecret { .. };
+    let status: |pq|::Status = try_decap(secret, server_share, @mutable ss_out);
+    let ok: bool8 = status in |pq|::Status::Success;
+    let is_low_order: bool8 = status in |pq|::Status::LowOrderX25519Peer;
+    match ok {
+        true -> {
+            $out_shared64 = ss_out.bytes;
+        },
+        false -> {}
+    };
+    |wipe|::wipe(@mutable ss_out.bytes[..]);
+    wipe_secret_bytes(secret);
+    transition {
+        ok -> |tls|::ERR_NONE,
+        is_low_order -> |tls|::ERR_LOW_ORDER_KEY,
+        _ -> |tls|::ERR_PROTOCOL
+    }
+
+    machine try_decap(
+        sec: @mutable [u8; 2432],
+        srv_share: @[u8; 1120],
+        ss_dst: @mutable |pq|::SharedSecret
+    ) -> |pq|::Status
+        reaches none
+    {
+        let imported: |pq|::ImportResult<'_> = |pq|::import_validated(sec);
+        mutable st: |pq|::Status = |pq|::Status::InvalidSecretKey;
+        match move imported {
+            |pq|::ImportResult::Ready { key } -> {
+                let share_obj: |pq|::ServerShare = |pq|::ServerShare { bytes: $srv_share };
+                st = |pq|::decapsulate(@key, @share_obj, ss_dst);
+                |pq|::close(move key);
+            },
+            |pq|::ImportResult::InvalidKey -> {}
+        };
+        st
+    }
+}
+
+// Initialize a pure-Omega TLS 1.3 client offering RFC 10024 X25519MLKEM768
+// (and optionally classical X25519 fallback when `pq_only == false`).
+public machine client_begin_hybrid(
+    client: @mutable HybridClient,
+    random: @[u8; 32],
+    mlkem_seed_d: @[u8; 32],
+    mlkem_seed_z: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    sni: @[u8],
+    alpn: @[u8],
+    require_cert: bool8,
+    pq_only: bool8,
+    ch_out: @mutable [u8]
+) -> u64
+    ensures result <= ch_out.length
+    ensures (client.conn.require_pq == 1u8) == pq_only
+    ensures !(result == 0) || (client.conn.state == |tls|::STATE_FAILED && client.has_pq_secret == 0u8)
+    ensures !(result > 0) || (client.conn.state == |tls|::STATE_WAIT_SH && client.conn.pq_offered == 1u8 && client.has_pq_secret == 1u8)
+    reaches none
+{
+    mutable pq_share_bytes: [u8; 1216];
+    |pq|::keygen_internal(mlkem_seed_d, mlkem_seed_z, eph_scalar, @mutable pq_share_bytes, @mutable client.pq_secret_key);
+    let written: u64 = |tls|::client_begin_with_pq_share(@mutable client.conn, random, eph_scalar, @pq_share_bytes, sni, alpn, require_cert, pq_only, ch_out);
+    transition written == 0 {
+        true -> fail_begin(client, pq_only),
+        false -> ok_begin(client, written, pq_only)
+    }
+
+    machine fail_begin(
+        c: @mutable HybridClient,
+        pq_req: bool8
+    ) -> u64
+        requires c.conn.state == |tls|::STATE_FAILED && (c.conn.require_pq == 1u8) == pq_req
+        ensures result == 0 && c.conn.state == |tls|::STATE_FAILED && c.has_pq_secret == 0u8 && (c.conn.require_pq == 1u8) == pq_req
+        reaches none
+    {
+        wipe_secret_bytes(@mutable c.pq_secret_key);
+        c.has_pq_secret = 0u8;
+        0
+    }
+
+    machine ok_begin(
+        c: @mutable HybridClient,
+        n: u64,
+        pq_req: bool8
+    ) -> u64
+        requires n > 0 && c.conn.state == |tls|::STATE_WAIT_SH && c.conn.pq_offered == 1u8 && (c.conn.require_pq == 1u8) == pq_req
+        ensures result == n
+            && c.conn.state == |tls|::STATE_WAIT_SH
+            && c.conn.pq_offered == 1u8
+            && c.has_pq_secret == 1u8
+            && (c.conn.require_pq == 1u8) == pq_req
+        reaches none
+    {
+        c.has_pq_secret = 1u8;
+        n
+    }
+}
+
+// Step a hybrid TLS 1.3 client over incoming wire bytes.
+// Decapsulates RFC 10024 X25519MLKEM768 ServerHello shares via linear `DecapsulationKey`,
+// and machine-verifiably guarantees `has_pq_secret == 0u8` (with observable wipe)
+// whenever `conn.state != STATE_WAIT_SH`.
+public machine client_step_hybrid(
+    client: @mutable HybridClient,
+    wire_bytes: @[u8],
+    app_out: @mutable [u8],
+    flight_out: @mutable [u8]
+) -> |tls|::StepEvent
+    ensures result.consumed <= wire_bytes.length && result.app_data_len <= app_out.length && result.flight_len <= flight_out.length
+    ensures client.conn.require_cert == old(client.conn.require_cert) && client.conn.require_pq == old(client.conn.require_pq)
+    ensures !(client.conn.state != |tls|::STATE_WAIT_SH) || (client.has_pq_secret == 0u8)
+    ensures !(result.kind != |tls|::EV_APP_DATA) || (result.app_data_len == 0)
+    ensures !(result.kind == |tls|::EV_APP_DATA)
+        || ((old(client.conn.state) == |tls|::STATE_ESTABLISHED && client.conn.state == |tls|::STATE_ESTABLISHED && old(client.conn.rx_cipher.active) == 1u8))
+    ensures !(old(client.conn.state) != |tls|::STATE_ESTABLISHED) || ((result.kind != |tls|::EV_APP_DATA && result.app_data_len == 0))
+    ensures !(result.kind == |tls|::EV_ESTABLISHED)
+        || ((client.conn.state == |tls|::STATE_ESTABLISHED && client.conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && client.conn.tx_cipher.seq == 0 && client.conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && client.conn.rx_cipher.seq == 0))
+    ensures !(result.kind == |tls|::EV_ESTABLISHED)
+        || (client.conn.require_cert == 0u8 || (client.conn.has_trusted_ca == 1u8 && client.conn.cert_verified == 1u8 && client.conn.cv_verified == 1u8))
+    ensures !(result.kind == |tls|::EV_ESTABLISHED) || client.conn.require_cert == 0u8 || client.conn.has_utc_time == 0u8 || client.conn.time_verified == 1u8
+    ensures !(result.kind == |tls|::EV_ESTABLISHED) || client.conn.require_pq == 0u8 || client.conn.negotiated_group == |tls|::GROUP_X25519_MLKEM768
+    reaches none
+{
+    mutable srv_share: [u8; 1120];
+    let pq_tot: u64 = match client.conn.state == |tls|::STATE_WAIT_SH && client.conn.pq_offered == 1u8 && client.has_pq_secret == 1u8 {
+        true -> |tls|::client_inspect_server_hello_pq(@client.conn, wire_bytes, @mutable srv_share),
+        false -> 0
+    };
+    transition pq_tot > 0 {
+        true -> step_pq(client, wire_bytes, @srv_share),
+        false -> step_classic(client, wire_bytes, app_out, flight_out)
+    }
+
+    machine step_pq(
+        c: @mutable HybridClient,
+        wire: @[u8],
+        share: @[u8; 1120]
+    ) -> |tls|::StepEvent
+        requires c.conn.state == |tls|::STATE_WAIT_SH
+        ensures result.consumed <= wire.length && result.app_data_len == 0 && result.flight_len == 0
+        ensures result.kind != |tls|::EV_APP_DATA && result.kind != |tls|::EV_ESTABLISHED
+        ensures c.conn.require_cert == old(c.conn.require_cert) && c.conn.require_pq == old(c.conn.require_pq)
+        ensures c.has_pq_secret == 0u8
+        reaches none
+    {
+        mutable ss64: [u8; 64];
+        let err: u8 = decapsulate_and_wipe_pq(@mutable c.pq_secret_key, share, @mutable ss64);
+        c.has_pq_secret = 0u8;
+        let commit_ev: |tls|::StepEvent = |tls|::client_commit_server_hello_pq(@mutable c.conn, wire, @ss64, err);
+        |wipe|::wipe(@mutable ss64[..]);
+        commit_ev
+    }
+
+    machine step_classic(
+        c: @mutable HybridClient,
+        wire: @[u8],
+        app_dst: @mutable [u8],
+        flight_dst: @mutable [u8]
+    ) -> |tls|::StepEvent
+        ensures result.consumed <= wire.length && result.app_data_len <= app_dst.length && result.flight_len <= flight_dst.length
+        ensures c.conn.require_cert == old(c.conn.require_cert) && c.conn.require_pq == old(c.conn.require_pq)
+        ensures !(c.conn.state != |tls|::STATE_WAIT_SH) || (c.has_pq_secret == 0u8)
+        ensures !(result.kind != |tls|::EV_APP_DATA) || (result.app_data_len == 0)
+        ensures !(result.kind == |tls|::EV_APP_DATA)
+            || ((old(c.conn.state) == |tls|::STATE_ESTABLISHED && c.conn.state == |tls|::STATE_ESTABLISHED && old(c.conn.rx_cipher.active) == 1u8))
+        ensures !(old(c.conn.state) != |tls|::STATE_ESTABLISHED) || ((result.kind != |tls|::EV_APP_DATA && result.app_data_len == 0))
+        ensures !(result.kind == |tls|::EV_ESTABLISHED)
+            || ((c.conn.state == |tls|::STATE_ESTABLISHED && c.conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.conn.tx_cipher.seq == 0 && c.conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.conn.rx_cipher.seq == 0))
+        ensures !(result.kind == |tls|::EV_ESTABLISHED)
+            || (c.conn.require_cert == 0u8 || (c.conn.has_trusted_ca == 1u8 && c.conn.cert_verified == 1u8 && c.conn.cv_verified == 1u8))
+        ensures !(result.kind == |tls|::EV_ESTABLISHED) || c.conn.require_cert == 0u8 || c.conn.has_utc_time == 0u8 || c.conn.time_verified == 1u8
+        ensures !(result.kind == |tls|::EV_ESTABLISHED) || c.conn.require_pq == 0u8 || c.conn.negotiated_group == |tls|::GROUP_X25519_MLKEM768
+        reaches none
+    {
+        let step_ev: |tls|::StepEvent = |tls|::client_step(@mutable c.conn, wire, app_dst, flight_dst);
+        let need_wipe: bool8 = c.conn.state != |tls|::STATE_WAIT_SH && c.has_pq_secret != 0u8;
+        transition need_wipe {
+            true -> finish_wipe(c, step_ev),
+            false -> step_ev
+        }
+
+        machine finish_wipe(
+            cl: @mutable HybridClient,
+            ev_out: |tls|::StepEvent
+        ) -> |tls|::StepEvent
+            ensures result.kind == ev_out.kind
+                && result.error == ev_out.error
+                && result.consumed == ev_out.consumed
+                && result.app_data_len == ev_out.app_data_len
+                && result.flight_len == ev_out.flight_len
+            ensures cl.has_pq_secret == 0u8
+            ensures cl.conn.state == old(cl.conn.state)
+            ensures cl.conn.negotiated_group == old(cl.conn.negotiated_group)
+            ensures cl.conn.require_cert == old(cl.conn.require_cert)
+            ensures cl.conn.require_pq == old(cl.conn.require_pq)
+            ensures cl.conn.has_trusted_ca == old(cl.conn.has_trusted_ca)
+            ensures cl.conn.cert_verified == old(cl.conn.cert_verified)
+            ensures cl.conn.cv_verified == old(cl.conn.cv_verified)
+            ensures cl.conn.has_utc_time == old(cl.conn.has_utc_time)
+            ensures cl.conn.time_verified == old(cl.conn.time_verified)
+            ensures cl.conn.tx_cipher.active == old(cl.conn.tx_cipher.active)
+            ensures cl.conn.tx_cipher.seq == old(cl.conn.tx_cipher.seq)
+            ensures cl.conn.rx_cipher.active == old(cl.conn.rx_cipher.active)
+            ensures cl.conn.rx_cipher.seq == old(cl.conn.rx_cipher.seq)
+            reaches none
+        {
+            wipe_secret_bytes(@mutable cl.pq_secret_key);
+            cl.has_pq_secret = 0u8;
+            ev_out
+        }
+    }
+}
+
+// Pure-Omega TLS 1.3 Server with RFC 10024 X25519MLKEM768 hybrid KEM (unauthenticated test flight).
+public machine server_accept_client_hello_hybrid(
+    conn: @mutable |tls|::Connection,
+    random: @[u8; 32],
+    mlkem_coins: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    require_pq: bool8,
+    ch_record: @[u8],
+    flight_out: @mutable [u8]
+) -> u64
+    ensures result <= flight_out.length
+    ensures conn.is_server == 1u8
+    ensures !(result == 0) || (conn.state == |tls|::STATE_FAILED)
+    ensures !(result > 0) || !require_pq || conn.negotiated_group == |tls|::GROUP_X25519_MLKEM768
+    ensures !(result > 0)
+        || ((conn.state == |tls|::STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
+    reaches none
+{
+    mutable client_share_bytes: [u8; 1216];
+    let have_pq: bool8 = |tls|::server_inspect_client_hello_pq(ch_record, @mutable client_share_bytes);
+    mutable enc_res: |pq|::EncapResult = |pq|::EncapResult {
+        status: |pq|::Status::InvalidClientShare,
+        server_share: |pq|::ServerShare { .. },
+        shared_secret: |pq|::SharedSecret { .. }
+    };
+    match have_pq {
+        true -> {
+            let cs_obj: |pq|::ClientShare = |pq|::ClientShare { bytes: client_share_bytes };
+            enc_res = |pq|::encapsulate_deterministic(@cs_obj, mlkem_coins, eph_scalar);
+        },
+        false -> {}
+    };
+    let enc_ok: bool8 = have_pq && (enc_res.status in |pq|::Status::Success);
+    let enc_low_order: bool8 = have_pq && (enc_res.status in |pq|::Status::LowOrderX25519Peer);
+    let pq_err: u8 = match {
+        !have_pq -> |tls|::ERR_NONE,
+        enc_ok -> |tls|::ERR_NONE,
+        enc_low_order -> |tls|::ERR_LOW_ORDER_KEY,
+        _ -> |tls|::ERR_PROTOCOL
+    };
+    let written: u64 = |tls|::server_accept_client_hello_with_pq(
+        conn,
+        random,
+        eph_scalar,
+        enc_ok,
+        require_pq,
+        pq_err,
+        @enc_res.server_share.bytes,
+        @enc_res.shared_secret.bytes,
+        ch_record,
+        flight_out
+    );
+    |wipe|::wipe(@mutable enc_res.shared_secret.bytes[..]);
+    written
+}
+
+// Pure-Omega Ed25519-authenticated TLS 1.3 Server with RFC 10024 X25519MLKEM768 hybrid KEM.
+public machine server_accept_client_hello_ed25519_hybrid(
+    conn: @mutable |tls|::Connection,
+    random: @[u8; 32],
+    mlkem_coins: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    leaf_seed: @[u8; 32],
+    leaf_cert_der: @[u8],
+    require_pq: bool8,
+    ch_record: @[u8],
+    flight_out: @mutable [u8]
+) -> u64
+    ensures result <= flight_out.length
+    ensures conn.is_server == 1u8
+    ensures !(result == 0) || (conn.state == |tls|::STATE_FAILED)
+    ensures !(result > 0) || !require_pq || conn.negotiated_group == |tls|::GROUP_X25519_MLKEM768
+    ensures !(result > 0)
+        || ((conn.state == |tls|::STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
+    reaches none
+{
+    mutable client_share_bytes: [u8; 1216];
+    let have_pq: bool8 = |tls|::server_inspect_client_hello_pq(ch_record, @mutable client_share_bytes);
+    mutable enc_res: |pq|::EncapResult = |pq|::EncapResult {
+        status: |pq|::Status::InvalidClientShare,
+        server_share: |pq|::ServerShare { .. },
+        shared_secret: |pq|::SharedSecret { .. }
+    };
+    match have_pq {
+        true -> {
+            let cs_obj: |pq|::ClientShare = |pq|::ClientShare { bytes: client_share_bytes };
+            enc_res = |pq|::encapsulate_deterministic(@cs_obj, mlkem_coins, eph_scalar);
+        },
+        false -> {}
+    };
+    let enc_ok: bool8 = have_pq && (enc_res.status in |pq|::Status::Success);
+    let enc_low_order: bool8 = have_pq && (enc_res.status in |pq|::Status::LowOrderX25519Peer);
+    let pq_err: u8 = match {
+        !have_pq -> |tls|::ERR_NONE,
+        enc_ok -> |tls|::ERR_NONE,
+        enc_low_order -> |tls|::ERR_LOW_ORDER_KEY,
+        _ -> |tls|::ERR_PROTOCOL
+    };
+    let written: u64 = |tls|::server_accept_client_hello_ed25519_with_pq(
+        conn,
+        random,
+        eph_scalar,
+        leaf_seed,
+        leaf_cert_der,
+        enc_ok,
+        require_pq,
+        pq_err,
+        @enc_res.server_share.bytes,
+        @enc_res.shared_secret.bytes,
+        ch_record,
+        flight_out
+    );
+    |wipe|::wipe(@mutable enc_res.shared_secret.bytes[..]);
+    written
+}

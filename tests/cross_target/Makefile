@@ -34,7 +34,8 @@ PURE_PACKAGES = \
 	clients/socks5 \
 	clients/ice \
 	clients/dhcpv6 \
-	clients/tls13
+	clients/tls13 \
+	clients/tls13_hybrid
 
 .PHONY: check
 

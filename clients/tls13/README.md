@@ -18,19 +18,32 @@ ambient RNG, suitable for both hosted applications and CathedralOS guests:
 - [record.omg](record.omg): RFC 8446 §5.2 record encryption/decryption with
   monotonic sequence counter, `iv XOR seq_be64` nonce construction, 5-byte AAD,
   and inner content-type/padding parsing.
-- [handshake.omg](handshake.omg): RFC 8446 client (`client_begin`,
-  `client_set_trusted_ca_ed25519`, `client_set_utc_time`, `client_step`) and
-  server (`server_accept_client_hello`, `server_accept_client_hello_ed25519`,
-  `server_step`) handshake & application-data machines backed by
-  `{crypto_native}/curve25519/ed25519.omg`, proving non-bypassable trusted CA,
-  X.509 Ed25519 CA chain (1-cert and 2-cert intermediate with `cA=TRUE`), SAN
-  DNS, and explicit-UTC RFC 5280 §6.1.3(a)(2) validity-window verification via
+- [handshake.omg](handshake.omg): RFC 8446 & RFC 10024 client (`client_begin`,
+  `client_begin_with_pq_share`, `client_inspect_server_hello_pq`,
+  `client_commit_server_hello_pq`, `client_set_trusted_ca_ed25519`,
+  `client_set_utc_time`, `client_step`) and server
+  (`server_accept_client_hello`, `server_accept_client_hello_with_pq`,
+  `server_accept_client_hello_ed25519`,
+  `server_accept_client_hello_ed25519_with_pq`,
+  `server_inspect_client_hello_pq`, `server_step`) handshake & application-data
+  machines backed by `{crypto_native}/curve25519/ed25519.omg`, proving
+  non-bypassable trusted CA, X.509 Ed25519 CA chain (1-cert and 2-cert
+  intermediate with `cA=TRUE`), SAN DNS, and explicit-UTC RFC 5280
+  §6.1.3(a)(2) validity-window verification via
   [protocols/tls/x509.omg](../../protocols/tls/x509.omg), RFC 8446 §4.4.3
   Ed25519 `CertificateVerify` signature verification, RFC 8446 §4.1.3 downgrade
-  sentinel refusal, zero plaintext release before `STATE_ESTABLISHED`,
+  sentinel refusal, RFC 10024 `X25519MLKEM768` (`0x11EC`) strict non-downgrade
+  (`ERR_PQ_DOWNGRADE`), zero plaintext release before `STATE_ESTABLISHED`,
   `KeyUpdate`, and `close_notify`.
+- [../tls13_hybrid/hybrid.omg](../tls13_hybrid/README.md): sibling package
+  (`network_tls13_hybrid`, `reaches none`) wiring
+  `{crypto_native}/pq/x25519_mlkem768.omg` and `{crypto_native}/wipe.omg` (FIPS
+  203 §7.2/§7.3 validation, linear `DecapsulationKey`, and observable
+  2,432-byte secret wiping on exit from `STATE_WAIT_SH`).
 
 Run `make check-clients/tls13` for Native+Psi tests and
-`make -f tests/native_tls13/Makefile check` for live OpenSSL 3 interoperability
-(trusted Ed25519 CA handshake, untrusted CA refusal, expired `UTCTime` refusal,
-and future `GeneralizedTime` refusal) with ELF `ldd` zero-OpenSSL verification.
+`make -f tests/native_tls13/Makefile check` for 10 native Ed25519 +
+`X25519MLKEM768` `--selftest` cases and 7 live OpenSSL 3 interoperability cases
+(trusted Ed25519 CA handshake, dual-keyshare RFC 10024 `ClientHello` classical
+fallback, untrusted CA refusal, expired `UTCTime` refusal, and future
+`GeneralizedTime` refusal) with ELF `ldd` zero-OpenSSL verification.
