@@ -43,6 +43,7 @@ data SessionWork {
     # 11 raw_b: |raw|::Stream;
     # 12 pb_scratch: |out|::Line;
     # 13 protobuf: bool8;
+    # 14 protobuf_in: bool8;
 }
 
 data ScanStep [copy] {
@@ -55,7 +56,8 @@ data ScanStep [copy] {
 public machine run(
     path: @[u8],
     capacity: u64,
-    protobuf: bool8
+    protobuf: bool8,
+    protobuf_in: bool8
 ) -> i32
     blocks?
     terminates?
@@ -64,14 +66,15 @@ public machine run(
     let result: i32 = match {
         capacity == 0 || capacity > |pidx|::MAX_CAPACITY -> |diagnostic|::usage(),
         !|obs|::no_nul(path) -> |diagnostic|::fail("inspect: invalid capture path", 3),
-        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf)
+        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf, protobuf_in)
     };
     result
 
     machine allocate_and_run(
         capture_path: @[u8] in |paths|::Path,
         capacity: u64,
-        protobuf: bool8
+        protobuf: bool8,
+        protobuf_in: bool8
     ) -> i32
         requires capacity > 0 && capacity <= |pidx|::MAX_CAPACITY
         blocks?
@@ -91,6 +94,7 @@ public machine run(
                         let run_code: i32 = match work_slice.length == 1 && entries.length == capacity {
                             true -> {
                                 work_slice[0].protobuf = protobuf;
+                                work_slice[0].protobuf_in = protobuf_in;
                                 blocks? open_and_serve(@mutable work_slice[0], entries, capture_path)
                             },
                             false -> |diagnostic|::fail("inspect: session allocation mismatch", 4)
@@ -131,7 +135,10 @@ machine open_and_serve(
                         true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
                         false -> {
                             emit_ready(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count);
-                            blocks? serve_loop(work, @entries[..], file, 0)
+                            match work.protobuf_in {
+                                true -> blocks? serve_protobuf_loop(work, @entries[..], file, 0),
+                                false -> blocks? serve_loop(work, @entries[..], file, 0)
+                            }
                         }
                     }
                 }
@@ -297,6 +304,26 @@ machine index_scan(
     }
 }
 
+machine finish_session(
+    line: @mutable |out|::Line,
+    protobuf: bool8,
+    requests: u64
+) -> i32
+    reaches |io|::StandardOutput
+{
+    match protobuf {
+        true -> {
+            _ = |pb|::emit_session_closed(line, requests);
+        },
+        false -> {
+            |out|::begin(line, "session_closed");
+            |out|::attribute(line, "requests", requests);
+            json_end(line);
+        }
+    };
+    0
+}
+
 machine serve_loop(
     work: @mutable SessionWork,
     entries: @[|pidx|::PacketEntry],
@@ -334,26 +361,6 @@ machine serve_loop(
         _ -> blocks? serve_loop(work, entries, file, next_reqs)
     }
 
-    machine finish_session(
-        line: @mutable |out|::Line,
-        protobuf: bool8,
-        requests: u64
-    ) -> i32
-        reaches |io|::StandardOutput
-    {
-        match protobuf {
-            true -> {
-                _ = |pb|::emit_session_closed(line, requests);
-            },
-            false -> {
-                |out|::begin(line, "session_closed");
-                |out|::attribute(line, "requests", requests);
-                json_end(line);
-            }
-        };
-        0
-    }
-
     machine drain_until_newline()
         blocks?
         terminates?
@@ -371,6 +378,149 @@ machine serve_loop(
     }
 }
 
+// Binary Protobuf stdin framing (`inspect FILE --session --protobuf-in`):
+// reads repeated field-1 length-delimited `cathedral.network.session.v1.Request` frames
+// (outer tag 0x0a + length varint <= 4096 + exact payload bytes) until EOF or `quit`.
+data StdinVarint [copy] {
+    # 1 status: u8; // 0 = ok, 1 = clean eof on first byte, 2 = malformed/truncated
+    # 2 value: u64;
+}
+
+machine read_stdin_varint(
+    allow_eof: bool8
+) -> StdinVarint
+    blocks?
+    terminates?
+    reaches |io|::StandardInput
+{
+    blocks? step_v(allow_eof, 0, 0, 0)
+
+    machine step_v(
+        eof_ok: bool8,
+        shift: u64,
+        acc: u64,
+        step: u64
+    ) -> StdinVarint
+        requires step <= 9 && shift == step * 7
+        blocks?
+        terminates?
+        reaches |io|::StandardInput
+    {
+        let br: |console|::ByteRead = blocks? |console|::Console::read_byte();
+        let got: bool8 = match br {
+            |console|::ByteRead::Byte { .. } -> true,
+            _ -> false
+        };
+        let byte: u8 = match br {
+            |console|::ByteRead::Byte { value } -> (value & 255) as u8,
+            _ -> 0u8
+        };
+        let more: bool8 = (byte & 128u8) != 0u8;
+        let low: u64 = (byte & 127u8) as u64;
+        let bad_tenth: bool8 = step == 9 && (more || low > 1);
+        let next_acc: u64 = acc | (low <<% shift);
+        transition {
+            !got && eof_ok && step == 0 -> StdinVarint { status: 1, value: 0 },
+            !got || bad_tenth -> StdinVarint { status: 2, value: 0 },
+            !more -> StdinVarint { status: 0, value: next_acc },
+            _ -> blocks? step_v(false, shift + 7, next_acc, step + 1)
+        }
+    }
+}
+
+machine read_stdin_exact(
+    dst: @mutable [u8],
+    pos: u64,
+    total: u64
+) -> bool8
+    requires pos <= total && total <= dst.length
+    blocks?
+    terminates?
+    reaches |io|::StandardInput
+{
+    transition pos >= total {
+        true -> true,
+        false -> blocks? read_one(dst, pos, total)
+    }
+
+    machine read_one(
+        dst: @mutable [u8],
+        pos: u64,
+        total: u64
+    ) -> bool8
+        requires pos < total && total <= dst.length
+        blocks?
+        terminates?
+        reaches |io|::StandardInput
+    {
+        let br: |console|::ByteRead = blocks? |console|::Console::read_byte();
+        let ok: bool8 = match br {
+            |console|::ByteRead::Byte { value } -> {
+                dst[pos] = (value & 255) as u8;
+                true
+            },
+            _ -> false
+        };
+        transition !ok {
+            true -> false,
+            false -> blocks? read_stdin_exact(dst, pos + 1, total)
+        }
+    }
+}
+
+machine serve_protobuf_loop(
+    work: @mutable SessionWork,
+    entries: @[|pidx|::PacketEntry],
+    file: |fs|::File,
+    requests: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |io|::StandardInput + |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let tag: StdinVarint = blocks? read_stdin_varint(true);
+    let len_v: StdinVarint = match tag.status == 0 && tag.value == 10 {
+        true -> blocks? read_stdin_varint(false),
+        false -> StdinVarint { status: 2, value: 0 }
+    };
+    let len_ok: bool8 = tag.status == 0 && tag.value == 10 && len_v.status == 0 && len_v.value <= |cmd|::MAX_LINE_BYTES;
+    let payload_ok: bool8 = match len_ok {
+        true -> blocks? read_stdin_exact(@mutable work.cmd_buf[..], 0, len_v.value),
+        false -> false
+    };
+    let action: u8 = match {
+        tag.status == 1 -> 0,
+        tag.status != 0 || tag.value != 10 -> {
+            emit_error(@mutable work.line, work.protobuf, 2, "invalid protobuf request framing");
+            3
+        },
+        len_v.status != 0 -> {
+            emit_error(@mutable work.line, work.protobuf, 2, "truncated protobuf request length");
+            3
+        },
+        len_v.value > |cmd|::MAX_LINE_BYTES -> {
+            emit_error(@mutable work.line, work.protobuf, 4, "protobuf request exceeds 4096 bytes");
+            3
+        },
+        !payload_ok -> {
+            emit_error(@mutable work.line, work.protobuf, 2, "truncated protobuf request payload");
+            3
+        },
+        _ -> {
+            let parsed: |cmd|::Command = |cmd|::parse_protobuf(@work.cmd_buf[..len_v.value]);
+            blocks? dispatch_command(work, entries, file, parsed)
+        }
+    };
+    let next_reqs: u64 = match action == 1 {
+        true -> requests +| 1,
+        false -> requests
+    };
+    transition {
+        action == 0 || action == 3 -> finish_session(@mutable work.line, work.protobuf, requests),
+        _ -> blocks? serve_protobuf_loop(work, entries, file, next_reqs)
+    }
+}
+
 // Returns: 0 = quit, 1 = handled request, 2 = empty line (ignore).
 machine dispatch_line(
     work: @mutable SessionWork,
@@ -383,6 +533,19 @@ machine dispatch_line(
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let parsed: |cmd|::Command = |cmd|::parse(@work.cmd_buf[..count]);
+    blocks? dispatch_command(work, entries, file, parsed)
+}
+
+machine dispatch_command(
+    work: @mutable SessionWork,
+    entries: @[|pidx|::PacketEntry],
+    file: |fs|::File,
+    parsed: |cmd|::Command
+) -> u8
+    requires parsed.expr_start <= parsed.expr_end && parsed.expr_end <= |cmd|::MAX_LINE_BYTES
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
     let kind: u8 = parsed.kind;
     let status: u8 = match {
         kind == |cmd|::KIND_EMPTY -> 2,

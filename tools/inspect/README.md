@@ -208,11 +208,13 @@ native and Psi checks and command examples. Use the
 
 ## Headless indexed session
 
-Use `inspect FILE --session [--capacity N] [--protobuf]` to index a seekable
-PCAP or PCAPNG capture once into a bounded OS-paged `PacketEntry` table
-(default 65,536 packets, configurable up to 4,194,304 via `--capacity`) and
-serve line-oriented JSONL or immediate length-delimited Protobuf
-([session.proto](session.proto), `cathedral.network.session.v1.Session`)
+Use `inspect FILE --session [--capacity N] [--protobuf] [--protobuf-in]` to
+index a seekable PCAP or PCAPNG capture once into a bounded OS-paged
+`PacketEntry` table (default 65,536 packets, configurable up to 4,194,304 via
+`--capacity`) and serve line-oriented text commands or length-delimited binary
+Protobuf requests (`--protobuf-in`, [session.proto](session.proto),
+`cathedral.network.session.v1.RequestStream`) with JSONL or immediate
+length-delimited Protobuf (`--protobuf`, `cathedral.network.session.v1.Session`)
 responses over standard input/output without re-scanning the file on every
 request. Supported commands ([session_commands.omg](views/session/session_commands.omg),
 [session.omg](views/session/session.omg)) include `summary`, `packet N`, `tree N`,
@@ -220,8 +222,7 @@ request. Supported commands ([session_commands.omg](views/session/session_comman
 `timeline START END [--limit L] [--offset O]`, `conversations [--limit L] [--offset O]`,
 `flow FIRST [--limit L] [--offset O]`, `follow FIRST`, and `quit`/`exit`.
 Non-seekable inputs are refused with exit code 3; malformed or overlong
-(>4,096-byte) commands return a `session_error` / `Error` response without
-closing the session.
+(>4,096-byte) commands return a `session_error` / `Error` response.
 
 ## Heuristic protocol classification
 
