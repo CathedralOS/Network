@@ -26,6 +26,17 @@ check:
 	  echo "Decrypted TLS 1.3 handshake types: $$tls_types"; \
 	  test "$$tls_types" = "1,2,8,11,15,20,20,"; \
 	  echo "PURE-OMEGA QUIC v1 LIVE LOOPBACK UDP + INDEPENDENT TSHARK DECRYPTION (ZERO LIBQUICHE, ZERO OPENSSL) PASSED!"; \
+	  echo "=== Pure-Omega ECDSA P-256 live loopback UDP + independent TShark decryption ==="; \
+	  timeout 20 build/native_quic/native_quic --p256-loopback "$$d/p256_live.pcap" "$$d/p256_live.keys" </dev/null; \
+	  test -s "$$d/p256_live.pcap" && test -s "$$d/p256_live.keys"; \
+	  tshark -r "$$d/p256_live.pcap" -o "tls.keylog_file:$$d/p256_live.keys" -Y quic -T fields \
+	    -e frame.number -e quic.packet_length -e quic.long.packet_type -e quic.frame_type -e quic.stream_data > "$$d/p256_tshark.tsv"; \
+	  test "$$(wc -l < "$$d/p256_tshark.tsv")" -eq 7; \
+	  grep -q '474554202f717569632d6c6976652d7564700d0a' "$$d/p256_tshark.tsv"; \
+	  grep -q '4f4d4547412d515549432d3230302d4f4b0d0a' "$$d/p256_tshark.tsv"; \
+	  p256_sig=$$(tshark -r "$$d/p256_live.pcap" -o "tls.keylog_file:$$d/p256_live.keys" -Y 'tls.handshake.sig_hash_alg' -T fields -e tls.handshake.sig_hash_alg | tr '\n' ','); \
+	  echo "Pure-Omega P-256 QUIC loopback CertificateVerify sig_alg=$$p256_sig"; \
+	  echo "$$p256_sig" | grep -qiE '(^|,)0x0*403(,|$$)'; \
 	  py=""; \
 	  for cand in "$(PYTHON)" /usr/bin/python3; do \
 	    if command -v "$$cand" >/dev/null 2>&1 && "$$cand" -c "import aioquic" >/dev/null 2>&1; then py="$$cand"; break; fi; \
@@ -143,5 +154,61 @@ check:
 	    test "$$zrtt_ed_ext" -ge 2; \
 	    test "$$zrtt_certs" -eq 1; \
 	    test "$$zrtt_h3_cnt" -eq 2; \
-	    echo "PURE-OMEGA QUIC v1/v2 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP (STANDARD + VN + RETRY + KEY UPDATE + 0-RTT EARLY DATA) + TSHARK PASSED!"; \
+	    echo "=== Live pure-Omega QUIC v1 / HTTP/3 client <-> external aioquic with 2-cert ECDSA P-256 chain (root -> intermediate -> leaf) ==="; \
+	    openssl ecparam -name prime256v1 -genkey -noout -out "$$d/p256_ca.key" >/dev/null 2>&1; \
+	    openssl req -new -x509 -key "$$d/p256_ca.key" -out "$$d/p256_ca.crt" -days 2 -subj "/CN=OmegaP256Root" -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1; \
+	    openssl ecparam -name prime256v1 -genkey -noout -out "$$d/p256_inter.key" >/dev/null 2>&1; \
+	    openssl req -new -key "$$d/p256_inter.key" -out "$$d/p256_inter.csr" -subj "/CN=OmegaP256Inter" >/dev/null 2>&1; \
+	    printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n' > "$$d/inter.cnf"; \
+	    openssl x509 -req -in "$$d/p256_inter.csr" -CA "$$d/p256_ca.crt" -CAkey "$$d/p256_ca.key" -CAcreateserial -out "$$d/p256_inter.crt" -days 2 -extfile "$$d/inter.cnf" >/dev/null 2>&1; \
+	    openssl ecparam -name prime256v1 -genkey -noout -out "$$d/p256_leaf.key" >/dev/null 2>&1; \
+	    openssl req -new -key "$$d/p256_leaf.key" -out "$$d/p256_leaf.csr" -subj "/CN=localhost" >/dev/null 2>&1; \
+	    openssl x509 -req -in "$$d/p256_leaf.csr" -CA "$$d/p256_inter.crt" -CAkey "$$d/p256_inter.key" -CAcreateserial -out "$$d/p256_leaf.crt" -days 2 -extfile "$$d/ext.cnf" >/dev/null 2>&1; \
+	    cat "$$d/p256_leaf.crt" "$$d/p256_inter.crt" > "$$d/p256_chain.crt"; \
+	    now_unix=$$(date +%s); \
+	    p256_ca_hex=$$(openssl pkey -in "$$d/p256_ca.key" -pubout -outform DER 2>/dev/null | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
+	    test "$${#p256_ca_hex}" -eq 130; \
+	    openssl ecparam -name prime256v1 -genkey -noout -out "$$d/p256_wrong_ca.key" >/dev/null 2>&1; \
+	    p256_wrong_hex=$$(openssl pkey -in "$$d/p256_wrong_ca.key" -pubout -outform DER 2>/dev/null | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/p256_chain.crt" "$$d/p256_leaf.key" "$$d/port" & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    test -s "$$d/port"; \
+	    srv_port=$$(cat "$$d/port"); \
+	    (ulimit -s 3072; timeout 15 build/native_quic/native_quic --h3-peer-p256 "$$srv_port" "$$p256_ca_hex" "$$now_unix" "$$d/h3_p256.pcap" "$$d/h3_p256.keys" </dev/null); \
+	    wait "$$srv_pid" || true; \
+	    test -s "$$d/h3_p256.pcap" && test -s "$$d/h3_p256.keys"; \
+	    h3_p256_data=$$(tshark -r "$$d/h3_p256.pcap" -o "tls.keylog_file:$$d/h3_p256.keys" -Y 'http3.data' -T fields -e http3.data | tr -d ':\n'); \
+	    echo "TShark decrypted P-256 2-cert chain HTTP/3 DATA hex: $$h3_p256_data"; \
+	    test "$$h3_p256_data" = "$$want_hex"; \
+	    echo "=== Adversarial check: wrong P-256 CA pin MUST be refused against live aioquic 2-cert P-256 chain ==="; \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/p256_chain.crt" "$$d/p256_leaf.key" "$$d/port" & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    srv_port=$$(cat "$$d/port"); \
+	    bad_p256_status=0; \
+	    (ulimit -s 3072; timeout 10 build/native_quic/native_quic --h3-peer-p256 "$$srv_port" "$$p256_wrong_hex" "$$now_unix" "$$d/bad_p256.pcap" "$$d/bad_p256.keys" </dev/null) || bad_p256_status=$$?; \
+	    kill "$$srv_pid" 2>/dev/null || true; wait "$$srv_pid" 2>/dev/null || true; \
+	    echo "Untrusted P-256 CA refusal exit code: $$bad_p256_status"; \
+	    test "$$bad_p256_status" -ne 0; \
+	    echo "=== Live pure-Omega QUIC v1 / HTTP/3 0-RTT Early Data + Resumption <-> aioquic (--0rtt) with 2-cert ECDSA P-256 chain ==="; \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/p256_chain.crt" "$$d/p256_leaf.key" "$$d/port" --0rtt & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    test -s "$$d/port"; \
+	    srv_port=$$(cat "$$d/port"); \
+	    (ulimit -s 3072; timeout 15 build/native_quic/native_quic --h3-peer-0rtt-p256 "$$srv_port" "$$p256_ca_hex" "$$now_unix" "$$d/zrtt_p256.pcap" "$$d/zrtt_p256.keys" </dev/null); \
+	    wait "$$srv_pid" || true; \
+	    test -s "$$d/zrtt_p256.pcap" && test -s "$$d/zrtt_p256.keys"; \
+	    zp_early=$$(tshark -r "$$d/zrtt_p256.pcap" -Y 'quic.long.packet_type == 1' -T fields -e frame.number | wc -l); \
+	    zp_certs=$$(tshark -r "$$d/zrtt_p256.pcap" -o "tls.keylog_file:$$d/zrtt_p256.keys" -Y 'tls.handshake.type == 11' -T fields -e frame.number | wc -l); \
+	    zp_h3_cnt=$$(tshark -r "$$d/zrtt_p256.pcap" -o "tls.keylog_file:$$d/zrtt_p256.keys" -Y 'http3.data' -T fields -e http3.data | tr -d ':' | grep -cx "$$want_hex"); \
+	    echo "TShark P-256 0-RTT packets=$$zp_early, Certificate msgs=$$zp_certs, matched HTTP/3 DATA=$$zp_h3_cnt"; \
+	    test "$$zp_early" -ge 2; \
+	    test "$$zp_certs" -eq 1; \
+	    test "$$zp_h3_cnt" -eq 2; \
+	    echo "PURE-OMEGA QUIC v1/v2 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP (ED25519 + 2-CERT ECDSA P-256 + VN + RETRY + KEY UPDATE + 0-RTT) + TSHARK PASSED!"; \
 	  fi
