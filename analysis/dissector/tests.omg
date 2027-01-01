@@ -274,29 +274,70 @@ machine service_stream_slot_checks()
     |ss|::consume_prefix(@mutable slot, 5);
     check(slot.used == 0 && slot.segments == 0);
 
-    // 4. Clean forward gap resync when buffer is empty vs gap_discarded when buffered.
-    let rg1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 200u32, "part1", 4);
-    check(rg1.status == |ss|::APPEND_GAP_RESYNC && !rg1.gap_discarded && slot.used == 5 && slot.next_seq == 205u32);
-    let rg2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 300u32, "fresh", 5);
-    check(rg2.status == |ss|::APPEND_GAP_RESYNC && rg2.gap_discarded && slot.used == 5 && |slice|::bytes_equal(@slot.bytes[..5], "fresh"));
-    |ss|::consume_prefix(@mutable slot, 5);
-
-    // 5. 32-bit TCP sequence wraparound (0xfffffffd + 6 -> 0x00000003).
+    // 4. Out-of-order buffering + hole-closing drain + OOO arena reclamation.
+    let ro1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 200u32, "part2", 4);
+    check(ro1.status == |ss|::APPEND_BUFFERED && ro1.appended == 0 && slot.used == 0 && slot.ooo_count == 1 && slot.ooo_used == 5);
+    // Duplicate OOO retransmission is rejected without mutating slot or OOO arena.
+    let rodup: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 200u32, "part2", 5);
+    check(rodup.status == |ss|::APPEND_DUPLICATE && rodup.appended == 0 && slot.ooo_count == 1 && slot.ooo_used == 5);
+    // Filling the gap (111..200) isn't done yet; a clean reset tests 32-bit wraparound across an OOO hole.
     |ss|::reset_stream(@mutable slot);
-    let rw1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 0xfffffffdu32, "ABCDE", 6);
-    check(rw1.status == |ss|::APPEND_OK && slot.next_seq == 2u32 && slot.used == 5);
-    let rw2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 0u32, "DEfgh", 7);
-    check(rw2.status == |ss|::APPEND_OK && rw2.appended == 3 && slot.next_seq == 5u32 && slot.used == 8);
+    let rw1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 0xfffffffdu32, "ABC", 6);
+    check(rw1.status == |ss|::APPEND_OK && slot.next_seq == 0u32 && slot.used == 3);
+    // Segment after hole arrives first (seq=2, "fgh"), then hole-filler (seq=0, "DE") closes the hole!
+    let rwo: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 2u32, "fgh", 7);
+    check(rwo.status == |ss|::APPEND_BUFFERED && slot.used == 3 && slot.next_seq == 0u32 && slot.ooo_count == 1);
+    let rw2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 0u32, "DE", 8);
+    check(rw2.status == |ss|::APPEND_OK && rw2.appended == 5 && rw2.reordered == 1 && slot.next_seq == 5u32 && slot.used == 8 && slot.ooo_count == 0
+        && slot.ooo_used == 0);
     check(|slice|::bytes_equal(@slot.bytes[..8], "ABCDEfgh"));
 
-    // 6. Overflow resets slot cleanly without OOB.
+    // 6. Overflow resets slot and OOO cleanly without OOB.
     |ss|::reset_stream(@mutable slot);
     mutable big: [u8; 4096];
-    let bo1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 1u32, @big[..], 8);
-    let bo2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 4097u32, @big[..], 9);
+    let bo1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 1u32, @big[..], 9);
+    let bo2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 4097u32, @big[..], 10);
     check(bo1.status == |ss|::APPEND_OK && bo2.status == |ss|::APPEND_OK && slot.used == 8192);
-    let bo3: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 8193u32, "X", 10);
-    check(bo3.status == |ss|::APPEND_OVERFLOW && bo3.appended == 0 && slot.used == 0 && slot.segments == 0);
+    let bo3: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 8193u32, "X", 11);
+    check(bo3.status == |ss|::APPEND_OVERFLOW && bo3.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0);
+}
+
+machine service_stream_ooo_checks()
+    satisfies ContractTests::run
+{
+    mutable slot: |ss|::StreamSlot;
+    // 1. SYN seeding allows the very first data segment to arrive out-of-order.
+    |ss|::seed_syn(@mutable slot, 1000u32);
+    check(slot.initialized && slot.next_seq == 1001u32 && slot.used == 0 && slot.ooo_count == 0);
+    // 4-way reverse arrival: seg 4, seg 3, seg 2 arrive before seg 1!
+    let s4: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 1010u32, "DDDD", 1);
+    let s3: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 1007u32, "CCC", 2);
+    let s2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 1004u32, "BBB", 3);
+    check(s4.status == |ss|::APPEND_BUFFERED && s3.status == |ss|::APPEND_BUFFERED && s2.status == |ss|::APPEND_BUFFERED && slot.ooo_count == 3
+        && slot.ooo_used == 10 && slot.used == 0);
+    let s1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 1001u32, "AAA", 4);
+    check(s1.status == |ss|::APPEND_OK && s1.appended == 13 && s1.reordered == 3 && slot.used == 13 && slot.segments == 4 && slot.next_seq == 1014u32
+        && slot.ooo_count == 0 && slot.ooo_used == 0);
+    check(|slice|::bytes_equal(@slot.bytes[..13], "AAABBBCCCDDDD"));
+
+    // 2. Overlapping OOO segments merge cleanly without duplicating bytes.
+    |ss|::reset_stream(@mutable slot);
+    _ = |ss|::append_segment(@mutable slot, 1u32, "0123", 10);
+    _ = |ss|::append_segment(@mutable slot, 9u32, "89abcd", 11); // overlaps "89" with seg below
+    _ = |ss|::append_segment(@mutable slot, 7u32, "6789", 12);
+    let fill: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 5u32, "456", 13); // overlaps "6" with seg at 7
+    check(fill.status == |ss|::APPEND_OK && fill.appended == 10 && fill.reordered == 2 && slot.used == 14 && slot.next_seq == 15u32 && slot.ooo_count == 0
+        && slot.ooo_used == 0);
+    check(|slice|::bytes_equal(@slot.bytes[..14], "0123456789abcd"));
+
+    // 3. Overflow during OOO drain resets both stream and OOO arena cleanly.
+    |ss|::reset_stream(@mutable slot);
+    mutable chunk: [u8; 4096];
+    _ = |ss|::append_segment(@mutable slot, 1u32, @chunk[..], 20);
+    let ooo_big: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 8190u32, "OVERFLOW!", 21);
+    check(ooo_big.status == |ss|::APPEND_BUFFERED && slot.ooo_count == 1);
+    let fill_ov: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 4097u32, @chunk[..4093], 22);
+    check(fill_ov.status == |ss|::APPEND_OVERFLOW && fill_ov.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0);
 }
 
 machine service_stream_table_checks()
@@ -316,7 +357,25 @@ machine service_stream_table_checks()
     check(s1 == 0 && |ss|::find_slot(@table, k1) == 0);
     let r1: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 1u32, "abc", 1);
     let r2: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 1u32, "abc", 2);
+    // Out-of-order segment at seq=50 + contiguous segment at seq=53 buffered, then flushed on EOF via flush_next_ooo!
     let r3: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 50u32, "xyz", 3);
-    check(r1.status == |ss|::APPEND_OK && r2.status == |ss|::APPEND_DUPLICATE && r3.status == |ss|::APPEND_GAP_RESYNC);
-    check(table.duplicates == 1 && table.gaps == 1 && table.overflows == 0);
+    let r4: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 53u32, "123", 4);
+    check(r1.status == |ss|::APPEND_OK && r2.status == |ss|::APPEND_DUPLICATE && r3.status == |ss|::APPEND_BUFFERED && r4.status == |ss|::APPEND_BUFFERED);
+    check(table.duplicates == 1 && table.gaps == 0 && table.overflows == 0 && table.reordered == 0);
+    let fl: |ss|::FlushResult = |ss|::flush_next_ooo(@mutable table, s1);
+    check(fl.flushed && fl.packet_number == 3 && fl.appended == 6 && fl.reordered == 1 && fl.gap_discarded && !fl.overflowed);
+    check(table.gaps == 1 && table.reordered == 1 && table.slots[0].used == 6 && table.slots[0].ooo_count == 0 && table.slots[0].ooo_used == 0);
+    check(|slice|::bytes_equal(@table.slots[0].bytes[..6], "xyz123"));
+
+    // OOO queue saturation (9th OOO segment triggers fail-safe APPEND_GAP_RESYNC and clears OOO queue).
+    _ = |ss|::ingest_segment(@mutable table, s1, 100u32, "s1", 10);
+    _ = |ss|::ingest_segment(@mutable table, s1, 110u32, "s2", 11);
+    _ = |ss|::ingest_segment(@mutable table, s1, 120u32, "s3", 12);
+    _ = |ss|::ingest_segment(@mutable table, s1, 130u32, "s4", 13);
+    _ = |ss|::ingest_segment(@mutable table, s1, 140u32, "s5", 14);
+    _ = |ss|::ingest_segment(@mutable table, s1, 150u32, "s6", 15);
+    _ = |ss|::ingest_segment(@mutable table, s1, 160u32, "s7", 16);
+    _ = |ss|::ingest_segment(@mutable table, s1, 170u32, "s8", 17);
+    let r9: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 180u32, "s9", 18);
+    check(r9.status == |ss|::APPEND_GAP_RESYNC && r9.gap_discarded && table.gaps == 2 && table.slots[s1].ooo_count == 0 && table.slots[s1].ooo_used == 0);
 }

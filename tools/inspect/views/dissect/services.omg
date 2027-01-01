@@ -25,6 +25,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 const MAX_SCAN_STEPS: u64 = 16777216;
 const TCP_PROTOCOL: u8 = 6;
 const UDP_PROTOCOL: u8 = 17;
+const TCP_FLAG_FIN: u16 = 0x01;
 const TCP_FLAG_SYN: u16 = 0x02;
 const TCP_FLAG_RST: u16 = 0x04;
 const MAX_DRAIN_PER_PACKET: u64 = 32;
@@ -113,6 +114,7 @@ machine open_and_scan(
             let scan_code: i32 = blocks? scan(work, file, 0, MAX_SCAN_STEPS);
             let final_code: i32 = match scan_code {
                 0 -> {
+                    flush_all_ooo(work, 0);
                     emit_summary(work);
                     0
                 },
@@ -348,13 +350,42 @@ machine process_packet(
     let tr_end: u64 = tr.offset +| tr.captured;
     let pay_rel_start: u64 = tr.offset +| tr.header;
     let has_payload: bool8 = tr.captured >= tr.header && tr_end <= frame_len && pay_rel_start < tr_end;
-    match proto == TCP_PROTOCOL && (tr.flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) != 0u16 {
+    let is_syn: bool8 = proto == TCP_PROTOCOL && (tr.flags & TCP_FLAG_SYN) != 0u16;
+    let is_rst: bool8 = proto == TCP_PROTOCOL && (tr.flags & TCP_FLAG_RST) != 0u16;
+    let is_fin: bool8 = proto == TCP_PROTOCOL && (tr.flags & TCP_FLAG_FIN) != 0u16;
+    match is_rst {
         true -> {
             let key: |ss|::StreamKey = make_stream_key(tr);
             let existing: u64 = |ss|::find_slot(@work.streams, key);
             match existing < |ss|::STREAM_SLOTS {
-                true -> |ss|::reset_stream(@mutable work.streams.slots[existing]),
+                true -> {
+                    flush_slot_ooo(work, existing, |ss|::MAX_OOO_SLOTS);
+                    |ss|::reset_stream(@mutable work.streams.slots[existing]);
+                },
                 false -> {}
+            };
+        },
+        false -> {}
+    };
+    match is_syn && !is_rst {
+        true -> {
+            let key: |ss|::StreamKey = make_stream_key(tr);
+            let port_proto: u8 = classify_stream_proto(|ss|::PROTO_NONE, source_port, dest_port, "");
+            let existing: u64 = |ss|::find_slot(@work.streams, key);
+            match existing < |ss|::STREAM_SLOTS {
+                true -> {
+                    flush_slot_ooo(work, existing, |ss|::MAX_OOO_SLOTS);
+                    |ss|::seed_syn(@mutable work.streams.slots[existing], tr.sequence);
+                },
+                false ->
+                    match port_proto != |ss|::PROTO_NONE {
+                        true -> {
+                            let sidx: u64 = |ss|::find_or_allocate_slot(@mutable work.streams, key, packet_number);
+                            work.streams.slots[sidx].proto_kind = port_proto;
+                            |ss|::seed_syn(@mutable work.streams.slots[sidx], tr.sequence);
+                        },
+                        false -> {}
+                    }
             };
         },
         false -> {}
@@ -370,6 +401,17 @@ machine process_packet(
                         proto == UDP_PROTOCOL -> dissect_udp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
                         _ -> {}
                     },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match is_fin && !is_rst {
+        true -> {
+            let key: |ss|::StreamKey = make_stream_key(tr);
+            let existing: u64 = |ss|::find_slot(@work.streams, key);
+            match existing < |ss|::STREAM_SLOTS {
+                true -> flush_slot_ooo(work, existing, |ss|::MAX_OOO_SLOTS),
                 false -> {}
             };
         },
@@ -490,7 +532,7 @@ machine dissect_tcp_stream(
     work.streams.slots[slot_idx].proto_kind = stream_proto;
     let app: |ss|::AppendResult = |ss|::ingest_segment(@mutable work.streams, slot_idx, seq, @work.window.bytes[payload_start..payload_stop], packet_number);
     match app.status == |ss|::APPEND_OK || app.status == |ss|::APPEND_GAP_RESYNC {
-        true -> drain_stream(work, slot_idx, stream_proto, packet_number, key.src_port, key.dst_port, MAX_DRAIN_PER_PACKET),
+        true -> drain_stream(work, slot_idx, stream_proto, packet_number, key.src_port, key.dst_port, app.reordered > 0, MAX_DRAIN_PER_PACKET),
         false -> {}
     };
 }
@@ -502,6 +544,7 @@ machine drain_stream(
     packet_number: u64,
     source_port: u16,
     dest_port: u16,
+    reordered_merge: bool8,
     budget: u64
 )
     requires slot_idx < |ss|::STREAM_SLOTS
@@ -509,7 +552,7 @@ machine drain_stream(
     terminates by budget
 {
     let used: u64 = work.streams.slots[slot_idx].used;
-    let reassembled: bool8 = work.streams.slots[slot_idx].segments > 1;
+    let reassembled: bool8 = work.streams.slots[slot_idx].segments > 1 || reordered_merge;
     let step: DrainStep = match budget == 0 || used == 0 || used > |ss|::STREAM_CAPACITY {
         true -> DrainStep { action: 0, .. },
         false ->
@@ -547,7 +590,62 @@ machine drain_stream(
     };
     transition !continue_drain || budget == 0 {
         true -> {},
-        false -> drain_stream(work, slot_idx, stream_proto, packet_number, source_port, dest_port, budget - 1)
+        false -> drain_stream(work, slot_idx, stream_proto, packet_number, source_port, dest_port, reordered_merge, budget - 1)
+    }
+}
+
+machine flush_slot_ooo(
+    work: @mutable ServicesWork,
+    slot_idx: u64,
+    budget: u64
+)
+    requires slot_idx < |ss|::STREAM_SLOTS
+    reaches |io|::StandardOutput
+    terminates by budget
+{
+    let fl: |ss|::FlushResult = match budget == 0 {
+        true -> |ss|::FlushResult { .. },
+        false -> |ss|::flush_next_ooo(@mutable work.streams, slot_idx)
+    };
+    let proto: u8 = work.streams.slots[slot_idx].proto_kind;
+    let src_port: u16 = work.streams.slots[slot_idx].key.src_port;
+    let dst_port: u16 = work.streams.slots[slot_idx].key.dst_port;
+    match fl.flushed && proto != |ss|::PROTO_NONE {
+        true -> drain_stream(work, slot_idx, proto, fl.packet_number, src_port, dst_port, fl.reordered > 0, MAX_DRAIN_PER_PACKET),
+        false -> {}
+    };
+    transition !fl.flushed || budget == 0 {
+        true -> {},
+        false -> flush_slot_ooo(work, slot_idx, budget - 1)
+    }
+}
+
+machine flush_all_ooo(
+    work: @mutable ServicesWork,
+    slot_idx: u64
+)
+    requires slot_idx <= |ss|::STREAM_SLOTS
+    reaches |io|::StandardOutput
+    terminates by |ss|::STREAM_SLOTS - slot_idx
+{
+    transition slot_idx >= |ss|::STREAM_SLOTS {
+        true -> {},
+        false -> flush_one_and_next(work, slot_idx)
+    }
+
+    machine flush_one_and_next(
+        work: @mutable ServicesWork,
+        slot_idx: u64
+    )
+        requires slot_idx < |ss|::STREAM_SLOTS
+        reaches |io|::StandardOutput
+        terminates by |ss|::STREAM_SLOTS - slot_idx
+    {
+        match work.streams.slots[slot_idx].active && work.streams.slots[slot_idx].ooo_count > 0 {
+            true -> flush_slot_ooo(work, slot_idx, |ss|::MAX_OOO_SLOTS),
+            false -> {}
+        };
+        flush_all_ooo(work, slot_idx + 1)
     }
 }
 
@@ -1381,6 +1479,7 @@ machine emit_summary(
     append_u64_field(@mutable work.line, "rtcp", work.rtcp_count);
     append_u64_field(@mutable work.line, "dtls", work.dtls_count);
     append_u64_field(@mutable work.line, "stream_reassembled", work.stream_reassembled);
+    append_u64_field(@mutable work.line, "stream_reordered", work.streams.reordered);
     append_u64_field(@mutable work.line, "stream_gaps", work.streams.gaps);
     append_u64_field(@mutable work.line, "stream_overflows", work.streams.overflows);
     append_u64_field(@mutable work.line, "stream_duplicates", work.streams.duplicates);

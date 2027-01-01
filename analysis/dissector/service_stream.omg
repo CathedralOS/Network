@@ -1,18 +1,23 @@
 // Pure, formally verified directional TCP byte-stream reassembler for
 // streaming L7 RPC, database, file-sharing, and remote-access dissectors.
-// Handles multi-segment framing splits, exact TCP retransmissions, partial
-// sequence overlaps, 32-bit sequence wraparound, forward sequence gap resync,
-// and bounded per-stream / per-table capacity with zero host I/O (reaches none).
+// Handles multi-segment framing splits, bounded out-of-order TCP segment
+// buffering and contiguous hole-closing drains, exact TCP retransmissions
+// (both in-order and queued OOO), partial sequence overlaps, 32-bit sequence
+// wraparound, unrecovered-gap EOF/RST flushing, and bounded per-stream /
+// per-table capacity with zero host I/O (reaches none).
 use {omega}/language/core/collections/slice.omg;
 
 public const STREAM_CAPACITY: u64 = 8192;
 public const STREAM_SLOTS: u64 = 32;
+public const MAX_OOO_SLOTS: u64 = 8;
+public const OOO_BYTE_CAPACITY: u64 = 8192;
 
 public const APPEND_OK: u8 = 1;
 public const APPEND_DUPLICATE: u8 = 2;
 public const APPEND_GAP_RESYNC: u8 = 3;
 public const APPEND_OVERFLOW: u8 = 4;
 public const APPEND_EMPTY: u8 = 5;
+public const APPEND_BUFFERED: u8 = 6;
 
 public const PROTO_NONE: u8 = 0;
 public const PROTO_GRPC: u8 = 1;
@@ -31,6 +36,14 @@ public data StreamKey [copy] {
     # 7 dst_port: u16;
 }
 
+public data OooMeta [copy] {
+    # 1 active: bool8;
+    # 2 seq: u32;
+    # 3 offset: u64;
+    # 4 length: u64;
+    # 5 packet_number: u64;
+}
+
 public data StreamSlot {
     # 1 active: bool8;
     # 2 initialized: bool8;
@@ -42,6 +55,10 @@ public data StreamSlot {
     # 8 segments: u64;
     # 9 last_packet: u64;
     # 10 bytes: [u8; 8192];
+    # 11 ooo_count: u64;
+    # 12 ooo_used: u64;
+    # 13 ooo_meta: [OooMeta; 8];
+    # 14 ooo_bytes: [u8; 8192];
 }
 
 public data StreamTable {
@@ -49,12 +66,29 @@ public data StreamTable {
     # 2 gaps: u64;
     # 3 overflows: u64;
     # 4 duplicates: u64;
+    # 5 reordered: u64;
 }
 
 public data AppendResult [copy] {
     # 1 status: u8;
     # 2 appended: u64;
     # 3 gap_discarded: bool8;
+    # 4 reordered: u64;
+}
+
+public data FlushResult [copy] {
+    # 1 flushed: bool8;
+    # 2 packet_number: u64;
+    # 3 appended: u64;
+    # 4 reordered: u64;
+    # 5 overflowed: bool8;
+    # 6 gap_discarded: bool8;
+}
+
+data OooDrainOutcome [copy] {
+    overflowed: bool8;
+    appended: u64;
+    reordered: u64;
 }
 
 machine seq_advance(
@@ -73,6 +107,42 @@ public machine keys_equal(
 {
     left.version == right.version && left.src_high == right.src_high && left.src_low == right.src_low && left.dst_high == right.dst_high && left.dst_low == right.dst_low
         && left.src_port == right.src_port && left.dst_port == right.dst_port
+}
+
+public machine clear_ooo(
+    slot: @mutable StreamSlot
+)
+    ensures slot.ooo_count == 0 && slot.ooo_used == 0
+    ensures slot.used == old(slot.used) && slot.segments == old(slot.segments) && slot.next_seq == old(slot.next_seq)
+    reaches none
+{
+    clear_meta(@mutable slot.ooo_meta, 0);
+    slot.ooo_count = 0;
+    slot.ooo_used = 0;
+
+    machine clear_meta(
+        meta: @mutable [OooMeta; 8],
+        idx: u64
+    )
+        requires idx <= MAX_OOO_SLOTS
+        terminates by MAX_OOO_SLOTS - idx
+    {
+        transition idx >= MAX_OOO_SLOTS {
+            true -> {},
+            false -> clear_one(meta, idx)
+        }
+    }
+
+    machine clear_one(
+        meta: @mutable [OooMeta; 8],
+        idx: u64
+    )
+        requires idx < MAX_OOO_SLOTS
+        terminates by MAX_OOO_SLOTS - idx
+    {
+        meta[idx] = OooMeta { .. };
+        clear_meta(meta, idx + 1)
+    }
 }
 
 public machine find_slot(
@@ -148,6 +218,7 @@ public machine find_or_allocate_slot(
         table.slots[chosen].used = 0;
         table.slots[chosen].segments = 0;
         table.slots[chosen].last_packet = packet_number;
+        clear_ooo(@mutable table.slots[chosen]);
         chosen
     }
 
@@ -188,13 +259,26 @@ public machine clear_slot(
 public machine reset_stream(
     slot: @mutable StreamSlot
 )
-    ensures slot.used == 0 && slot.segments == 0
+    ensures slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0
     reaches none
 {
     slot.initialized = false;
     slot.preface_skipped = false;
     slot.used = 0;
     slot.segments = 0;
+    clear_ooo(slot);
+}
+
+public machine seed_syn(
+    slot: @mutable StreamSlot,
+    syn_seq: u32
+)
+    ensures slot.initialized && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0
+    reaches none
+{
+    reset_stream(slot);
+    slot.initialized = true;
+    slot.next_seq = syn_seq +% 1u32;
 }
 
 public machine consume_prefix(
@@ -257,19 +341,281 @@ public machine consume_prefix(
     }
 }
 
+machine find_ooo_duplicate(
+    slot: @StreamSlot,
+    seq: u32,
+    payload_len: u64,
+    idx: u64
+) -> bool8
+    requires idx <= MAX_OOO_SLOTS
+    terminates by MAX_OOO_SLOTS - idx
+{
+    let hit: bool8 = match idx < MAX_OOO_SLOTS {
+        true -> slot.ooo_meta[idx].active && slot.ooo_meta[idx].seq == seq && slot.ooo_meta[idx].length >= payload_len,
+        false -> false
+    };
+    transition {
+        idx >= MAX_OOO_SLOTS -> false,
+        hit -> true,
+        _ -> find_ooo_duplicate(slot, seq, payload_len, idx + 1)
+    }
+}
+
+machine find_free_ooo_slot(
+    slot: @StreamSlot,
+    idx: u64
+) -> u64
+    requires idx <= MAX_OOO_SLOTS
+    ensures result <= MAX_OOO_SLOTS
+    terminates by MAX_OOO_SLOTS - idx
+{
+    let is_free: bool8 = match idx < MAX_OOO_SLOTS {
+        true -> !slot.ooo_meta[idx].active,
+        false -> false
+    };
+    transition {
+        idx >= MAX_OOO_SLOTS -> MAX_OOO_SLOTS,
+        is_free -> idx,
+        _ -> find_free_ooo_slot(slot, idx + 1)
+    }
+}
+
+machine find_ready_ooo_slot(
+    slot: @StreamSlot,
+    idx: u64
+) -> u64
+    requires idx <= MAX_OOO_SLOTS
+    ensures result <= MAX_OOO_SLOTS
+    terminates by MAX_OOO_SLOTS - idx
+{
+    let is_ready: bool8 = match idx < MAX_OOO_SLOTS {
+        true ->
+            match slot.ooo_meta[idx].active {
+                true -> {
+                    let d: u32 = slot.ooo_meta[idx].seq -% slot.next_seq;
+                    d == 0u32 || d >= 0x80000000u32
+                },
+                false -> false
+            },
+        false -> false
+    };
+    transition {
+        idx >= MAX_OOO_SLOTS -> MAX_OOO_SLOTS,
+        is_ready -> idx,
+        _ -> find_ready_ooo_slot(slot, idx + 1)
+    }
+}
+
+// Drain every buffered out-of-order segment whose sequence range now touches
+// or overlaps `slot.next_seq` into `slot.bytes`, reclaiming `ooo_used = 0`
+// as soon as the OOO queue empties.
+machine drain_ooo_contiguous(
+    slot: @mutable StreamSlot,
+    initial_appended: u64
+) -> OooDrainOutcome
+    requires slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+    requires initial_appended > 0 && slot.used >= initial_appended && slot.segments >= 1
+    ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+    ensures !result.overflowed || (slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+    ensures result.overflowed || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+{
+    drain_step(slot, initial_appended, 0, MAX_OOO_SLOTS)
+
+    machine drain_step(
+        slot: @mutable StreamSlot,
+        acc_appended: u64,
+        acc_reordered: u64,
+        fuel: u64
+    ) -> OooDrainOutcome
+        requires slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires acc_appended > 0 && slot.used >= acc_appended && slot.segments >= 1
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures !result.overflowed || (slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.overflowed || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        terminates by fuel
+    {
+        transition {
+            fuel == 0 || slot.ooo_count == 0 -> OooDrainOutcome {
+                    overflowed: false,
+                    appended: acc_appended,
+                    reordered: acc_reordered
+                },
+            _ -> try_pop_ready(slot, acc_appended, acc_reordered, fuel)
+        }
+    }
+
+    machine try_pop_ready(
+        slot: @mutable StreamSlot,
+        acc_appended: u64,
+        acc_reordered: u64,
+        fuel: u64
+    ) -> OooDrainOutcome
+        requires fuel > 0 && slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires acc_appended > 0 && slot.used >= acc_appended && slot.segments >= 1
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures !result.overflowed || (slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.overflowed || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        terminates by fuel
+    {
+        let ready_idx: u64 = find_ready_ooo_slot(slot, 0);
+        transition ready_idx >= MAX_OOO_SLOTS {
+            true -> OooDrainOutcome {
+                    overflowed: false,
+                    appended: acc_appended,
+                    reordered: acc_reordered
+                },
+            false -> apply_ready_ooo(slot, ready_idx, acc_appended, acc_reordered, fuel)
+        }
+    }
+
+    machine apply_ready_ooo(
+        slot: @mutable StreamSlot,
+        ready_idx: u64,
+        acc_appended: u64,
+        acc_reordered: u64,
+        fuel: u64
+    ) -> OooDrainOutcome
+        requires fuel > 0 && ready_idx < MAX_OOO_SLOTS
+        requires slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires acc_appended > 0 && slot.used >= acc_appended && slot.segments >= 1
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures !result.overflowed || (slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.overflowed || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        terminates by fuel
+    {
+        let meta: OooMeta = slot.ooo_meta[ready_idx];
+        slot.ooo_meta[ready_idx] = OooMeta { .. };
+        slot.ooo_count = match slot.ooo_count > 0 {
+            true -> slot.ooo_count - 1,
+            false -> 0
+        };
+        let d: u32 = meta.seq -% slot.next_seq;
+        let skip: u64 = match d >= 0x80000000u32 {
+            true -> (0u32 -% d) as u64,
+            false -> 0
+        };
+        transition {
+            meta.offset > OOO_BYTE_CAPACITY -> finish_reclaim_and_continue(slot, acc_appended, acc_reordered, fuel),
+            meta.length > OOO_BYTE_CAPACITY - meta.offset || skip >= meta.length -> finish_reclaim_and_continue(slot, acc_appended, acc_reordered, fuel),
+            _ -> append_ooo_slice(slot, meta.offset, meta.length, skip, acc_appended, acc_reordered, fuel)
+        }
+    }
+
+    machine finish_reclaim_and_continue(
+        slot: @mutable StreamSlot,
+        acc_appended: u64,
+        acc_reordered: u64,
+        fuel: u64
+    ) -> OooDrainOutcome
+        requires fuel > 0 && slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires acc_appended > 0 && slot.used >= acc_appended && slot.segments >= 1
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures !result.overflowed || (slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.overflowed || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        terminates by fuel
+    {
+        slot.ooo_used = match slot.ooo_count == 0 {
+            true -> 0,
+            false -> slot.ooo_used
+        };
+        drain_step(slot, acc_appended, acc_reordered, fuel - 1)
+    }
+
+    machine append_ooo_slice(
+        slot: @mutable StreamSlot,
+        src_offset: u64,
+        seg_len: u64,
+        skip: u64,
+        acc_appended: u64,
+        acc_reordered: u64,
+        fuel: u64
+    ) -> OooDrainOutcome
+        requires fuel > 0
+        requires src_offset <= OOO_BYTE_CAPACITY && seg_len <= OOO_BYTE_CAPACITY - src_offset && skip < seg_len
+        requires slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires acc_appended > 0 && slot.used >= acc_appended && slot.segments >= 1
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures !result.overflowed || (slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.overflowed || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        terminates by fuel
+    {
+        let add_len: u64 = seg_len - skip;
+        let space: u64 = STREAM_CAPACITY - slot.used;
+        let next_expected: u32 = seq_advance(slot.next_seq, add_len);
+        transition add_len > space {
+            true -> drain_overflow_reset(slot, next_expected, acc_reordered),
+            false -> copy_and_continue(slot, src_offset + skip, add_len, next_expected, acc_appended, acc_reordered, fuel)
+        }
+    }
+
+    machine drain_overflow_reset(
+        slot: @mutable StreamSlot,
+        next_expected: u32,
+        acc_reordered: u64
+    ) -> OooDrainOutcome
+        ensures slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0 && result.overflowed
+    {
+        slot.used = 0;
+        slot.segments = 0;
+        slot.next_seq = next_expected;
+        clear_ooo(slot);
+        OooDrainOutcome { overflowed: true, appended: 0, reordered: acc_reordered }
+    }
+
+    machine copy_and_continue(
+        slot: @mutable StreamSlot,
+        src_start: u64,
+        add_len: u64,
+        next_expected: u32,
+        acc_appended: u64,
+        acc_reordered: u64,
+        fuel: u64
+    ) -> OooDrainOutcome
+        requires fuel > 0
+        requires src_start <= OOO_BYTE_CAPACITY && add_len > 0 && add_len <= OOO_BYTE_CAPACITY - src_start
+        requires slot.used <= STREAM_CAPACITY && add_len <= STREAM_CAPACITY - slot.used
+        requires slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires acc_appended > 0 && slot.used >= acc_appended && slot.segments >= 1
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures !result.overflowed || (slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.overflowed || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        terminates by fuel
+    {
+        let write_at: u64 = slot.used;
+        _ = |slice|::copy_bytes_range(@slot.ooo_bytes[..], @mutable slot.bytes[..], src_start, write_at, add_len);
+        slot.used = write_at + add_len;
+        slot.segments = match slot.segments < 0xffffffffffffffff {
+            true -> slot.segments + 1,
+            false -> slot.segments
+        };
+        slot.next_seq = next_expected;
+        slot.ooo_used = match slot.ooo_count == 0 {
+            true -> 0,
+            false -> slot.ooo_used
+        };
+        let next_appended: u64 = acc_appended + add_len;
+        let next_reordered: u64 = match acc_reordered < 0xffffffffffffffff {
+            true -> acc_reordered + 1,
+            false -> acc_reordered
+        };
+        drain_step(slot, next_appended, next_reordered, fuel - 1)
+    }
+}
+
 public machine append_segment(
     slot: @mutable StreamSlot,
     seq: u32,
     payload: @[u8],
     packet_number: u64
 ) -> AppendResult
-    requires slot.used <= STREAM_CAPACITY
-    ensures slot.used <= STREAM_CAPACITY
-    ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+    requires slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+    ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+    ensures result.status != APPEND_OK || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+    ensures result.status != APPEND_BUFFERED || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
     ensures result.status != APPEND_GAP_RESYNC
-        || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1)
+        || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1 && slot.ooo_count == 0 && slot.ooo_used == 0)
     ensures result.status != APPEND_DUPLICATE || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
-    ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+    ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
     ensures result.status != APPEND_EMPTY || (result.appended == 0 && slot.used == old(slot.used))
     reaches none
 {
@@ -285,12 +631,13 @@ public machine append_segment(
         payload: @[u8],
         packet_number: u64
     ) -> AppendResult
-        requires payload.length > 0 && slot.used <= STREAM_CAPACITY
-        ensures slot.used <= STREAM_CAPACITY
-        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status != APPEND_OK || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_BUFFERED
         ensures result.status != APPEND_GAP_RESYNC
         ensures result.status != APPEND_DUPLICATE
-        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
         ensures result.status != APPEND_EMPTY
     {
         slot.initialized = true;
@@ -308,20 +655,21 @@ public machine append_segment(
         payload: @[u8],
         packet_number: u64
     ) -> AppendResult
-        requires payload.length > 0 && slot.used <= STREAM_CAPACITY
-        ensures slot.used <= STREAM_CAPACITY
-        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status != APPEND_OK || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_BUFFERED || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
         ensures result.status != APPEND_GAP_RESYNC
-            || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1)
+            || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1 && slot.ooo_count == 0 && slot.ooo_used == 0)
         ensures result.status != APPEND_DUPLICATE || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
-        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
         ensures result.status != APPEND_EMPTY
     {
         let diff: u32 = seq -% slot.next_seq;
         transition {
             diff == 0u32 -> append_tail(slot, payload, 0, packet_number),
             diff >= 0x80000000u32 -> handle_behind(slot, diff, payload, packet_number),
-            _ -> handle_forward_gap(slot, seq, payload, packet_number)
+            _ -> handle_forward_ooo(slot, seq, payload, packet_number)
         }
     }
 
@@ -331,12 +679,14 @@ public machine append_segment(
         payload: @[u8],
         packet_number: u64
     ) -> AppendResult
-        requires payload.length > 0 && slot.used <= STREAM_CAPACITY && diff >= 0x80000000u32
-        ensures slot.used <= STREAM_CAPACITY
-        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires diff >= 0x80000000u32
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status != APPEND_OK || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_BUFFERED
         ensures result.status != APPEND_GAP_RESYNC
         ensures result.status != APPEND_DUPLICATE || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
-        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
         ensures result.status != APPEND_EMPTY
     {
         let behind: u64 = (0u32 -% diff) as u64;
@@ -352,12 +702,13 @@ public machine append_segment(
         skip: u64,
         packet_number: u64
     ) -> AppendResult
-        requires skip < payload.length && slot.used <= STREAM_CAPACITY
-        ensures slot.used <= STREAM_CAPACITY
-        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        requires skip < payload.length && slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status != APPEND_OK || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_BUFFERED
         ensures result.status != APPEND_GAP_RESYNC
         ensures result.status != APPEND_DUPLICATE
-        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
         ensures result.status != APPEND_EMPTY
     {
         let new_len: u64 = payload.length - skip;
@@ -366,11 +717,11 @@ public machine append_segment(
         slot.last_packet = packet_number;
         transition new_len > space {
             true -> overflow_reset(slot, next_expected, false),
-            false -> copy_tail(slot, payload, skip, new_len, next_expected)
+            false -> copy_tail_and_drain(slot, payload, skip, new_len, next_expected)
         }
     }
 
-    machine copy_tail(
+    machine copy_tail_and_drain(
         slot: @mutable StreamSlot,
         payload: @[u8],
         skip: u64,
@@ -378,13 +729,14 @@ public machine append_segment(
         next_expected: u32
     ) -> AppendResult
         requires skip < payload.length && new_len == payload.length - skip && slot.used <= STREAM_CAPACITY && new_len <= STREAM_CAPACITY - slot.used
-        ensures slot.used <= STREAM_CAPACITY
-        ensures result.status == APPEND_OK
-            && result.appended == new_len
-            && result.appended > 0
-            && result.appended <= payload.length
-            && slot.used >= result.appended
-            && slot.segments >= 1
+        requires slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status != APPEND_OK || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_BUFFERED
+        ensures result.status != APPEND_GAP_RESYNC
+        ensures result.status != APPEND_DUPLICATE
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.status != APPEND_EMPTY
     {
         let write_at: u64 = slot.used;
         _ = |slice|::copy_bytes_range(payload, @mutable slot.bytes[..], skip, write_at, new_len);
@@ -394,25 +746,124 @@ public machine append_segment(
             false -> slot.segments
         };
         slot.next_seq = next_expected;
-        AppendResult { status: APPEND_OK, appended: new_len, gap_discarded: false }
+        transition slot.ooo_count == 0 {
+            true -> AppendResult {
+                    status: APPEND_OK,
+                    appended: new_len,
+                    gap_discarded: false,
+                    reordered: 0
+                },
+            false -> finish_with_ooo_drain(slot, new_len)
+        }
     }
 
-    machine handle_forward_gap(
+    machine finish_with_ooo_drain(
+        slot: @mutable StreamSlot,
+        new_len: u64
+    ) -> AppendResult
+        requires slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        requires new_len > 0 && slot.used >= new_len && slot.segments >= 1
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status != APPEND_OK || (result.appended > 0 && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_BUFFERED
+        ensures result.status != APPEND_GAP_RESYNC
+        ensures result.status != APPEND_DUPLICATE
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.status != APPEND_EMPTY
+    {
+        let drained: OooDrainOutcome = drain_ooo_contiguous(slot, new_len);
+        transition drained.overflowed {
+            true -> AppendResult {
+                    status: APPEND_OVERFLOW,
+                    appended: 0,
+                    gap_discarded: false,
+                    reordered: drained.reordered
+                },
+            false -> AppendResult {
+                    status: APPEND_OK,
+                    appended: drained.appended,
+                    gap_discarded: false,
+                    reordered: drained.reordered
+                }
+        }
+    }
+
+    machine handle_forward_ooo(
+        slot: @mutable StreamSlot,
+        seq: u32,
+        payload: @[u8],
+        packet_number: u64
+    ) -> AppendResult
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status != APPEND_OK
+        ensures result.status != APPEND_BUFFERED || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
+        ensures result.status != APPEND_GAP_RESYNC
+            || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.status != APPEND_DUPLICATE || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
+        ensures result.status != APPEND_EMPTY
+    {
+        let is_dup: bool8 = find_ooo_duplicate(slot, seq, payload.length, 0);
+        let free_idx: u64 = find_free_ooo_slot(slot, 0);
+        transition {
+            is_dup -> AppendResult { status: APPEND_DUPLICATE, .. },
+            slot.ooo_count < MAX_OOO_SLOTS && free_idx < MAX_OOO_SLOTS && payload.length <= OOO_BYTE_CAPACITY - slot.ooo_used ->
+                store_ooo_segment(slot, free_idx, seq, payload, packet_number),
+            _ -> gap_resync_fallback(slot, seq, payload, packet_number)
+        }
+    }
+
+    machine store_ooo_segment(
+        slot: @mutable StreamSlot,
+        free_idx: u64,
+        seq: u32,
+        payload: @[u8],
+        packet_number: u64
+    ) -> AppendResult
+        requires free_idx < MAX_OOO_SLOTS && slot.ooo_count < MAX_OOO_SLOTS && slot.used <= STREAM_CAPACITY
+        requires slot.ooo_used <= OOO_BYTE_CAPACITY && payload.length > 0 && payload.length <= OOO_BYTE_CAPACITY - slot.ooo_used
+        ensures slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq)
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures result.status == APPEND_BUFFERED && result.appended == 0
+    {
+        let dst_off: u64 = slot.ooo_used;
+        _ = |slice|::copy_bytes_range(payload, @mutable slot.ooo_bytes[..], 0, dst_off, payload.length);
+        slot.ooo_meta[free_idx] = OooMeta {
+            active: true,
+            seq: seq,
+            offset: dst_off,
+            length: payload.length,
+            packet_number: packet_number
+        };
+        slot.ooo_used = dst_off + payload.length;
+        slot.ooo_count = slot.ooo_count + 1;
+        slot.last_packet = packet_number;
+        AppendResult {
+            status: APPEND_BUFFERED,
+            appended: 0,
+            gap_discarded: false,
+            reordered: 0
+        }
+    }
+
+    machine gap_resync_fallback(
         slot: @mutable StreamSlot,
         seq: u32,
         payload: @[u8],
         packet_number: u64
     ) -> AppendResult
         requires payload.length > 0 && slot.used <= STREAM_CAPACITY
-        ensures slot.used <= STREAM_CAPACITY
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_count == 0 && slot.ooo_used == 0
         ensures result.status != APPEND_OK
+        ensures result.status != APPEND_BUFFERED
         ensures result.status != APPEND_GAP_RESYNC
-            || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1)
+            || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1 && slot.ooo_count == 0 && slot.ooo_used == 0)
         ensures result.status != APPEND_DUPLICATE
-        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0)
         ensures result.status != APPEND_EMPTY
     {
-        let had_buffered: bool8 = slot.used > 0;
+        let had_buffered: bool8 = slot.used > 0 || slot.ooo_count > 0;
         slot.last_packet = packet_number;
         let next_expected: u32 = seq_advance(seq, payload.length);
         transition payload.length > STREAM_CAPACITY {
@@ -429,17 +880,19 @@ public machine append_segment(
         gap_discarded: bool8
     ) -> AppendResult
         requires payload.length > 0 && payload.length <= STREAM_CAPACITY && (status_code == APPEND_OK || status_code == APPEND_GAP_RESYNC)
-        ensures slot.used == payload.length && slot.used <= STREAM_CAPACITY && slot.segments == 1
+        ensures slot.used == payload.length && slot.used <= STREAM_CAPACITY && slot.segments == 1 && slot.ooo_count == 0 && slot.ooo_used == 0
         ensures result.status == status_code && result.appended == payload.length && result.appended > 0 && result.appended <= payload.length
     {
         _ = |slice|::copy_bytes_range(payload, @mutable slot.bytes[..], 0, 0, payload.length);
         slot.used = payload.length;
         slot.segments = 1;
         slot.next_seq = next_expected;
+        clear_ooo(slot);
         AppendResult {
             status: status_code,
             appended: payload.length,
-            gap_discarded: gap_discarded
+            gap_discarded: gap_discarded,
+            reordered: 0
         }
     }
 
@@ -448,15 +901,17 @@ public machine append_segment(
         next_expected: u32,
         gap_discarded: bool8
     ) -> AppendResult
-        ensures slot.used == 0 && slot.segments == 0 && result.status == APPEND_OVERFLOW && result.appended == 0
+        ensures slot.used == 0 && slot.segments == 0 && slot.ooo_count == 0 && slot.ooo_used == 0 && result.status == APPEND_OVERFLOW && result.appended == 0
     {
         slot.used = 0;
         slot.segments = 0;
         slot.next_seq = next_expected;
+        clear_ooo(slot);
         AppendResult {
             status: APPEND_OVERFLOW,
             appended: 0,
-            gap_discarded: gap_discarded
+            gap_discarded: gap_discarded,
+            reordered: 0
         }
     }
 }
@@ -469,16 +924,20 @@ public machine ingest_segment(
     packet_number: u64
 ) -> AppendResult
     requires slot_index < STREAM_SLOTS
-    ensures table.gaps >= old(table.gaps) && table.overflows >= old(table.overflows) && table.duplicates >= old(table.duplicates)
+    ensures table.gaps >= old(table.gaps)
+        && table.overflows >= old(table.overflows)
+        && table.duplicates >= old(table.duplicates)
+        && table.reordered >= old(table.reordered)
     reaches none
 {
     let old_gaps: u64 = table.gaps;
     let old_overflows: u64 = table.overflows;
     let old_duplicates: u64 = table.duplicates;
-    let res: AppendResult = match table.slots[slot_index].used <= STREAM_CAPACITY {
+    let old_reordered: u64 = table.reordered;
+    let res: AppendResult = match table.slots[slot_index].used <= STREAM_CAPACITY && table.slots[slot_index].ooo_used <= OOO_BYTE_CAPACITY && table.slots[slot_index].ooo_count <= MAX_OOO_SLOTS {
         true -> append_segment(@mutable table.slots[slot_index], seq, payload, packet_number),
         false -> {
-            clear_slot(@mutable table.slots[slot_index]);
+            reset_stream(@mutable table.slots[slot_index]);
             append_segment(@mutable table.slots[slot_index], seq, payload, packet_number)
         }
     };
@@ -494,5 +953,190 @@ public machine ingest_segment(
         true -> old_duplicates + 1,
         false -> old_duplicates
     };
+    table.reordered = match res.reordered <= 0xffffffffffffffff - old_reordered {
+        true -> old_reordered + res.reordered,
+        false -> 0xffffffffffffffff
+    };
     res
+}
+
+// Flush the earliest pending out-of-order segment (plus any buffered segments
+// contiguous with it) after an unrecovered packet loss at FIN/RST/EOF.
+// Strictly decreases `slot.ooo_count` on every `flushed` call and preserves
+// all bounded stream and monotonic counter invariants.
+public machine flush_next_ooo(
+    table: @mutable StreamTable,
+    slot_index: u64
+) -> FlushResult
+    requires slot_index < STREAM_SLOTS
+    ensures table.gaps >= old(table.gaps) && table.overflows >= old(table.overflows) && table.reordered >= old(table.reordered)
+    reaches none
+{
+    let active: bool8 = table.slots[slot_index].active;
+    transition {
+        !active || table.slots[slot_index].ooo_count == 0 -> FlushResult { .. },
+        table.slots[slot_index].used > STREAM_CAPACITY || table.slots[slot_index].ooo_used > OOO_BYTE_CAPACITY || table.slots[slot_index].ooo_count > MAX_OOO_SLOTS ->
+            clear_and_stop(table, slot_index),
+        _ -> pop_earliest_ooo(table, slot_index)
+    }
+
+    machine clear_and_stop(
+        table: @mutable StreamTable,
+        slot_index: u64
+    ) -> FlushResult
+        requires slot_index < STREAM_SLOTS
+        ensures table.gaps == old(table.gaps) && table.overflows == old(table.overflows) && table.reordered == old(table.reordered)
+    {
+        clear_ooo(@mutable table.slots[slot_index]);
+        FlushResult { .. }
+    }
+
+    machine find_earliest_ooo(
+        slot: @StreamSlot,
+        idx: u64,
+        best_idx: u64,
+        best_dist: u32
+    ) -> u64
+        requires idx <= MAX_OOO_SLOTS && best_idx <= MAX_OOO_SLOTS
+        ensures result <= MAX_OOO_SLOTS
+        terminates by MAX_OOO_SLOTS - idx
+    {
+        transition idx >= MAX_OOO_SLOTS {
+            true -> best_idx,
+            false -> check_earliest(slot, idx, best_idx, best_dist)
+        }
+    }
+
+    machine check_earliest(
+        slot: @StreamSlot,
+        idx: u64,
+        best_idx: u64,
+        best_dist: u32
+    ) -> u64
+        requires idx < MAX_OOO_SLOTS && best_idx <= MAX_OOO_SLOTS
+        ensures result <= MAX_OOO_SLOTS
+        terminates by MAX_OOO_SLOTS - idx
+    {
+        let act: bool8 = slot.ooo_meta[idx].active;
+        let dist: u32 = slot.ooo_meta[idx].seq -% slot.next_seq;
+        let better: bool8 = act && (best_idx >= MAX_OOO_SLOTS || dist < best_dist);
+        transition better {
+            true -> find_earliest_ooo(slot, idx + 1, idx, dist),
+            false -> find_earliest_ooo(slot, idx + 1, best_idx, best_dist)
+        }
+    }
+
+    machine pop_earliest_ooo(
+        table: @mutable StreamTable,
+        slot_index: u64
+    ) -> FlushResult
+        requires slot_index < STREAM_SLOTS
+        requires table.slots[slot_index].used <= STREAM_CAPACITY && table.slots[slot_index].ooo_used <= OOO_BYTE_CAPACITY
+        requires table.slots[slot_index].ooo_count > 0 && table.slots[slot_index].ooo_count <= MAX_OOO_SLOTS
+        ensures table.gaps >= old(table.gaps) && table.overflows >= old(table.overflows) && table.reordered >= old(table.reordered)
+    {
+        let best_idx: u64 = find_earliest_ooo(@table.slots[slot_index], 0, MAX_OOO_SLOTS, 0xffffffffu32);
+        transition best_idx >= MAX_OOO_SLOTS {
+            true -> clear_and_stop(table, slot_index),
+            false -> promote_earliest(table, slot_index, best_idx)
+        }
+    }
+
+    machine promote_earliest(
+        table: @mutable StreamTable,
+        slot_index: u64,
+        best_idx: u64
+    ) -> FlushResult
+        requires slot_index < STREAM_SLOTS && best_idx < MAX_OOO_SLOTS
+        requires table.slots[slot_index].used <= STREAM_CAPACITY && table.slots[slot_index].ooo_used <= OOO_BYTE_CAPACITY
+        requires table.slots[slot_index].ooo_count > 0 && table.slots[slot_index].ooo_count <= MAX_OOO_SLOTS
+        ensures table.gaps >= old(table.gaps) && table.overflows >= old(table.overflows) && table.reordered >= old(table.reordered)
+    {
+        let old_gaps: u64 = table.gaps;
+        let old_overflows: u64 = table.overflows;
+        let old_reordered: u64 = table.reordered;
+        let had_buffered: bool8 = table.slots[slot_index].used > 0;
+        let meta: OooMeta = table.slots[slot_index].ooo_meta[best_idx];
+        table.slots[slot_index].ooo_meta[best_idx] = OooMeta { .. };
+        table.slots[slot_index].ooo_count = table.slots[slot_index].ooo_count - 1;
+        transition {
+            meta.length == 0 || meta.offset > OOO_BYTE_CAPACITY -> skip_invalid_promoted(table, slot_index),
+            meta.length > OOO_BYTE_CAPACITY - meta.offset || meta.length > STREAM_CAPACITY -> skip_invalid_promoted(table, slot_index),
+            _ -> copy_promoted(table, slot_index, meta, had_buffered, old_gaps, old_overflows, old_reordered)
+        }
+    }
+
+    machine skip_invalid_promoted(
+        table: @mutable StreamTable,
+        slot_index: u64
+    ) -> FlushResult
+        requires slot_index < STREAM_SLOTS
+        ensures table.gaps == old(table.gaps) && table.overflows == old(table.overflows) && table.reordered == old(table.reordered)
+    {
+        match table.slots[slot_index].ooo_count == 0 {
+            true -> {
+                table.slots[slot_index].ooo_used = 0;
+            },
+            false -> {}
+        };
+        FlushResult { .. }
+    }
+
+    machine promote_slot_and_drain(
+        slot: @mutable StreamSlot,
+        meta: OooMeta
+    ) -> OooDrainOutcome
+        requires meta.length > 0 && meta.offset <= OOO_BYTE_CAPACITY && meta.length <= OOO_BYTE_CAPACITY - meta.offset && meta.length <= STREAM_CAPACITY
+        requires slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+        ensures slot.used <= STREAM_CAPACITY && slot.ooo_used <= OOO_BYTE_CAPACITY && slot.ooo_count <= MAX_OOO_SLOTS
+    {
+        _ = |slice|::copy_bytes_range(@slot.ooo_bytes[..], @mutable slot.bytes[..], meta.offset, 0, meta.length);
+        slot.used = meta.length;
+        slot.segments = 1;
+        slot.next_seq = seq_advance(meta.seq, meta.length);
+        slot.last_packet = meta.packet_number;
+        slot.ooo_used = match slot.ooo_count == 0 {
+            true -> 0,
+            false -> slot.ooo_used
+        };
+        drain_ooo_contiguous(slot, meta.length)
+    }
+
+    machine copy_promoted(
+        table: @mutable StreamTable,
+        slot_index: u64,
+        meta: OooMeta,
+        had_buffered: bool8,
+        old_gaps: u64,
+        old_overflows: u64,
+        old_reordered: u64
+    ) -> FlushResult
+        requires slot_index < STREAM_SLOTS && meta.length > 0 && meta.offset <= OOO_BYTE_CAPACITY
+        requires meta.length <= OOO_BYTE_CAPACITY - meta.offset && meta.length <= STREAM_CAPACITY
+        requires table.slots[slot_index].ooo_used <= OOO_BYTE_CAPACITY && table.slots[slot_index].ooo_count <= MAX_OOO_SLOTS
+        requires table.gaps == old_gaps && table.overflows == old_overflows && table.reordered == old_reordered
+        ensures table.gaps >= old_gaps && table.overflows >= old_overflows && table.reordered >= old_reordered
+    {
+        let drained: OooDrainOutcome = promote_slot_and_drain(@mutable table.slots[slot_index], meta);
+        table.gaps = match had_buffered && old_gaps < 0xffffffffffffffff {
+            true -> old_gaps + 1,
+            false -> old_gaps
+        };
+        table.overflows = match drained.overflowed && old_overflows < 0xffffffffffffffff {
+            true -> old_overflows + 1,
+            false -> old_overflows
+        };
+        table.reordered = match drained.reordered <= 0xffffffffffffffff - old_reordered {
+            true -> old_reordered + drained.reordered,
+            false -> 0xffffffffffffffff
+        };
+        FlushResult {
+            flushed: !drained.overflowed,
+            packet_number: meta.packet_number,
+            appended: drained.appended,
+            reordered: drained.reordered,
+            overflowed: drained.overflowed,
+            gap_discarded: had_buffered
+        }
+    }
 }

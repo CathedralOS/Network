@@ -560,6 +560,168 @@ def verify_reassembly(inspect_bin: str, tshark_bin: str, work_dir: str, set_stac
     assert by_pkt[pg_rec_pkt]["query"] == "SELECT 202" and "reassembled" not in by_pkt[pg_rec_pkt], by_pkt[pg_rec_pkt]
 
     print(f"OK: verified multi-packet TCP stream reassembly across gRPC/H2, PostgreSQL, MySQL, SMB2, and SSH-2 ({len(frames)} segments, 10 reassembled messages, overlap/dup/gap/overflow) against TShark")
+    verify_out_of_order(inspect_bin, tshark_bin, work_dir, set_stack)
+
+
+def verify_out_of_order(inspect_bin: str, tshark_bin: str, work_dir: str, set_stack) -> None:
+    c_ip = bytes([10, 30, 0, 1])
+    s_ip = bytes([10, 30, 0, 2])
+    frames: list[bytes] = []
+
+    def add_seg(src: bytes, dst: bytes, sp: int, dp: int, seq: int, ack: int, data: bytes, flags: int = 0x18) -> int:
+        frames.append(eth_ipv4_tcp_flags(src, dst, sp, dp, seq, ack, flags, data))
+        return len(frames)
+
+    # 1. PostgreSQL: SYN-seeded 3-way reverse arrival (seg 3, dup seg 3, seg 2, seg 1 arrives LAST!) + OOO Query.
+    pg_kv = b"user\x00carol\x00database\x00ledger\x00\x00"
+    pg_startup = struct.pack("!II", 8 + len(pg_kv), 196608) + pg_kv
+    q_body = b"SELECT 4242\x00"
+    pg_query = b"Q" + struct.pack("!I", 4 + len(q_body)) + q_body
+    # SYN with ISN=1000 -> seeds next_seq=1001 so seg 1 can arrive last!
+    add_seg(c_ip, s_ip, 43001, 5432, 1000, 0, b"", flags=0x02)
+    add_seg(c_ip, s_ip, 43001, 5432, 1001 + 20, 1, pg_startup[20:])
+    # Duplicate OOO retransmission of seg 3 (must not consume an extra OOO slot or corrupt bytes):
+    add_seg(c_ip, s_ip, 43001, 5432, 1001 + 20, 1, pg_startup[20:])
+    add_seg(c_ip, s_ip, 43001, 5432, 1001 + 8, 1, pg_startup[8:20])
+    pg_startup_pkt = add_seg(c_ip, s_ip, 43001, 5432, 1001, 1, pg_startup[:8])
+    q_base = 1001 + len(pg_startup)
+    add_seg(c_ip, s_ip, 43001, 5432, q_base + 7, 1, pg_query[7:])
+    pg_query_pkt = add_seg(c_ip, s_ip, 43001, 5432, q_base, 1, pg_query[:7])
+
+    # 2. gRPC / HTTP/2: 4-way scrambled arrival [seg0 (preface), seg3, seg2, seg1] -> hole closes at seg1.
+    pb_body = b"\x08\x96\x01\x12\x02hi\x1d\x78\x56\x34\x12"
+    grpc_lpm = struct.pack("!BI", 0, len(pb_body)) + pb_body
+    h2_payload = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + build_h2_frame(4, 0, 0, b"") + build_h2_frame(0, 1, 1, grpc_lpm)
+    add_seg(c_ip, s_ip, 43002, 50051, 1, 1, h2_payload[:24])
+    add_seg(c_ip, s_ip, 43002, 50051, 1 + 48, 1, h2_payload[48:])
+    add_seg(c_ip, s_ip, 43002, 50051, 1 + 36, 1, h2_payload[36:48])
+    grpc_ooo_pkt = add_seg(c_ip, s_ip, 43002, 50051, 1 + 24, 1, h2_payload[24:36])
+
+    # 3. MySQL: Server greeting split into 3 segments [seg0, seg2, seg1] with 4-byte overlap on hole-filler.
+    my_greet_body = b"\x0a" + b"8.0.36\x00" + struct.pack("<I", 99) + b"12345678\x00" + struct.pack("<HBH", 0xF7FF, 33, 2) + bytes(13) + b"abcdefghijkl\x00"
+    my_greet = struct.pack("<I", len(my_greet_body))[:3] + b"\x00" + my_greet_body
+    add_seg(s_ip, c_ip, 3306, 43003, 1, 1, my_greet[:14])
+    add_seg(s_ip, c_ip, 3306, 43003, 1 + 28, 1, my_greet[28:])
+    # Hole-filler overlaps 4 bytes with buffered seg2 (28..32):
+    my_ooo_pkt = add_seg(s_ip, c_ip, 3306, 43003, 1 + 14, 1, my_greet[14:32])
+
+    # 4. SMB2: Negotiate split into 3 segments [seg0, seg2, seg1] across 64-byte NetBIOS boundary.
+    smb2_hdr = bytearray(64)
+    smb2_hdr[0:4] = b"\xfeSMB"
+    struct.pack_into("<H", smb2_hdr, 4, 64)
+    struct.pack_into("<H", smb2_hdr, 12, 0)
+    struct.pack_into("<H", smb2_hdr, 14, 1)
+    struct.pack_into("<I", smb2_hdr, 16, 0)
+    struct.pack_into("<Q", smb2_hdr, 24, 77)
+    struct.pack_into("<I", smb2_hdr, 36, 23)
+    struct.pack_into("<Q", smb2_hdr, 40, 0x11223344)
+    smb2_neg_body = struct.pack("<HHHHI16sQHH", 36, 1, 1, 0, 0, bytes(16), 0, 0x0311, 0)[:38]
+    smb2_full = bytes(smb2_hdr) + smb2_neg_body
+    smb2_wire = struct.pack("!I", len(smb2_full)) + smb2_full
+    add_seg(c_ip, s_ip, 43004, 445, 1, 1, smb2_wire[:24])
+    add_seg(c_ip, s_ip, 43004, 445, 1 + 64, 1, smb2_wire[64:])
+    smb2_ooo_pkt = add_seg(c_ip, s_ip, 43004, 445, 1 + 24, 1, smb2_wire[24:64])
+
+    # 5. SSH-2: Banner + out-of-order KEXINIT [seg0, seg2, seg1].
+    ssh_banner = b"SSH-2.0-OpenSSH_9.6\r\n"
+    add_seg(c_ip, s_ip, 43005, 22, 1, 1, ssh_banner)
+    add_seg(s_ip, c_ip, 22, 43005, 1, 1 + len(ssh_banner), ssh_banner)
+    ssh_kex = build_ssh_kexinit()
+    s_kex_seq = 1 + len(ssh_banner)
+    add_seg(s_ip, c_ip, 22, 43005, s_kex_seq, 1 + len(ssh_banner), ssh_kex[:20])
+    add_seg(s_ip, c_ip, 22, 43005, s_kex_seq + 55, 1 + len(ssh_banner), ssh_kex[55:])
+    ssh_ooo_pkt = add_seg(s_ip, c_ip, 22, 43005, s_kex_seq + 20, 1 + len(ssh_banner), ssh_kex[20:55])
+
+    # 6. Adversarial: 9 disjoint OOO segments saturate MAX_OOO_SLOTS=8 -> fail-safe gap resync recovers PostgreSQL query.
+    q_sat_body = b"SELECT 808\x00"
+    q_sat_msg = b"Q" + struct.pack("!I", 4 + len(q_sat_body)) + q_sat_body
+    add_seg(c_ip, s_ip, 43006, 5432, 1, 1, q_sat_msg[:4])
+    for idx in range(8):
+        add_seg(c_ip, s_ip, 43006, 5432, 100 + idx * 20, 1, b"XXXX")
+    pg_sat_pkt = add_seg(c_ip, s_ip, 43006, 5432, 400, 1, q_sat_msg)
+
+    # 7. Adversarial: unrecovered gap followed by 2 contiguous post-gap segments flushed cleanly on TCP FIN.
+    q_fin_body = b"SELECT 909\x00"
+    q_fin_msg = b"Q" + struct.pack("!I", 4 + len(q_fin_body)) + q_fin_body
+    add_seg(c_ip, s_ip, 43007, 5432, 1, 1, q_fin_msg[:4])
+    pg_fin_first_pkt = add_seg(c_ip, s_ip, 43007, 5432, 500, 1, q_fin_msg[:7])
+    add_seg(c_ip, s_ip, 43007, 5432, 507, 1, q_fin_msg[7:], flags=0x19)  # PSH+ACK+FIN
+
+    pcap_path = os.path.join(work_dir, "services_ooo.pcap")
+    write_pcap(pcap_path, frames)
+
+    proc = subprocess.run(
+        [inspect_bin, pcap_path, "--services"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+        preexec_fn=set_stack,
+    )
+    rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    by_pkt = {r["packet"]: r for r in rows if "packet" in r}
+    summary = next(r for r in rows if r.get("type") == "services_summary")
+
+    assert summary["packets"] == len(frames), summary
+    assert summary["postgres"] == 4, summary
+    assert summary["grpc"] == 1, summary
+    assert summary["mysql"] == 1, summary
+    assert summary["smb2"] == 1, summary
+    assert summary["ssh"] == 3, summary
+    assert summary["stream_reordered"] == 9, summary
+    assert summary["stream_duplicates"] == 1, summary
+    assert summary["stream_gaps"] == 2, summary
+    assert summary["stream_overflows"] == 0, summary
+
+    ts = run_tshark(
+        tshark_bin,
+        pcap_path,
+        [
+            "pgsql.query",
+            "http2.streamid",
+            "mysql.version",
+            "smb2.cmd",
+            "smb2.msg_id",
+            "smb2.tid",
+            "ssh.kex_algorithms",
+            "ssh.server_host_key_algorithms",
+        ],
+        ["-o", "tcp.reassemble_out_of_order:TRUE", "-d", "tcp.port==50051,http2"],
+    )
+
+    # 1. PostgreSQL OOO (SYN-seeded 3-way reverse + OOO query)
+    rp_s = by_pkt[pg_startup_pkt]
+    assert rp_s["kind"] == "startup" and rp_s.get("reassembled") is True and rp_s["user"] == "carol" and rp_s["database"] == "ledger", rp_s
+    rp_q = by_pkt[pg_query_pkt]
+    assert rp_q["kind"] == "tagged" and rp_q.get("reassembled") is True and rp_q["query"] == ts[pg_query_pkt][0] == "SELECT 4242", (rp_q, ts[pg_query_pkt])
+
+    # 2. gRPC / HTTP/2 4-way scrambled OOO
+    rg = by_pkt[grpc_ooo_pkt]
+    assert rg["type"] == "grpc" and rg.get("reassembled") is True and rg["stream_id"] == 1 and [f["field"] for f in rg["fields"]] == [1, 2, 3], rg
+    assert "1" in ts[grpc_ooo_pkt][1].split(","), (rg, ts[grpc_ooo_pkt])
+
+    # 3. MySQL OOO + overlap
+    rm = by_pkt[my_ooo_pkt]
+    assert rm["kind"] == "greeting" and rm.get("reassembled") is True and rm["server_version"] == ts[my_ooo_pkt][2] == "8.0.36" and rm["connection_id"] == 99, (rm, ts[my_ooo_pkt])
+
+    # 4. SMB2 OOO across 64B boundary
+    rsmb = by_pkt[smb2_ooo_pkt]
+    assert rsmb["type"] == "smb2" and rsmb.get("reassembled") is True and rsmb["session_id"] == 0x11223344, rsmb
+    assert str(rsmb["command"]) == ts[smb2_ooo_pkt][3] == "0", (rsmb, ts[smb2_ooo_pkt])
+    assert str(rsmb["message_id"]) == ts[smb2_ooo_pkt][4] == "77", (rsmb, ts[smb2_ooo_pkt])
+    assert int(ts[smb2_ooo_pkt][5], 0) == rsmb["tree_id"] == 23, (rsmb, ts[smb2_ooo_pkt])
+
+    # 5. SSH-2 OOO KEXINIT
+    rsh = by_pkt[ssh_ooo_pkt]
+    assert rsh["type"] == "ssh_kexinit" and rsh.get("reassembled") is True, rsh
+    assert rsh["kex_algorithms"] == ts[ssh_ooo_pkt][6] == "curve25519-sha256", (rsh, ts[ssh_ooo_pkt])
+    assert rsh["host_key_algorithms"] == ts[ssh_ooo_pkt][7] == "ssh-ed25519", (rsh, ts[ssh_ooo_pkt])
+
+    # 6 & 7. Saturation gap resync + FIN unrecovered-gap OOO flush
+    assert by_pkt[pg_sat_pkt]["query"] == "SELECT 808", by_pkt[pg_sat_pkt]
+    assert by_pkt[pg_fin_first_pkt]["query"] == "SELECT 909" and by_pkt[pg_fin_first_pkt].get("reassembled") is True, by_pkt[pg_fin_first_pkt]
+
+    print(f"OK: verified out-of-order TCP segment buffering across gRPC/H2, PostgreSQL, MySQL, SMB2, and SSH-2 ({len(frames)} segments, 9 reordered merges, SYN-seeded reverse/overlap/dup/saturation/FIN-flush) against TShark")
 
 
 if __name__ == "__main__":
