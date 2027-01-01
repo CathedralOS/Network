@@ -7,8 +7,10 @@ use expansion.omg;
 use input.omg;
 use output.omg as out;
 use views/capture.omg;
+use views/decrypt/tls_apps.omg;
 use views/decrypt/tls_large.omg;
 use views/full.omg;
+use views/messages.omg as exports;
 use views/objects.omg;
 use {network_conversations}/observe.omg as flows;
 use {network_packet}/inspect.omg as packet;
@@ -16,7 +18,9 @@ use {network_pcap}/fields.omg;
 use {network_pcap}/record.omg as rec;
 use {network_pcapng}/blocks.omg;
 use {network_pcapng}/secrets.omg;
+use {network_streams}/decode.omg as app_proto;
 use {network_tcp_observe}/export.omg as raw;
+use {network_tcp_observe}/provenance.omg as trace;
 use {network_tls_records}/hello.omg;
 use {network_tls_records}/keylog.omg;
 use {network_tls_records}/protection.omg;
@@ -45,6 +49,9 @@ public data OutputMode [copy] {
     # 3 case RawB;
     # 4 case Inner(# 1 protocol: u8);
     # 5 case Objects(# 1 protocol_mode: u8, # 2 selection: u64, # 3 decoded: bool8);
+    # 6 case Messages(# 1 protocol: u8, # 2 selection: |exports|::Selection);
+    # 7 case Grpc;
+    # 8 case Doh(# 1 protocol_mode: u8);
 }
 
 data Work {
@@ -565,7 +572,7 @@ machine decrypt_and_emit(
     first: u64,
     mode: OutputMode
 ) -> i32
-    reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput
+    reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput
 {
     let client_status: u8 = |raw|::status(@work.client_raw);
     let server_status: u8 = |raw|::status(@work.server_raw);
@@ -587,7 +594,7 @@ machine run_tls_session(
     mode: OutputMode
 ) -> i32
     requires client_len <= MAX_PLAIN_BYTES && server_len <= MAX_PLAIN_BYTES
-    reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput
+    reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput
 {
     // 1. Extract ClientHello (client_random)
     let client_hs_len: u64 = collect_cleartext_handshake(@work.client_buf[..client_len], @mutable work.hs_buf, 0, 0);
@@ -767,7 +774,7 @@ machine decrypt_tls13_session(
     mode: OutputMode
 ) -> i32
     requires client_len <= MAX_PLAIN_BYTES && server_len <= MAX_PLAIN_BYTES
-    reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput
+    reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput
 {
     let result: i32 = match work.table.count > |keylog|::MAX_ENTRIES {
         true -> 4,
@@ -1222,7 +1229,7 @@ machine decrypt_tls12_session(
     mode: OutputMode
 ) -> i32
     requires client_len <= MAX_PLAIN_BYTES && server_len <= MAX_PLAIN_BYTES
-    reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput
+    reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput
 {
     transition work.table.count > |keylog|::MAX_ENTRIES {
         true -> 4,
@@ -1242,7 +1249,7 @@ machine decrypt_tls12_session(
         mode: OutputMode
     ) -> i32
         requires client_len <= MAX_PLAIN_BYTES && server_len <= MAX_PLAIN_BYTES && work.table.count <= |keylog|::MAX_ENTRIES
-        reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput
+        reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput
     {
         let hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientRandom, @client_random[..]);
         transition !hit.found || hit.entry_index >= |keylog|::MAX_ENTRIES || hit.secret_length != 48 {
@@ -1265,7 +1272,7 @@ machine decrypt_tls12_session(
         mode: OutputMode
     ) -> i32
         requires client_len <= MAX_PLAIN_BYTES && server_len <= MAX_PLAIN_BYTES && entry_index < |keylog|::MAX_ENTRIES
-        reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput
+        reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput
     {
         let klen: u64 = info.key_length;
         let ivlen: u64 = info.iv_length;
@@ -1617,7 +1624,7 @@ machine finish_output(
     mode: OutputMode
 ) -> i32
     requires client_res.plain_bytes <= MAX_PLAIN_BYTES && server_res.plain_bytes <= MAX_PLAIN_BYTES
-    reaches |expansion|::Decompression + |io|::StandardOutput
+    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput
 {
     let result: i32 = match mode {
         OutputMode::RawA ->
@@ -1631,7 +1638,40 @@ machine finish_output(
                 false -> 6
             },
         OutputMode::Inner { protocol } ->
-            |full|::emit_decrypted(@work.plain_a[..client_res.plain_bytes], @work.plain_b[..server_res.plain_bytes], first, protocol, @mutable work.line),
+            match protocol == |app_proto|::DNS {
+                true -> |tls_apps|::emit_dot(@work.plain_a[..client_res.plain_bytes], @work.plain_b[..server_res.plain_bytes], first, @mutable work.line),
+                false ->
+                    |full|::emit_decrypted(
+                        @work.plain_a[..client_res.plain_bytes],
+                        @work.plain_b[..server_res.plain_bytes],
+                        first,
+                        protocol,
+                        @mutable work.line
+                    )
+            },
+        OutputMode::Messages { protocol, selection } -> {
+            mutable empty_a: |trace|::Index;
+            mutable empty_b: |trace|::Index;
+            |exports|::project(
+                protocol,
+                @work.plain_a[..client_res.plain_bytes],
+                @work.plain_b[..server_res.plain_bytes],
+                @empty_a,
+                @empty_b,
+                first,
+                selection,
+                @mutable work.line
+            )
+        },
+        OutputMode::Grpc -> |tls_apps|::emit_grpc(@work.plain_a[..client_res.plain_bytes], @work.plain_b[..server_res.plain_bytes], first, @mutable work.line),
+        OutputMode::Doh { protocol_mode } -> {
+            let prefer_h2: bool8 = match {
+                protocol_mode == OBJECTS_HTTP2 -> true,
+                protocol_mode == OBJECTS_HTTP1 -> false,
+                _ -> alpn == |protection|::ALPN_H2
+            };
+            |tls_apps|::emit_doh(@work.plain_a[..client_res.plain_bytes], @work.plain_b[..server_res.plain_bytes], first, prefer_h2, @mutable work.line)
+        },
         OutputMode::Objects { protocol_mode, selection, decoded } -> {
             let is_http2: bool8 = match {
                 protocol_mode == OBJECTS_HTTP2 -> true,
