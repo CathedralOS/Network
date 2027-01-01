@@ -68,6 +68,12 @@ data DtlsConn [copy] {
     s_hs: Dtls13EpochKeys;
     c_app: Dtls13EpochKeys;
     s_app: Dtls13EpochKeys;
+    has_client_rx_cid: bool8;
+    client_rx_cid_len: u64;
+    client_rx_cid: [u8; 32];
+    has_server_rx_cid: bool8;
+    server_rx_cid_len: u64;
+    server_rx_cid: [u8; 32];
 }
 
 data DtlsSummary [copy] {
@@ -78,6 +84,7 @@ data DtlsSummary [copy] {
     client_records: u64;
     server_records: u64;
     early_records: u64;
+    cid_records: u64;
     client_bytes: u64;
     server_bytes: u64;
 }
@@ -621,6 +628,79 @@ machine handle_packet(
         }
     }
 
+    machine find_conn_by_cid(
+        work: @DtlsWork,
+        from_client: bool8,
+        payload_start: u64,
+        payload_stop: u64
+    ) -> u64
+        requires payload_start < payload_stop && payload_stop <= |input|::CAPACITY
+        ensures result <= MAX_CONNS
+        reaches none
+    {
+        let b0: u8 = work.window.bytes[payload_start];
+        let is_dtls12_cid: bool8 = b0 == |protection|::DTLS_CONTENT_TYPE_CID;
+        let is_dtls13_cid: bool8 = (b0 & 0xf0u8) == 0x30u8;
+        transition {
+            is_dtls12_cid && payload_stop - payload_start > 11 -> search_cid(work, from_client, payload_start + 11, payload_stop, 0),
+            is_dtls13_cid && payload_stop - payload_start > 1 -> search_cid(work, from_client, payload_start + 1, payload_stop, 0),
+            _ -> MAX_CONNS
+        }
+
+        machine search_cid(
+            work: @DtlsWork,
+            from_client: bool8,
+            cid_start: u64,
+            payload_stop: u64,
+            idx: u64
+        ) -> u64
+            requires cid_start <= payload_stop && payload_stop <= |input|::CAPACITY && idx <= MAX_CONNS
+            ensures result <= MAX_CONNS
+            terminates by MAX_CONNS - idx
+            reaches none
+        {
+            transition idx >= MAX_CONNS {
+                true -> MAX_CONNS,
+                false -> check_cid_slot(work, from_client, cid_start, payload_stop, idx)
+            }
+        }
+
+        machine check_cid_slot(
+            work: @DtlsWork,
+            from_client: bool8,
+            cid_start: u64,
+            payload_stop: u64,
+            idx: u64
+        ) -> u64
+            requires cid_start <= payload_stop && payload_stop <= |input|::CAPACITY && idx < MAX_CONNS
+            ensures result <= MAX_CONNS
+            terminates by MAX_CONNS - idx
+            reaches none
+        {
+            let active: bool8 = work.conns[idx].active;
+            let has_cid: bool8 = match from_client {
+                true -> work.conns[idx].has_server_rx_cid,
+                false -> work.conns[idx].has_client_rx_cid
+            };
+            let clen: u64 = match from_client {
+                true -> work.conns[idx].server_rx_cid_len,
+                false -> work.conns[idx].client_rx_cid_len
+            };
+            let matched: bool8 = match active && has_cid && clen >= 1 && clen <= |protection|::MAX_DTLS_CID_LEN && clen <= payload_stop - cid_start {
+                true ->
+                    match from_client {
+                        true -> |slice|::bytes_equal(@work.window.bytes[cid_start..cid_start + clen], @work.conns[idx].server_rx_cid[..clen]),
+                        false -> |slice|::bytes_equal(@work.window.bytes[cid_start..cid_start + clen], @work.conns[idx].client_rx_cid[..clen])
+                    },
+                false -> false
+            };
+            transition matched {
+                true -> idx,
+                false -> search_cid(work, from_client, cid_start, payload_stop, idx + 1)
+            }
+        }
+    }
+
     machine process_dtls_flow(
         work: @mutable DtlsWork,
         flow_first: u64,
@@ -630,10 +710,14 @@ machine handle_packet(
         payload_start: u64,
         payload_stop: u64
     ) -> i32
-        requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+        requires payload_start < payload_stop && payload_stop <= |input|::CAPACITY
         reaches |decryption|::Decryption + |io|::StandardOutput
     {
-        let conn_idx: u64 = find_or_alloc_conn(work, flow_first);
+        let cid_conn: u64 = find_conn_by_cid(work, from_client, payload_start, payload_stop);
+        let conn_idx: u64 = match cid_conn < MAX_CONNS {
+            true -> cid_conn,
+            false -> find_or_alloc_conn(work, flow_first)
+        };
         transition conn_idx >= MAX_CONNS {
             true -> 4,
             false -> process_records_loop(work, conn_idx, from_client, mode, packet_number, payload_start, payload_stop, MAX_RECORDS_PER_DGRAM)
@@ -855,6 +939,7 @@ machine process_records_loop(
         let b0: u8 = work.window.bytes[offset];
         let step: RecordStep = match {
             b0 >= 20u8 && b0 <= 23u8 -> handle_plaintext_or_dtls12(work, conn_idx, from_client, mode, packet_number, offset, stop),
+            b0 == |protection|::DTLS_CONTENT_TYPE_CID -> handle_dtls12_cid_record(work, conn_idx, from_client, mode, packet_number, offset, stop),
             (b0 & 0xe0u8) == 0x20u8 -> handle_dtls13_unified(work, conn_idx, from_client, mode, packet_number, offset, stop),
             _ -> RecordStep { code: 18, next_offset: stop }
         };
@@ -905,6 +990,14 @@ machine handle_plaintext_or_dtls12(
                     hi.msg_type == 1u8 -> {
                         work.conns[conn_idx].client_random = hi.random;
                         work.conns[conn_idx].have_client_random = true;
+                        match hi.has_cid && hi.cid_len >= 1 && hi.cid_len <= |protection|::MAX_DTLS_CID_LEN {
+                            true -> {
+                                work.conns[conn_idx].has_client_rx_cid = true;
+                                work.conns[conn_idx].client_rx_cid_len = hi.cid_len;
+                                work.conns[conn_idx].client_rx_cid = hi.cid;
+                            },
+                            false -> {}
+                        };
                         _ = try_derive_conn_keys(work, conn_idx);
                         0
                     },
@@ -922,6 +1015,14 @@ machine handle_plaintext_or_dtls12(
                                 work.conns[conn_idx].info = info;
                                 work.conns[conn_idx].resumed = hi.resumed;
                                 work.conns[conn_idx].have_cipher = true;
+                                match hi.has_cid && hi.cid_len >= 1 && hi.cid_len <= |protection|::MAX_DTLS_CID_LEN {
+                                    true -> {
+                                        work.conns[conn_idx].has_server_rx_cid = true;
+                                        work.conns[conn_idx].server_rx_cid_len = hi.cid_len;
+                                        work.conns[conn_idx].server_rx_cid = hi.cid;
+                                    },
+                                    false -> {}
+                                };
                                 work.summary.last_version = ver;
                                 work.summary.last_suite = hi.cipher_suite;
                                 work.summary.resumed = work.summary.resumed || hi.resumed;
@@ -1014,6 +1115,7 @@ machine handle_plaintext_or_dtls12(
             @tag,
             @mutable work.dec_buf[..ct_len]
         );
+        mutable empty_cid: [u8; 32];
         let code: i32 = match open_status != |decryption|::OPEN_OK {
             true -> 19,
             false ->
@@ -1027,8 +1129,177 @@ machine handle_plaintext_or_dtls12(
                     dr.epoch as u64,
                     dr.sequence_number,
                     dr.content_type,
-                    ct_len
+                    ct_len,
+                    0,
+                    @empty_cid
                 )
+        };
+        RecordStep { code: code, next_offset: next_offset }
+    }
+}
+
+// RFC 9146 §4 & §5.3: Decrypt DTLS 1.2 tls12_cid(25) encrypted records using the
+// negotiated per-direction Connection ID and DTLSInnerPlaintext unpadding.
+machine handle_dtls12_cid_record(
+    work: @mutable DtlsWork,
+    conn_idx: u64,
+    from_client: bool8,
+    mode: u8,
+    packet_number: u64,
+    offset: u64,
+    stop: u64
+) -> RecordStep
+    requires conn_idx < MAX_CONNS && offset < stop && stop <= |input|::CAPACITY
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let has_cid: bool8 = match from_client {
+        true -> work.conns[conn_idx].has_server_rx_cid,
+        false -> work.conns[conn_idx].has_client_rx_cid
+    };
+    let expected_len: u64 = match from_client {
+        true -> work.conns[conn_idx].server_rx_cid_len,
+        false -> work.conns[conn_idx].client_rx_cid_len
+    };
+    transition !has_cid || expected_len < 1 || expected_len > |protection|::MAX_DTLS_CID_LEN {
+        true -> RecordStep { code: 18, next_offset: stop },
+        false -> parse_and_decrypt_cid12(work, conn_idx, from_client, mode, packet_number, offset, stop, expected_len)
+    }
+
+    machine parse_and_decrypt_cid12(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        offset: u64,
+        stop: u64,
+        expected_len: u64
+    ) -> RecordStep
+        requires conn_idx < MAX_CONNS && offset < stop && stop <= |input|::CAPACITY && expected_len >= 1 && expected_len <= |protection|::MAX_DTLS_CID_LEN
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let rec: |protection|::Dtls12CidRecord = |protection|::dtls12_cid_record_info(@work.window.bytes[offset..stop], expected_len);
+        let expected_cid: [u8; 32] = match from_client {
+            true -> work.conns[conn_idx].server_rx_cid,
+            false -> work.conns[conn_idx].client_rx_cid
+        };
+        let cid_match: bool8 = rec.valid && |slice|::bytes_equal(@rec.cid[..expected_len], @expected_cid[..expected_len]);
+        let derived: bool8 = try_derive_conn_keys(work, conn_idx);
+        let info: |protection|::CipherInfo = work.conns[conn_idx].info;
+        let exp_iv: u64 = info.explicit_iv_length;
+        let klen: u64 = info.key_length;
+        transition {
+            !rec.valid || rec.total_length == 0 || rec.total_length > stop - offset -> RecordStep { code: 18, next_offset: stop },
+            !cid_match || !work.conns[conn_idx].have_cipher || info.tls13 || !derived -> RecordStep { code: 19, next_offset: offset + rec.total_length },
+            exp_iv > 8 || klen < 16 || klen > 32 || rec.payload_length < exp_iv + 17 -> RecordStep { code: 18, next_offset: offset + rec.total_length },
+            offset + rec.header_length + rec.payload_length > |input|::CAPACITY -> RecordStep { code: 18, next_offset: offset + rec.total_length },
+            _ ->
+                open_dtls12_cid_aead(
+                    work,
+                    conn_idx,
+                    from_client,
+                    mode,
+                    packet_number,
+                    offset,
+                    rec,
+                    info,
+                    klen,
+                    exp_iv,
+                    rec.payload_length - exp_iv - 16,
+                    offset + rec.total_length
+                )
+        }
+    }
+
+    machine open_dtls12_cid_aead(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        offset: u64,
+        rec: |protection|::Dtls12CidRecord,
+        info: |protection|::CipherInfo,
+        klen: u64,
+        exp_iv: u64,
+        ct_len: u64,
+        next_offset: u64
+    ) -> RecordStep
+        requires conn_idx < MAX_CONNS
+            && offset <= |input|::CAPACITY
+            && klen >= 16
+            && klen <= 32
+            && exp_iv <= 8
+            && rec.cid_length >= 1
+            && rec.cid_length <= |protection|::MAX_DTLS_CID_LEN
+            && rec.header_length <= 45
+            && rec.sequence_number <= 0xffffffffffffu64
+            && ct_len >= 1
+            && ct_len <= 18432
+            && offset + rec.header_length + exp_iv + ct_len + 16 <= |input|::CAPACITY
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let payload_start: u64 = offset + rec.header_length;
+        let ct_start: u64 = payload_start + exp_iv;
+        let tag_start: u64 = ct_start + ct_len;
+        let epoch_seq: u64 = |protection|::dtls12_epoch_seq(rec.epoch, rec.sequence_number);
+        let key: [u8; 32] = match from_client {
+            true -> work.conns[conn_idx].tls12_keys.client_key,
+            false -> work.conns[conn_idx].tls12_keys.server_key
+        };
+        let iv: [u8; 12] = match from_client {
+            true -> work.conns[conn_idx].tls12_keys.client_iv,
+            false -> work.conns[conn_idx].tls12_keys.server_iv
+        };
+        let nonce: [u8; 12] = match exp_iv == 8 {
+            true -> |protection|::tls12_gcm_nonce(@iv, @work.window.bytes[payload_start..ct_start]),
+            false -> |protection|::xor_nonce(@iv, epoch_seq)
+        };
+        mutable aad_buf: [u8; 64];
+        let aad_len: u64 = |protection|::dtls12_cid_aad(
+            rec.version,
+            rec.epoch,
+            rec.sequence_number,
+            @rec.cid[..rec.cid_length],
+            ct_len as u16,
+            @mutable aad_buf
+        );
+        mutable tag: [u8; 16];
+        _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable tag[..], tag_start, 0, 16);
+        let open_status: i32 = |decryption|::Engine::aead_open(
+            info.aead,
+            @key[..klen],
+            @nonce,
+            @aad_buf[..aad_len],
+            @work.window.bytes[ct_start..tag_start],
+            @tag,
+            @mutable work.dec_buf[..ct_len]
+        );
+        let code: i32 = match open_status != |decryption|::OPEN_OK {
+            true -> 19,
+            false -> {
+                let inner: |protection|::InnerPlaintext = |protection|::tls13_unpad(@work.dec_buf[..ct_len]);
+                match !inner.valid {
+                    true -> 19,
+                    false -> {
+                        work.summary.cid_records = work.summary.cid_records +| 1;
+                        commit_decrypted_record(
+                            work,
+                            conn_idx,
+                            from_client,
+                            mode,
+                            packet_number,
+                            rec.version,
+                            rec.epoch as u64,
+                            rec.sequence_number,
+                            inner.content_type,
+                            inner.length,
+                            rec.cid_length,
+                            @rec.cid
+                        )
+                    }
+                }
+            }
         };
         RecordStep { code: code, next_offset: next_offset }
     }
@@ -1046,9 +1317,26 @@ machine handle_dtls13_unified(
     requires conn_idx < MAX_CONNS && offset < stop && stop <= |input|::CAPACITY
     reaches |decryption|::Decryption + |io|::StandardOutput
 {
-    let uh: |protection|::Dtls13UnifiedHeader = |protection|::dtls13_unified_header_info(@work.window.bytes[offset..stop]);
+    let raw_cid_len: u64 = match from_client {
+        true ->
+            match work.conns[conn_idx].has_server_rx_cid {
+                true -> work.conns[conn_idx].server_rx_cid_len,
+                false -> 0
+            },
+        false ->
+            match work.conns[conn_idx].has_client_rx_cid {
+                true -> work.conns[conn_idx].client_rx_cid_len,
+                false -> 0
+            }
+    };
+    let expected_cid_len: u64 = match raw_cid_len <= |protection|::MAX_DTLS_CID_LEN {
+        true -> raw_cid_len,
+        false -> 0
+    };
+    let uh: |protection|::Dtls13UnifiedHeader = |protection|::dtls13_unified_header_info_cid(@work.window.bytes[offset..stop], expected_cid_len);
     transition {
-        !uh.valid || uh.total_length == 0 || uh.total_length > stop - offset -> RecordStep { code: 18, next_offset: stop },
+        !uh.valid || uh.total_length == 0 || uh.total_length > stop - offset || offset + 1 + uh.cid_length > |input|::CAPACITY ->
+            RecordStep { code: 18, next_offset: stop },
         _ -> open_dtls13_unified(work, conn_idx, from_client, mode, packet_number, offset, uh)
     }
 
@@ -1064,9 +1352,12 @@ machine handle_dtls13_unified(
         requires conn_idx < MAX_CONNS
             && offset <= |input|::CAPACITY
             && uh.valid
+            && uh.cid_length <= |protection|::MAX_DTLS_CID_LEN
+            && offset + 1 + uh.cid_length <= |input|::CAPACITY
+            && uh.sn_offset == 1 + uh.cid_length
             && (uh.sn_length == 1 || uh.sn_length == 2)
-            && uh.header_length >= 2
-            && uh.header_length <= 5
+            && uh.header_length >= uh.sn_offset + uh.sn_length
+            && uh.header_length <= 37
             && uh.ciphertext_offset == uh.header_length
             && uh.ciphertext_length >= 16
             && uh.ciphertext_length <= 18432
@@ -1075,6 +1366,16 @@ machine handle_dtls13_unified(
         reaches |decryption|::Decryption + |io|::StandardOutput
     {
         let next_offset: u64 = offset + uh.total_length;
+        let expected_cid: [u8; 32] = match from_client {
+            true -> work.conns[conn_idx].server_rx_cid,
+            false -> work.conns[conn_idx].client_rx_cid
+        };
+        let cid_start: u64 = offset + 1;
+        let cid_end: u64 = cid_start + uh.cid_length;
+        let cid_ok: bool8 = match uh.has_cid {
+            false -> true,
+            true -> uh.cid_length >= 1 && |slice|::bytes_equal(@work.window.bytes[cid_start..cid_end], @expected_cid[..uh.cid_length])
+        };
         let derived: bool8 = try_derive_conn_keys(work, conn_idx);
         let info: |protection|::CipherInfo = work.conns[conn_idx].info;
         let klen: u64 = info.key_length;
@@ -1095,6 +1396,7 @@ machine handle_dtls13_unified(
             false -> base_ek.ready
         };
         transition {
+            !cid_ok -> RecordStep { code: 19, next_offset: next_offset },
             !work.conns[conn_idx].have_cipher || !info.tls13 || !derived -> RecordStep { code: 19, next_offset: next_offset },
             klen < 16 || klen > 32 || !ratchet_ok || !active_ek.ready -> RecordStep { code: 19, next_offset: next_offset },
             uh.ciphertext_length < 17 -> RecordStep { code: 18, next_offset: next_offset },
@@ -1121,9 +1423,11 @@ machine handle_dtls13_unified(
             && offset <= |input|::CAPACITY
             && klen >= 16
             && klen <= 32
+            && uh.cid_length <= |protection|::MAX_DTLS_CID_LEN
+            && uh.sn_offset == 1 + uh.cid_length
             && (uh.sn_length == 1 || uh.sn_length == 2)
-            && uh.header_length >= 2
-            && uh.header_length <= 5
+            && uh.header_length >= uh.sn_offset + uh.sn_length
+            && uh.header_length <= 37
             && uh.ciphertext_offset == uh.header_length
             && uh.ciphertext_length >= 17
             && uh.ciphertext_length <= 18432
@@ -1137,18 +1441,19 @@ machine handle_dtls13_unified(
         _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable sample[..], ct_start, 0, 16);
         mutable mask: [u8; 5];
         let mask_ok: bool8 = |decryption|::Engine::hp_mask(info.aead, @ek_in.sn_key[..klen], @sample, @mutable mask);
-        // Copy header into AAD buffer and unmask 1-byte or 2-byte sequence number.
-        mutable aad: [u8; 5];
+        // Copy unified header (including optional CID bytes) into AAD buffer and unmask 1B/2B sequence number.
+        mutable aad: [u8; 40];
         _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable aad[..], offset, 0, uh.header_length);
-        let sn0: u8 = aad[1] ^ mask[0];
-        aad[1] = sn0;
+        let sn_off: u64 = uh.sn_offset;
+        let sn0: u8 = aad[sn_off] ^ mask[0];
+        aad[sn_off] = sn0;
         let sn1: u8 = match uh.sn_length == 2 {
-            true -> aad[2] ^ mask[1],
+            true -> aad[sn_off + 1] ^ mask[1],
             false -> 0u8
         };
         match uh.sn_length == 2 {
             true -> {
-                aad[2] = sn1;
+                aad[sn_off + 1] = sn1;
             },
             false -> {}
         };
@@ -1173,6 +1478,13 @@ machine handle_dtls13_unified(
                     @tag,
                     @mutable work.dec_buf[..ct_payload_len]
                 )
+        };
+        mutable rec_cid: [u8; 32];
+        match uh.has_cid && uh.cid_length > 0 {
+            true -> {
+                _ = |slice|::copy_bytes_range(@aad[..], @mutable rec_cid[..], 1, 0, uh.cid_length);
+            },
+            false -> {}
         };
         let code: i32 = match open_status != |decryption|::OPEN_OK {
             true -> 19,
@@ -1207,6 +1519,27 @@ machine handle_dtls13_unified(
                                 work.conns[conn_idx].s_app = ek_updated;
                             }
                         };
+                        // RFC 9147 §9: Extract server's requested Connection ID from decrypted Epoch 2 EncryptedExtensions.
+                        match is_hs && !from_client && inner.content_type == 22u8 {
+                            true -> {
+                                let ee_cid: |protection|::DtlsCidInfo = |protection|::dtls_ee_cid_info(@work.dec_buf[..inner.length]);
+                                match ee_cid.has_cid && ee_cid.cid_len >= 1 && ee_cid.cid_len <= |protection|::MAX_DTLS_CID_LEN {
+                                    true -> {
+                                        work.conns[conn_idx].has_server_rx_cid = true;
+                                        work.conns[conn_idx].server_rx_cid_len = ee_cid.cid_len;
+                                        work.conns[conn_idx].server_rx_cid = ee_cid.cid;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        match uh.has_cid {
+                            true -> {
+                                work.summary.cid_records = work.summary.cid_records +| 1;
+                            },
+                            false -> {}
+                        };
                         commit_decrypted_record(
                             work,
                             conn_idx,
@@ -1217,7 +1550,9 @@ machine handle_dtls13_unified(
                             ek_updated.epoch_num,
                             seq48,
                             inner.content_type,
-                            inner.length
+                            inner.length,
+                            uh.cid_length,
+                            @rec_cid
                         )
                     }
                 }
@@ -1237,9 +1572,11 @@ machine commit_decrypted_record(
     epoch: u64,
     sequence: u64,
     content_type: u8,
-    plain_len: u64
+    plain_len: u64,
+    cid_len: u64,
+    cid: @[u8; 32]
 ) -> i32
-    requires conn_idx < MAX_CONNS && plain_len <= 18432
+    requires conn_idx < MAX_CONNS && plain_len <= 18432 && cid_len <= |protection|::MAX_DTLS_CID_LEN
     reaches |io|::StandardOutput
 {
     match from_client {
@@ -1276,12 +1613,57 @@ machine commit_decrypted_record(
     };
     let emit_ok: bool8 = match mode == MODE_RECORDS {
         false -> true,
-        true -> emit_dtls_row(@mutable work.line, packet_number, work.conns[conn_idx].id, from_client, dtls_version, epoch, sequence, content_type, plain_len)
+        true ->
+            emit_dtls_row(
+                @mutable work.line,
+                packet_number,
+                work.conns[conn_idx].id,
+                from_client,
+                dtls_version,
+                epoch,
+                sequence,
+                content_type,
+                plain_len,
+                cid_len,
+                cid
+            )
     };
     transition {
         overflow -> 4,
         !emit_ok -> 6,
         _ -> 0
+    }
+}
+
+machine append_hex(
+    line: @mutable |out|::Line,
+    bytes: @[u8],
+    idx: u64
+)
+    requires idx <= bytes.length
+    terminates by bytes.length - idx
+    reaches none
+{
+    transition idx < bytes.length {
+        true -> emit_one_hex(line, bytes, idx),
+        false -> {}
+    }
+
+    machine emit_one_hex(
+        line: @mutable |out|::Line,
+        bytes: @[u8],
+        idx: u64
+    )
+        requires idx < bytes.length
+        terminates by bytes.length - idx
+        reaches none
+    {
+        let b: u8 = bytes[idx];
+        mutable pair: [u8; 2];
+        pair[0] = |out|::hex_digit((b >> 4) & 0x0fu8);
+        pair[1] = |out|::hex_digit(b & 0x0fu8);
+        |out|::text(line, @pair[..]);
+        append_hex(line, bytes, idx + 1)
     }
 }
 
@@ -1294,8 +1676,11 @@ machine emit_dtls_row(
     epoch: u64,
     sequence: u64,
     content_type: u8,
-    plain_len: u64
+    plain_len: u64,
+    cid_len: u64,
+    cid: @[u8; 32]
 ) -> bool8
+    requires cid_len <= |protection|::MAX_DTLS_CID_LEN
     reaches |io|::StandardOutput
 {
     |out|::begin(line, "dtls_decrypted");
@@ -1310,6 +1695,14 @@ machine emit_dtls_row(
     |out|::attribute(line, "sequence", sequence);
     |out|::attribute(line, "content_type", content_type as u64);
     |out|::attribute(line, "plaintext_length", plain_len);
+    match cid_len > 0 {
+        true -> {
+            |out|::text(line, ",\"cid\":\"");
+            append_hex(line, @cid[..cid_len], 0);
+            |out|::text(line, "\"");
+        },
+        false -> {}
+    };
     |out|::text(line, "}\n");
     |out|::write_line(line)
 }
@@ -1343,6 +1736,7 @@ machine emit_final(
             |out|::attribute(line, "client_records", work.summary.client_records);
             |out|::attribute(line, "server_records", work.summary.server_records);
             |out|::attribute(line, "early_records", work.summary.early_records);
+            |out|::attribute(line, "cid_records", work.summary.cid_records);
             |out|::attribute(line, "client_bytes", work.summary.client_bytes);
             |out|::attribute(line, "server_bytes", work.summary.server_bytes);
             match work.summary.resumed {

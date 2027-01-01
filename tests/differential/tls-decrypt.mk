@@ -166,6 +166,51 @@ check:
 	  tshark_dtls13_sh=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y "dtls.handshake.type==2 and dtls.handshake.ciphersuite==$$suite_hex and dtls.handshake.extension.type==43 and dtls.handshake.extension.type==41" -T fields -e frame.number); \
 	  test "$$tshark_dtls13_sh" = "2"; \
 	done; \
+	for pair in \
+	    dtls12_cid_aes128:65277:49199:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 \
+	    dtls12_cid_chacha:65277:52392:TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256; do \
+	  IFS=: read -r name ver suite cname <<<"$$pair"; \
+	  $(EDITCAP) --inject-secrets tls,"$$dir/$$name.keys" "$$dir/$$name.pcap" "$$dir/$$name.dsb.pcapng"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb) >"$$dir/$$name.jsonl"; \
+	  jq -es "any(.[]; .kind==\"dtls_decrypted\" and .from==\"a\" and .cid==\"5152535455565758\") and any(.[]; .kind==\"dtls_decrypted\" and .from==\"b\" and .cid==\"c1c2c3c4c5c6c7c8\") and (last | .kind==\"dtls_decrypted_summary\" and .connections==1 and .dtls_version==$$ver and .cipher_suite==$$suite and .cipher==\"$$cname\" and .client_records==2 and .server_records==2 and .cid_records==4 and .status==\"ok\")" "$$dir/$$name.jsonl"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-a) >"$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-a) | cmp - "$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-b) >"$$dir/$$name.b"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-b) | cmp - "$$dir/$$name.b"; \
+	  grep -Fq "DTLS12-CID-PRE-MIGRATION" "$$dir/$$name.a"; \
+	  grep -Fq "DTLS12-CID-POST-NAT-MIGRATION" "$$dir/$$name.a"; \
+	  grep -Fq "SRV-DTLS12-CID-PRE-MIGRATION" "$$dir/$$name.b"; \
+	  grep -Fq "SRV-DTLS12-CID-POST-NAT-MIGRATION" "$$dir/$$name.b"; \
+	  tshark_cid_exts=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'dtls.handshake.extension.type==54' -T fields -e frame.number | wc -l); \
+	  test "$$tshark_cid_exts" = "2"; \
+	  tshark_cids=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'dtls.record.connection_id' -T fields -e dtls.record.connection_id | tr -d ':' | paste -sd, -); \
+	  test "$$tshark_cids" = "5152535455565758,c1c2c3c4c5c6c7c8,5152535455565758,c1c2c3c4c5c6c7c8"; \
+	  if [ "$$name" = "dtls12_cid_aes128" ]; then \
+	    tshark_cid_app=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'dtls.record.connection_id' -T fields -e data.data | tr -d ':\n'); \
+	    python3 -c 'import sys; h=bytes.fromhex(sys.argv[1]); assert b"DTLS12-CID-PRE-MIGRATION" in h and b"SRV-DTLS12-CID-PRE-MIGRATION" in h and b"DTLS12-CID-POST-NAT-MIGRATION" in h and b"SRV-DTLS12-CID-POST-NAT-MIGRATION" in h, h' "$$tshark_cid_app"; \
+	  fi; \
+	done; \
+	for pair in \
+	    dtls13_cid_aes128:65276:4865:0x1301:TLS_AES_128_GCM_SHA256 \
+	    dtls13_cid_chacha:65276:4867:0x1303:TLS_CHACHA20_POLY1305_SHA256; do \
+	  IFS=: read -r name ver suite suite_hex cname <<<"$$pair"; \
+	  $(EDITCAP) --inject-secrets tls,"$$dir/$$name.keys" "$$dir/$$name.pcap" "$$dir/$$name.dsb.pcapng"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb) >"$$dir/$$name.jsonl"; \
+	  jq -es "any(.[]; .kind==\"dtls_decrypted\" and .epoch==2 and .content_type==22 and .cid==\"d1d2d3d4d5d6d7d8\") and any(.[]; .kind==\"dtls_decrypted\" and .epoch==3 and .from==\"a\" and .cid==\"6162636465666768\") and any(.[]; .kind==\"dtls_decrypted\" and .epoch==4 and .from==\"a\" and .cid==\"6162636465666768\") and (last | .kind==\"dtls_decrypted_summary\" and .connections==1 and .dtls_version==$$ver and .cipher_suite==$$suite and .cipher==\"$$cname\" and .client_records==3 and .server_records==3 and .cid_records==6 and .status==\"ok\")" "$$dir/$$name.jsonl"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-a) >"$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-a) | cmp - "$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-b) >"$$dir/$$name.b"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-b) | cmp - "$$dir/$$name.b"; \
+	  grep -Fq "DTLS13-CID-PRE-MIGRATION" "$$dir/$$name.a"; \
+	  grep -Fq "DTLS13-CID-POST-NAT-MIGRATION" "$$dir/$$name.a"; \
+	  grep -Fq "DTLS13-CID-EPOCH4-KEYUPDATE" "$$dir/$$name.a"; \
+	  grep -Fq "SRV-DTLS13-CID-PRE-MIGRATION" "$$dir/$$name.b"; \
+	  grep -Fq "SRV-DTLS13-CID-POST-NAT-MIGRATION" "$$dir/$$name.b"; \
+	  tshark_dtls13_ch_cid=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'dtls.handshake.type==1 and dtls.handshake.extension.type==54' -T fields -e frame.number); \
+	  test "$$tshark_dtls13_ch_cid" = "1"; \
+	  tshark_dtls13_sh_cid=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y "dtls.handshake.type==2 and dtls.handshake.ciphersuite==$$suite_hex and dtls.handshake.extension.type==43" -T fields -e frame.number); \
+	  test "$$tshark_dtls13_sh_cid" = "2"; \
+	done; \
 	reject() { local want="$$1"; shift; local status=0; "$$@" >"$$dir/out" 2>"$$dir/err" || status=$$?; test "$$status" = "$$want"; test ! -s "$$dir/out"; }; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13.keys"; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13.dsb.pcapng" --follow 1 --tls --dsb; \
@@ -190,6 +235,10 @@ check:
 	reject 19 timeout 10 $(DECODED) "$$dir/tampered_tls13_resume.pcap" --follow "$$conn2_first" --tls --keylog "$$dir/tls13_multi_resume.keys" --raw-a; \
 	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls12.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls12_aes128.keys" --raw-b; \
 	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls13.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls13_aes128.keys" --raw-a; \
+	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls12_cid_hdr.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls12_cid_aes128.keys" --raw-a; \
+	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls12_cid_ct.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls12_cid_aes128.keys" --raw-b; \
+	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls13_cid_hdr.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls13_cid_aes128.keys" --raw-b; \
+	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls13_cid_ct.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls13_cid_aes128.keys" --raw-b; \
 	reject 19 timeout 10 $(DECODED) "$$dir/dtls12_aes128.pcap" --decode dtls 4433 --decrypt --dsb --raw-a; \
 	reject 19 timeout 10 $(DECODED) "$$dir/dtls13_aes128.pcap" --decode dtls 4433 --decrypt --dsb --raw-a; \
 	reject 8 timeout 10 $(DECODED) "$$dir/dtls12_aes128.dsb.pcapng" --decode dtls 9999 --decrypt --dsb; \

@@ -991,6 +991,357 @@ def main():
         unified=True,
     )
 
+    # RFC 9146 DTLS 1.2 Connection IDs (tls12_cid=25) with bidirectional CIDs + NAT IP/port migration
+    generate_dtls12_cid_case(out_dir, "dtls12_cid_aes128", 0xC02F)
+    generate_dtls12_cid_case(out_dir, "dtls12_cid_chacha", 0xCCA8)
+    tamper_udp_dtls_cid(
+        os.path.join(out_dir, "dtls12_cid_aes128.pcap"),
+        os.path.join(out_dir, "tampered_dtls12_cid_hdr.pcap"),
+        dtls13=False,
+        tamper_cid=True,
+    )
+    tamper_udp_dtls_cid(
+        os.path.join(out_dir, "dtls12_cid_aes128.pcap"),
+        os.path.join(out_dir, "tampered_dtls12_cid_ct.pcap"),
+        dtls13=False,
+        tamper_cid=False,
+    )
+
+    # RFC 9147 DTLS 1.3 Connection IDs (C=1 unified headers + EncryptedExtensions ext 54 + NAT migration + KeyUpdate)
+    generate_dtls13_cid_case(out_dir, "dtls13_cid_aes128", 0x1301)
+    generate_dtls13_cid_case(out_dir, "dtls13_cid_chacha", 0x1303)
+    tamper_udp_dtls_cid(
+        os.path.join(out_dir, "dtls13_cid_aes128.pcap"),
+        os.path.join(out_dir, "tampered_dtls13_cid_hdr.pcap"),
+        dtls13=True,
+        tamper_cid=True,
+    )
+    tamper_udp_dtls_cid(
+        os.path.join(out_dir, "dtls13_cid_aes128.pcap"),
+        os.path.join(out_dir, "tampered_dtls13_cid_ct.pcap"),
+        dtls13=True,
+        tamper_cid=False,
+    )
+
+
+def generate_dtls12_cid_case(out_dir, name, suite_id):
+    """Build a genuine RFC 9146 DTLS 1.2 Connection ID (content_type 25) PCAP + NSS keylog
+    with bidirectional 8-byte CIDs (ext 54 in ClientHello and ServerHello), DTLSInnerPlaintext
+    padding, and client UDP IP+port NAT migration mid-session."""
+    import hashlib
+    import hmac as hmac_mod
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+
+    def prf_sha256(secret, label, seed, length):
+        full_seed = label + seed
+        a = hmac_mod.new(secret, full_seed, hashlib.sha256).digest()
+        out = bytearray()
+        while len(out) < length:
+            out.extend(hmac_mod.new(secret, a + full_seed, hashlib.sha256).digest())
+            a = hmac_mod.new(secret, a, hashlib.sha256).digest()
+        return bytes(out[:length])
+
+    cr = hashlib.sha256(f"{name}-client-random".encode()).digest()
+    sr = hashlib.sha256(f"{name}-server-random".encode()).digest()
+    ms = hashlib.sha384(f"{name}-master-secret".encode()).digest()
+    client_rx_cid = bytes.fromhex("c1c2c3c4c5c6c7c8")
+    server_rx_cid = bytes.fromhex("5152535455565758")
+
+    is_gcm = suite_id == 0xC02F
+    klen = 16 if is_gcm else 32
+    ivlen = 4 if is_gcm else 12
+    kb = prf_sha256(ms, b"key expansion", sr + cr, 2 * (klen + ivlen))
+    c_key = kb[0:klen]
+    s_key = kb[klen : 2 * klen]
+    c_iv = kb[2 * klen : 2 * klen + ivlen]
+    s_iv = kb[2 * klen + ivlen : 2 * klen + 2 * ivlen]
+
+    def seal_cid12(from_client, epoch, seq48, inner_ct, payload, pad_zeros=0):
+        cid = server_rx_cid if from_client else client_rx_cid
+        key = c_key if from_client else s_key
+        iv = c_iv if from_client else s_iv
+        inner_pt = payload + bytes([inner_ct]) + (b"\x00" * pad_zeros)
+        aad = (
+            (b"\xff" * 8)
+            + bytes([25, len(cid), 25])
+            + struct.pack("!HH", 0xFEFD, epoch)
+            + seq48.to_bytes(6, "big")
+            + cid
+            + struct.pack("!H", len(inner_pt))
+        )
+        epoch_seq_bytes = struct.pack("!H", epoch) + seq48.to_bytes(6, "big")
+        if is_gcm:
+            exp_iv = epoch_seq_bytes
+            nonce = iv + exp_iv
+            ct = AESGCM(key).encrypt(nonce, inner_pt, aad)
+            frag = exp_iv + ct
+        else:
+            seq64 = (epoch << 48) | seq48
+            nonce = bytes(a ^ b for a, b in zip(iv, struct.pack("!IQ", 0, seq64)))
+            frag = ChaCha20Poly1305(key).encrypt(nonce, inner_pt, aad)
+        return (
+            struct.pack("!BHH", 25, 0xFEFD, epoch)
+            + seq48.to_bytes(6, "big")
+            + cid
+            + struct.pack("!H", len(frag))
+            + frag
+        )
+
+    # Cleartext ClientHello with connection_id(54) = client_rx_cid
+    ch_exts = struct.pack("!HHB", 0x0036, 1 + len(client_rx_cid), len(client_rx_cid)) + client_rx_cid
+    ch_body = (
+        struct.pack("!H", 0xFEFD)
+        + cr
+        + b"\x00\x00"
+        + struct.pack("!HH", 2, suite_id)
+        + b"\x01\x00"
+        + struct.pack("!H", len(ch_exts))
+        + ch_exts
+    )
+    ch_hs = (
+        b"\x01"
+        + len(ch_body).to_bytes(3, "big")
+        + struct.pack("!H", 0)
+        + (0).to_bytes(3, "big")
+        + len(ch_body).to_bytes(3, "big")
+        + ch_body
+    )
+    ch_rec = struct.pack("!BHH", 22, 0xFEFD, 0) + (0).to_bytes(6, "big") + struct.pack("!H", len(ch_hs)) + ch_hs
+
+    # Cleartext ServerHello with connection_id(54) = server_rx_cid
+    sh_exts = struct.pack("!HHB", 0x0036, 1 + len(server_rx_cid), len(server_rx_cid)) + server_rx_cid
+    sh_body = (
+        struct.pack("!H", 0xFEFD)
+        + sr
+        + b"\x00"
+        + struct.pack("!HB", suite_id, 0)
+        + struct.pack("!H", len(sh_exts))
+        + sh_exts
+    )
+    sh_hs = (
+        b"\x02"
+        + len(sh_body).to_bytes(3, "big")
+        + struct.pack("!H", 0)
+        + (0).to_bytes(3, "big")
+        + len(sh_body).to_bytes(3, "big")
+        + sh_body
+    )
+    sh_rec = struct.pack("!BHH", 22, 0xFEFD, 0) + (0).to_bytes(6, "big") + struct.pack("!H", len(sh_hs)) + sh_hs
+
+    c_ccs = struct.pack("!BHH", 20, 0xFEFD, 0) + (1).to_bytes(6, "big") + struct.pack("!HB", 1, 1)
+    s_ccs = struct.pack("!BHH", 20, 0xFEFD, 0) + (1).to_bytes(6, "big") + struct.pack("!HB", 1, 1)
+
+    c_rec0 = seal_cid12(True, 1, 0, 23, b"DTLS12-CID-PRE-MIGRATION\n", pad_zeros=3)
+    s_rec0 = seal_cid12(False, 1, 0, 23, b"SRV-DTLS12-CID-PRE-MIGRATION\n", pad_zeros=1)
+    c_rec1 = seal_cid12(True, 1, 1, 23, b"DTLS12-CID-POST-NAT-MIGRATION\n", pad_zeros=0)
+    s_rec1 = seal_cid12(False, 1, 1, 23, b"SRV-DTLS12-CID-POST-NAT-MIGRATION\n", pad_zeros=2)
+
+    c_ip, c_port = "10.0.3.1", 54000
+    mig_ip, mig_port = "10.0.9.99", 59999
+    s_ip, s_port = "10.0.3.2", 4433
+    frames = [
+        make_udp_frame(c_ip, s_ip, c_port, s_port, ch_rec),
+        make_udp_frame(s_ip, c_ip, s_port, c_port, sh_rec),
+        make_udp_frame(c_ip, s_ip, c_port, s_port, c_ccs),
+        make_udp_frame(s_ip, c_ip, s_port, c_port, s_ccs),
+        make_udp_frame(c_ip, s_ip, c_port, s_port, c_rec0),
+        make_udp_frame(s_ip, c_ip, s_port, c_port, s_rec0),
+        make_udp_frame(mig_ip, s_ip, mig_port, s_port, c_rec1),
+        make_udp_frame(s_ip, mig_ip, s_port, mig_port, s_rec1),
+    ]
+    write_pcap(os.path.join(out_dir, f"{name}.pcap"), frames)
+    with open(os.path.join(out_dir, f"{name}.keys"), "w") as kf:
+        kf.write(f"CLIENT_RANDOM {cr.hex()} {ms.hex()}\n")
+
+
+def generate_dtls13_cid_case(out_dir, name, suite_id):
+    """Build a genuine RFC 9147 DTLS 1.3 Connection ID (C=1 unified headers) PCAP + NSS keylog
+    with ClientHello ext 54, decrypted Epoch 2 EncryptedExtensions ext 54, NAT IP/port migration,
+    1B/2B encrypted sequence numbers, L=0/L=1, and Epoch 4 KeyUpdate."""
+    import hashlib
+    import hmac as hmac_mod
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+
+    def expand_label(secret, label, length):
+        full_label = b"dtls13" + label
+        info = struct.pack("!HB", length, len(full_label)) + full_label + b"\x00" + b"\x01"
+        return hmac_mod.new(secret, info, hashlib.sha256).digest()[:length]
+
+    def derive_epoch(secret):
+        klen = 16 if suite_id == 0x1301 else 32
+        return (
+            expand_label(secret, b"key", klen),
+            expand_label(secret, b"iv", 12),
+            expand_label(secret, b"sn", klen),
+        )
+
+    def sn_mask(sn_key, sample):
+        if suite_id == 0x1301:
+            enc = Cipher(algorithms.AES(sn_key), modes.ECB()).encryptor()
+            return enc.update(sample) + enc.finalize()
+        enc = Cipher(algorithms.ChaCha20(sn_key, sample), mode=None).encryptor()
+        return enc.update(b"\x00" * 5)
+
+    def seal_unified_cid(secret, epoch_bits, seq48, inner_ct, inner_pt, cid, sn_len=1, with_len=True, pad_zeros=0):
+        key, iv, sn_key = derive_epoch(secret)
+        b0 = (
+            0x20
+            | (0x10 if len(cid) > 0 else 0x00)
+            | (0x08 if sn_len == 2 else 0x00)
+            | (0x04 if with_len else 0x00)
+            | (epoch_bits & 0x03)
+        )
+        raw_sn = struct.pack("!H", seq48 & 0xFFFF) if sn_len == 2 else struct.pack("!B", seq48 & 0xFF)
+        plaintext = inner_pt + bytes([inner_ct]) + (b"\x00" * pad_zeros)
+        ct_len = len(plaintext) + 16
+        hdr_unmasked = bytes([b0]) + cid + raw_sn + (struct.pack("!H", ct_len) if with_len else b"")
+        nonce = bytes(a ^ b for a, b in zip(iv, struct.pack("!IQ", 0, seq48)))
+        aead = AESGCM(key) if suite_id == 0x1301 else ChaCha20Poly1305(key)
+        ct = aead.encrypt(nonce, plaintext, hdr_unmasked)
+        mask = sn_mask(sn_key, ct[:16])
+        masked_sn = bytes(a ^ b for a, b in zip(raw_sn, mask[:sn_len]))
+        return bytes([b0]) + cid + masked_sn + (struct.pack("!H", ct_len) if with_len else b"") + ct
+
+    cr = hashlib.sha256(f"{name}-client-random".encode()).digest()
+    sr = hashlib.sha256(f"{name}-server-random".encode()).digest()
+    c_hs_sec = hashlib.sha256(f"{name}-c-hs".encode()).digest()
+    s_hs_sec = hashlib.sha256(f"{name}-s-hs".encode()).digest()
+    c_app0_sec = hashlib.sha256(f"{name}-c-app0".encode()).digest()
+    s_app0_sec = hashlib.sha256(f"{name}-s-app0".encode()).digest()
+    c_app1_sec = expand_label(c_app0_sec, b"traffic upd", 32)
+    client_rx_cid = bytes.fromhex("d1d2d3d4d5d6d7d8")
+    server_rx_cid = bytes.fromhex("6162636465666768")
+
+    # ClientHello with supported_versions(43)=0xfefc + connection_id(54)=client_rx_cid
+    ch_exts = (
+        struct.pack("!HHB", 0x002B, 3, 2)
+        + struct.pack("!H", 0xFEFC)
+        + struct.pack("!HHB", 0x0036, 1 + len(client_rx_cid), len(client_rx_cid))
+        + client_rx_cid
+    )
+    ch_body = (
+        struct.pack("!H", 0xFEFD)
+        + cr
+        + b"\x00\x00"
+        + struct.pack("!HH", 2, suite_id)
+        + b"\x01\x00"
+        + struct.pack("!H", len(ch_exts))
+        + ch_exts
+    )
+    ch_hs = (
+        b"\x01"
+        + len(ch_body).to_bytes(3, "big")
+        + struct.pack("!H", 0)
+        + (0).to_bytes(3, "big")
+        + len(ch_body).to_bytes(3, "big")
+        + ch_body
+    )
+    ch_rec = struct.pack("!BHH", 22, 0xFEFD, 0) + (0).to_bytes(6, "big") + struct.pack("!H", len(ch_hs)) + ch_hs
+
+    # ServerHello with supported_versions(43)=0xfefc
+    sh_exts = struct.pack("!HHH", 0x002B, 2, 0xFEFC)
+    sh_body = (
+        struct.pack("!H", 0xFEFD)
+        + sr
+        + b"\x00"
+        + struct.pack("!HB", suite_id, 0)
+        + struct.pack("!H", len(sh_exts))
+        + sh_exts
+    )
+    sh_hs = (
+        b"\x02"
+        + len(sh_body).to_bytes(3, "big")
+        + struct.pack("!H", 0)
+        + (0).to_bytes(3, "big")
+        + len(sh_body).to_bytes(3, "big")
+        + sh_body
+    )
+    sh_rec = struct.pack("!BHH", 22, 0xFEFD, 0) + (0).to_bytes(6, "big") + struct.pack("!H", len(sh_hs)) + sh_hs
+
+    # Epoch 2 EncryptedExtensions carrying connection_id(54)=server_rx_cid, sent under C=1 with client_rx_cid!
+    ee_exts = struct.pack("!HHB", 0x0036, 1 + len(server_rx_cid), len(server_rx_cid)) + server_rx_cid
+    ee_body = struct.pack("!H", len(ee_exts)) + ee_exts
+    ee_hs = (
+        b"\x08"
+        + len(ee_body).to_bytes(3, "big")
+        + struct.pack("!H", 1)
+        + (0).to_bytes(3, "big")
+        + len(ee_body).to_bytes(3, "big")
+        + ee_body
+    )
+    rec_shs = seal_unified_cid(s_hs_sec, 2, 0, 22, ee_hs, client_rx_cid, sn_len=1, with_len=True)
+    rec_capp0 = seal_unified_cid(c_app0_sec, 3, 0, 23, b"DTLS13-CID-PRE-MIGRATION\n", server_rx_cid, sn_len=2, with_len=True, pad_zeros=2)
+    rec_sapp0 = seal_unified_cid(s_app0_sec, 3, 0, 23, b"SRV-DTLS13-CID-PRE-MIGRATION\n", client_rx_cid, sn_len=1, with_len=False)
+    rec_capp1 = seal_unified_cid(c_app0_sec, 3, 1, 23, b"DTLS13-CID-POST-NAT-MIGRATION\n", server_rx_cid, sn_len=1, with_len=True)
+    rec_capp2 = seal_unified_cid(c_app1_sec, 0, 0, 23, b"DTLS13-CID-EPOCH4-KEYUPDATE\n", server_rx_cid, sn_len=2, with_len=False)
+    rec_sapp1 = seal_unified_cid(s_app0_sec, 3, 1, 23, b"SRV-DTLS13-CID-POST-NAT-MIGRATION\n", client_rx_cid, sn_len=1, with_len=True)
+
+    c_ip, c_port = "10.0.4.1", 55000
+    mig_ip, mig_port = "10.0.8.88", 58888
+    s_ip, s_port = "10.0.4.2", 4433
+    frames = [
+        make_udp_frame(c_ip, s_ip, c_port, s_port, ch_rec),
+        make_udp_frame(s_ip, c_ip, s_port, c_port, sh_rec),
+        make_udp_frame(s_ip, c_ip, s_port, c_port, rec_shs),
+        make_udp_frame(c_ip, s_ip, c_port, s_port, rec_capp0),
+        make_udp_frame(s_ip, c_ip, s_port, c_port, rec_sapp0),
+        make_udp_frame(mig_ip, s_ip, mig_port, s_port, rec_capp1),
+        make_udp_frame(mig_ip, s_ip, mig_port, s_port, rec_capp2),
+        make_udp_frame(s_ip, mig_ip, s_port, mig_port, rec_sapp1),
+    ]
+    write_pcap(os.path.join(out_dir, f"{name}.pcap"), frames)
+    with open(os.path.join(out_dir, f"{name}.keys"), "w") as kf:
+        cr_hex = cr.hex()
+        kf.write(f"CLIENT_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {c_hs_sec.hex()}\n")
+        kf.write(f"SERVER_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {s_hs_sec.hex()}\n")
+        kf.write(f"CLIENT_TRAFFIC_SECRET_0 {cr_hex} {c_app0_sec.hex()}\n")
+        kf.write(f"SERVER_TRAFFIC_SECRET_0 {cr_hex} {s_app0_sec.hex()}\n")
+
+
+def tamper_udp_dtls_cid(src_pcap: str, dst_pcap: str, dtls13: bool, tamper_cid: bool):
+    """Flip 1 bit in either a CID header byte (on a same-4-tuple packet) or a ciphertext
+    byte (on a NAT-migrated CID packet) and recompute the UDP checksum."""
+    data = bytearray(open(src_pcap, "rb").read())
+    off = 24
+    candidates = []
+    while off + 16 <= len(data):
+        _, _, incl_len, _ = struct.unpack_from("<IIII", data, off)
+        pkt_start = off + 16
+        pkt_end = pkt_start + incl_len
+        if pkt_end > len(data):
+            break
+        if incl_len > 42 + 24:
+            payload = data[pkt_start + 42 : pkt_end]
+            if dtls13:
+                if (payload[0] & 0xF0) == 0x30:
+                    candidates.append((pkt_start, pkt_end))
+            else:
+                if payload[0] == 25:
+                    candidates.append((pkt_start, pkt_end))
+        off = pkt_end
+    if not candidates:
+        raise RuntimeError("No DTLS CID record found to tamper")
+    pkt_start, pkt_end = candidates[0] if tamper_cid else candidates[-1]
+    if tamper_cid:
+        # DTLS 1.2 CID starts at UDP payload offset 11; DTLS 1.3 CID starts at offset 1.
+        cid_off = 1 if dtls13 else 11
+        data[pkt_start + 42 + cid_off] ^= 0x01
+    else:
+        data[pkt_end - 2] ^= 0x01
+    src_ip = bytes(data[pkt_start + 26 : pkt_start + 30])
+    dst_ip = bytes(data[pkt_start + 30 : pkt_start + 34])
+    udp_seg = bytearray(data[pkt_start + 34 : pkt_end])
+    udp_seg[6] = 0
+    udp_seg[7] = 0
+    pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 17, len(udp_seg))
+    csum = checksum16(pseudo + bytes(udp_seg))
+    if csum == 0:
+        csum = 0xFFFF
+    struct.pack_into("!H", data, pkt_start + 34 + 6, csum)
+    with open(dst_pcap, "wb") as handle:
+        handle.write(data)
+
 
 if __name__ == "__main__":
     main()
