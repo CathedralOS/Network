@@ -718,6 +718,161 @@ def generate_zero_rtt_retry_case(out_dir: str, name: str) -> None:
             handle.write(no_early_kl)
 
 
+def generate_multigen_ku_case(out_dir: str, name: str) -> None:
+    """Generate a QUIC v1/v2 capture with 4 1-RTT key generations (0 -> 1 -> 2 -> 3,
+    toggling key_phase 0 -> 1 -> 0 -> 1 on both client and server), plus a delayed
+    out-of-order gen-1 packet arriving after gen-2 has already ratcheted."""
+    version, suite, aead_name, hash_name, key_len, hash_len = SUITES[name]
+    tag = f"{name}_multigen_ku"
+    seed = hashlib.sha256(tag.encode()).digest()
+    orig_dcid = seed[0:8]
+    client_cid = seed[8:16]
+    server_cid = seed[16:24]
+    client_random = hashlib.sha256(b"cr:" + tag.encode()).digest()
+    server_random = hashlib.sha256(b"sr:" + tag.encode()).digest()
+
+    salt = V1_SALT if version == V1 else V2_SALT
+    init_secret = hkdf_extract("sha256", salt, orig_dcid)
+    ci_key, ci_iv, ci_hp = derive_quic_keys(
+        version, "aes128", "sha256", 16, hkdf_expand_label("sha256", init_secret, b"client in", 32)
+    )
+    si_key, si_iv, si_hp = derive_quic_keys(
+        version, "aes128", "sha256", 16, hkdf_expand_label("sha256", init_secret, b"server in", 32)
+    )
+
+    c_hs_sec = hashlib.sha512(b"chs:" + tag.encode()).digest()[:hash_len]
+    s_hs_sec = hashlib.sha512(b"shs:" + tag.encode()).digest()[:hash_len]
+    c_app_sec0 = hashlib.sha512(b"capp:" + tag.encode()).digest()[:hash_len]
+    s_app_sec0 = hashlib.sha512(b"sapp:" + tag.encode()).digest()[:hash_len]
+
+    ch_key, ch_iv, ch_hp = derive_quic_keys(version, aead_name, hash_name, key_len, c_hs_sec)
+    sh_key, sh_iv, sh_hp = derive_quic_keys(version, aead_name, hash_name, key_len, s_hs_sec)
+
+    # Derive 4 generations (0, 1, 2, 3) for both client and server (HP stays invariant per RFC 9001 §6.1)
+    c_gens: list[tuple[bytes, bytes]] = []
+    s_gens: list[tuple[bytes, bytes]] = []
+    ca0_k, ca0_iv, ca_hp = derive_quic_keys(version, aead_name, hash_name, key_len, c_app_sec0)
+    sa0_k, sa0_iv, sa_hp = derive_quic_keys(version, aead_name, hash_name, key_len, s_app_sec0)
+    c_gens.append((ca0_k, ca0_iv))
+    s_gens.append((sa0_k, sa0_iv))
+    c_sec, s_sec = c_app_sec0, s_app_sec0
+    for _ in range(3):
+        ck, civ, _, c_sec = rotate_quic_keys(version, aead_name, hash_name, key_len, c_sec, ca_hp)
+        sk, siv, _, s_sec = rotate_quic_keys(version, aead_name, hash_name, key_len, s_sec, sa_hp)
+        c_gens.append((ck, civ))
+        s_gens.append((sk, siv))
+
+    # Handshake packets 1..3
+    ch_msg = build_client_hello(client_random, suite, b"ku.example.test", b"h3")
+    p1_payload = crypto_frame(0, ch_msg)
+    p1_payload += b"\x00" * max(0, 1140 - len(p1_payload))
+    pkt1 = protect_long_packet(version, "initial", orig_dcid, client_cid, 0, 2, p1_payload, "aes128", ci_key, ci_iv, ci_hp)
+
+    sh_msg = build_server_hello(server_random, suite)
+    p2_init = protect_long_packet(
+        version, "initial", client_cid, server_cid, 0, 2, ack_frame(0) + crypto_frame(0, sh_msg), "aes128", si_key, si_iv, si_hp
+    )
+    p2_hs = protect_long_packet(
+        version,
+        "handshake",
+        client_cid,
+        server_cid,
+        1,
+        2,
+        crypto_frame(0, build_encrypted_extensions(b"h3") + build_finished(hash_len)),
+        aead_name,
+        sh_key,
+        sh_iv,
+        sh_hp,
+    )
+    pkt2 = p2_init + p2_hs
+
+    p3_init = protect_long_packet(
+        version, "initial", server_cid, client_cid, 1, 2, ack_frame(0) + b"\x00" * 8, "aes128", ci_key, ci_iv, ci_hp
+    )
+    p3_hs = protect_long_packet(
+        version,
+        "handshake",
+        server_cid,
+        client_cid,
+        0,
+        2,
+        ack_frame(1) + crypto_frame(0, build_finished(hash_len)),
+        aead_name,
+        ch_key,
+        ch_iv,
+        ch_hp,
+    )
+    pkt3 = p3_init + p3_hs
+
+    # 1-RTT packets across 4 generations (gen 0 -> 1 -> 2 -> delayed gen 1 -> gen 3):
+    # Frame 4: client gen 0 (phase 0, pn 1)
+    pkt4 = protect_short_packet(server_cid, 1, 2, 0, stream_frame(0, 0, b"c-gen0", fin=True), aead_name, c_gens[0][0], c_gens[0][1], ca_hp)
+    # Frame 5: server gen 0 (phase 0, pn 2)
+    pkt5 = protect_short_packet(client_cid, 2, 2, 0, b"\x1e" + stream_frame(0, 0, b"s-gen0", fin=True), aead_name, s_gens[0][0], s_gens[0][1], sa_hp)
+    # Frame 6: client gen 1 (phase 1, pn 2) -> key update #1
+    pkt6 = protect_short_packet(server_cid, 2, 2, 1, stream_frame(4, 0, b"c-gen1", fin=True), aead_name, c_gens[1][0], c_gens[1][1], ca_hp)
+    # Frame 7: server gen 1 (phase 1, pn 3) -> key update #2
+    pkt7 = protect_short_packet(client_cid, 3, 2, 1, stream_frame(4, 0, b"s-gen1", fin=True), aead_name, s_gens[1][0], s_gens[1][1], sa_hp)
+    # Frame 8: client gen 2 (phase 0, pn 4) -> key update #3 (leaving pn 3 for delayed gen 1!)
+    pkt8 = protect_short_packet(server_cid, 4, 2, 0, stream_frame(8, 0, b"c-gen2", fin=True), aead_name, c_gens[2][0], c_gens[2][1], ca_hp)
+    # Frame 9: REORDERED delayed client gen 1 packet (phase 1, pn 3 < min_pn=4) arriving AFTER gen 2!
+    pkt9 = protect_short_packet(server_cid, 3, 2, 1, stream_frame(12, 0, b"c-ooo1", fin=True), aead_name, c_gens[1][0], c_gens[1][1], ca_hp)
+    # Frame 10: server gen 2 (phase 0, pn 4) -> key update #4
+    pkt10 = protect_short_packet(client_cid, 4, 2, 0, stream_frame(8, 0, b"s-gen2", fin=True), aead_name, s_gens[2][0], s_gens[2][1], sa_hp)
+    # Frame 11: client gen 3 (phase 1, pn 5) -> key update #5
+    pkt11 = protect_short_packet(server_cid, 5, 2, 1, stream_frame(16, 0, b"c-gen3", fin=True), aead_name, c_gens[3][0], c_gens[3][1], ca_hp)
+    # Frame 12: server gen 3 (phase 1, pn 5) -> key update #6
+    pkt12 = protect_short_packet(
+        client_cid,
+        5,
+        2,
+        1,
+        stream_frame(16, 0, b"s-gen3", fin=True) + conn_close_app_frame(0, b"ku3!"),
+        aead_name,
+        s_gens[3][0],
+        s_gens[3][1],
+        sa_hp,
+    )
+
+    c_ip = bytes([127, 0, 0, 1])
+    s_ip = bytes([127, 0, 0, 2])
+    c_port, s_port = 51002, 4433
+    frames = [
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt1),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt2),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt3),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt4),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt5),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt6),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt7),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt8),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt9),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt10),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt11),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt12),
+    ]
+    write_pcap(os.path.join(out_dir, f"{tag}.pcap"), frames)
+
+    cr_hex = client_random.hex()
+    keylog_text = (
+        f"CLIENT_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {c_hs_sec.hex()}\n"
+        f"SERVER_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {s_hs_sec.hex()}\n"
+        f"CLIENT_TRAFFIC_SECRET_0 {cr_hex} {c_app_sec0.hex()}\n"
+        f"SERVER_TRAFFIC_SECRET_0 {cr_hex} {s_app_sec0.hex()}\n"
+    )
+    with open(os.path.join(out_dir, f"{tag}.keylog"), "w", encoding="ascii") as handle:
+        handle.write(keylog_text)
+
+    if name == "v1_aes128":
+        # Forged key_phase flip on pkt8 (1-bit tag tamper -> must fail closed exit 19 without ratcheting)
+        bad_ku = bytearray(pkt8)
+        bad_ku[-1] ^= 0x01
+        bad_frames = list(frames)
+        bad_frames[7] = wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, bytes(bad_ku))
+        write_pcap(os.path.join(out_dir, "tampered_ku_flip.pcap"), bad_frames)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: quic_decrypt_gen.py OUT_DIR", file=sys.stderr)
@@ -727,6 +882,7 @@ def main() -> int:
     for name in SUITES:
         generate_case(out_dir, name)
         generate_zero_rtt_retry_case(out_dir, name)
+        generate_multigen_ku_case(out_dir, name)
     return 0
 
 
