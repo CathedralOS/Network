@@ -1,0 +1,1009 @@
+// Pure RFC 7714 SRTP/SRTCP AEAD-AES-GCM (128-bit & 256-bit) engine (`reaches none`)
+// with RFC 3711 §3.3.1 48-bit index estimation, §3.3.2 64-bit sliding anti-replay window,
+// §4.3.1 / RFC 6188 AES-CM session key derivation, and RFC 7714 §13.1 lifetime & key-wipe rules.
+use dtls_srtp.omg as dts;
+use {crypto_native}/aead/aes256.omg;
+use {network_internet}/bytes.omg as be;
+use {network_tls13}/aes128_gcm.omg as gcm128;
+use {network_tls13}/aes256_gcm.omg as gcm256;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 1;
+public const INVALID: u8 = 2;
+public const AUTH_FAILED: u8 = 3;
+public const REPLAY: u8 = 4;
+public const LIFETIME_EXCEEDED: u8 = 5;
+public const UNSUPPORTED: u8 = 6;
+public const SHORT_BUFFER: u8 = 7;
+
+public const AEAD_TAG_LEN: u64 = 16;
+public const SRTCP_TRAILER_LEN: u64 = 4;
+public const MAX_SRTP_INDEX: u64 = 0xffffffffffffu64;
+public const MAX_SRTCP_INDEX: u32 = 0x7fffffffu32;
+public const MAX_RTCP_AAD: u64 = 2048;
+
+// RFC 3711 §4.3.1 KDF labels
+public const LABEL_SRTP_ENC: u8 = 0x00;
+public const LABEL_SRTP_SALT: u8 = 0x02;
+public const LABEL_SRTCP_ENC: u8 = 0x03;
+public const LABEL_SRTCP_SALT: u8 = 0x05;
+
+public data ReplayWindow [copy] {
+    initialized: bool8;
+    highest: u64;
+    bitmap: u64;
+}
+
+public data IndexEstimate [copy] {
+    ok: bool8;
+    roc: u32;
+    index: u64;
+}
+
+public data SrtpOutcome [copy] {
+    status: u8;
+    length: u64;
+    index: u64;
+    ssrc: u32;
+}
+
+public data SrtpContext [copy] {
+    active: bool8;
+    profile: u16;
+    srtp_key: [u8; 32];
+    srtp_salt: [u8; 12];
+    srtcp_key: [u8; 32];
+    srtcp_salt: [u8; 12];
+    roc: u32;
+    s_l: u16;
+    has_received: bool8;
+    srtp_sent_count: u64;
+    srtcp_send_index: u32;
+    rtp_replay: ReplayWindow;
+    rtcp_replay: ReplayWindow;
+}
+
+machine zero_bytes(
+    dst: @mutable [u8],
+    idx: u64
+)
+    requires idx <= dst.length
+    terminates by dst.length - idx
+    reaches none
+{
+    match idx < dst.length {
+        true -> {
+            dst[idx] = 0u8;
+        },
+        false -> {}
+    };
+    transition idx == dst.length {
+        true -> {},
+        false -> zero_bytes(dst, idx + 1)
+    }
+}
+
+// RFC 7714 §13.1: erase all session keys and salts when no longer needed.
+public machine clear_context(
+    ctx: @mutable SrtpContext
+)
+    ensures !ctx.active
+    reaches none
+{
+    zero_bytes(@mutable ctx.srtp_key[..], 0);
+    zero_bytes(@mutable ctx.srtp_salt[..], 0);
+    zero_bytes(@mutable ctx.srtcp_key[..], 0);
+    zero_bytes(@mutable ctx.srtcp_salt[..], 0);
+    ctx.active = false;
+    ctx.profile = 0u16;
+    ctx.roc = 0u32;
+    ctx.s_l = 0u16;
+    ctx.has_received = false;
+    ctx.srtp_sent_count = 0u64;
+    ctx.srtcp_send_index = 0u32;
+    ctx.rtp_replay = ReplayWindow { .. };
+    ctx.rtcp_replay = ReplayWindow { .. };
+}
+
+// RFC 3711 §4.3.1 / RFC 6188 AES-CM PRF block:
+//   prf_in = [master_salt[0..12], 0x00, 0x00, ctr_hi, ctr_lo] with prf_in[7] ^= label.
+machine kdf_block(
+    profile: u16,
+    master_key: @[u8],
+    master_salt: @[u8],
+    label: u8,
+    counter: u16
+) -> [u8; 16]
+    requires master_salt.length == 12
+        && ((profile == |dts|::SRTP_AEAD_AES_128_GCM && master_key.length == 16) || (profile == |dts|::SRTP_AEAD_AES_256_GCM && master_key.length == 32))
+    reaches none
+{
+    mutable prf_in: [u8; 16];
+    _ = |slice|::copy_bytes_range(master_salt, @mutable prf_in[..], 0, 0, 12);
+    prf_in[7] = prf_in[7] ^ label;
+    prf_in[14] = ((counter >> 8) & 255u16) as u8;
+    prf_in[15] = (counter & 255u16) as u8;
+    let out: [u8; 16] = match profile == |dts|::SRTP_AEAD_AES_128_GCM {
+        true -> {
+            mutable k16: [u8; 16];
+            _ = |slice|::copy_bytes_range(master_key, @mutable k16[..], 0, 0, 16);
+            |gcm128|::aes128_encrypt_block(@k16, @prf_in)
+        },
+        false -> {
+            mutable k32: [u8; 32];
+            _ = |slice|::copy_bytes_range(master_key, @mutable k32[..], 0, 0, 32);
+            |aes256|::encrypt_block_raw(@k32, @prf_in)
+        }
+    };
+    out
+}
+
+// RFC 7714 §11 / RFC 3711 §4.3.1: derive SRTP and SRTCP session encryption keys & salts
+// from master_key (16B or 32B) and master_salt (12B) with KDR = 0.
+public machine derive_session_keys(
+    profile: u16,
+    master_key: @[u8],
+    master_salt: @[u8]
+) -> SrtpContext
+    ensures result.active == ((profile == |dts|::SRTP_AEAD_AES_128_GCM && master_key.length == 16 && master_salt.length == 12) || (profile == |dts|::SRTP_AEAD_AES_256_GCM && master_key.length == 32 && master_salt.length == 12))
+    reaches none
+{
+    let is_128: bool8 = profile == |dts|::SRTP_AEAD_AES_128_GCM && master_key.length == 16 && master_salt.length == 12;
+    let is_256: bool8 = profile == |dts|::SRTP_AEAD_AES_256_GCM && master_key.length == 32 && master_salt.length == 12;
+    transition is_128 || is_256 {
+        true -> build_derived(profile, master_key, master_salt),
+        false -> SrtpContext { .. }
+    }
+
+    machine build_derived(
+        profile: u16,
+        master_key: @[u8],
+        master_salt: @[u8]
+    ) -> SrtpContext
+        requires master_salt.length == 12
+            && ((profile == |dts|::SRTP_AEAD_AES_128_GCM && master_key.length == 16) || (profile == |dts|::SRTP_AEAD_AES_256_GCM && master_key.length == 32))
+        ensures result.active
+    {
+        mutable ctx: SrtpContext;
+        ctx.profile = profile;
+        let rk0: [u8; 16] = kdf_block(profile, master_key, master_salt, LABEL_SRTP_ENC, 0u16);
+        _ = |slice|::copy_bytes_range(@rk0[..], @mutable ctx.srtp_key[..], 0, 0, 16);
+        let rs0: [u8; 16] = kdf_block(profile, master_key, master_salt, LABEL_SRTP_SALT, 0u16);
+        _ = |slice|::copy_bytes_range(@rs0[..], @mutable ctx.srtp_salt[..], 0, 0, 12);
+        let ck0: [u8; 16] = kdf_block(profile, master_key, master_salt, LABEL_SRTCP_ENC, 0u16);
+        _ = |slice|::copy_bytes_range(@ck0[..], @mutable ctx.srtcp_key[..], 0, 0, 16);
+        let cs0: [u8; 16] = kdf_block(profile, master_key, master_salt, LABEL_SRTCP_SALT, 0u16);
+        _ = |slice|::copy_bytes_range(@cs0[..], @mutable ctx.srtcp_salt[..], 0, 0, 12);
+        match profile == |dts|::SRTP_AEAD_AES_256_GCM {
+            true -> {
+                let rk1: [u8; 16] = kdf_block(profile, master_key, master_salt, LABEL_SRTP_ENC, 1u16);
+                _ = |slice|::copy_bytes_range(@rk1[..], @mutable ctx.srtp_key[..], 0, 16, 16);
+                let ck1: [u8; 16] = kdf_block(profile, master_key, master_salt, LABEL_SRTCP_ENC, 1u16);
+                _ = |slice|::copy_bytes_range(@ck1[..], @mutable ctx.srtcp_key[..], 0, 16, 16);
+            },
+            false -> {}
+        };
+        ctx.active = true;
+        ctx
+    }
+}
+
+// Initialize a session directly from pre-derived session key (16B or 32B) and 12B salt
+// (for RFC 7714 §16/§17 direct-session test vectors).
+public machine init_raw_session(
+    profile: u16,
+    session_key: @[u8],
+    session_salt: @[u8]
+) -> SrtpContext
+    ensures result.active == ((profile == |dts|::SRTP_AEAD_AES_128_GCM && session_key.length == 16 && session_salt.length == 12) || (profile == |dts|::SRTP_AEAD_AES_256_GCM && session_key.length == 32 && session_salt.length == 12))
+    reaches none
+{
+    let is_128: bool8 = profile == |dts|::SRTP_AEAD_AES_128_GCM && session_key.length == 16 && session_salt.length == 12;
+    let is_256: bool8 = profile == |dts|::SRTP_AEAD_AES_256_GCM && session_key.length == 32 && session_salt.length == 12;
+    transition is_128 || is_256 {
+        true -> build_raw(profile, session_key, session_salt),
+        false -> SrtpContext { .. }
+    }
+
+    machine build_raw(
+        profile: u16,
+        session_key: @[u8],
+        session_salt: @[u8]
+    ) -> SrtpContext
+        requires session_salt.length == 12
+            && ((profile == |dts|::SRTP_AEAD_AES_128_GCM && session_key.length == 16) || (profile == |dts|::SRTP_AEAD_AES_256_GCM && session_key.length == 32))
+        ensures result.active
+    {
+        mutable ctx: SrtpContext;
+        ctx.profile = profile;
+        _ = |slice|::copy_bytes_range(session_key, @mutable ctx.srtp_key[..], 0, 0, session_key.length);
+        _ = |slice|::copy_bytes_range(session_salt, @mutable ctx.srtp_salt[..], 0, 0, 12);
+        _ = |slice|::copy_bytes_range(session_key, @mutable ctx.srtcp_key[..], 0, 0, session_key.length);
+        _ = |slice|::copy_bytes_range(session_salt, @mutable ctx.srtcp_salt[..], 0, 0, 12);
+        ctx.active = true;
+        ctx
+    }
+}
+
+// Parse RFC 3550 RTP v2 header length (12B fixed + CC*4B CSRCs + optional X header extension).
+// Returns 0 on malformed/truncated header, else exact header length in 12..=pkt.length.
+public machine rtp_header_length(
+    pkt: @[u8]
+) -> u64
+    ensures result == 0 || (result >= 12 && result <= pkt.length)
+    reaches none
+{
+    let have12: bool8 = pkt.length >= 12;
+    let b0: u8 = match have12 {
+        true -> pkt[0],
+        false -> 0u8
+    };
+    let ver_ok: bool8 = have12 && ((b0 >> 6) == 2u8);
+    let cc: u64 = (b0 & 0x0fu8) as u64;
+    let base: u64 = 12 + cc * 4;
+    let has_ext: bool8 = (b0 & 0x10u8) != 0u8;
+    let base_ok: bool8 = ver_ok && base <= pkt.length;
+    transition {
+        !base_ok -> 0,
+        !has_ext -> base,
+        _ -> parse_ext(pkt, base)
+    }
+
+    machine parse_ext(
+        pkt: @[u8],
+        base: u64
+    ) -> u64
+        requires base >= 12 && base <= pkt.length
+        ensures result == 0 || (result >= 12 && result <= pkt.length)
+    {
+        let have_ehdr: bool8 = pkt.length - base >= 4;
+        let ext_words: u64 = match have_ehdr {
+            true -> |be|::word(pkt, base + 2) as u64,
+            false -> 0
+        };
+        let ext_bytes: u64 = ext_words * 4;
+        let ok: bool8 = have_ehdr && ext_bytes <= pkt.length - (base + 4);
+        transition ok {
+            true -> base + 4 + ext_bytes,
+            false -> 0
+        }
+    }
+}
+
+// RFC 7714 §8.1: IV = salt XOR (0x00, 0x00, SSRC[0..4], ROC[0..4], SEQ[0..2]).
+public machine build_srtp_iv(
+    salt: @[u8; 12],
+    ssrc: u32,
+    roc: u32,
+    seq: u16
+) -> [u8; 12]
+    reaches none
+{
+    [
+        salt[0],
+        salt[1],
+        salt[2] ^ (((ssrc >> 24) & 255u32) as u8),
+        salt[3] ^ (((ssrc >> 16) & 255u32) as u8),
+        salt[4] ^ (((ssrc >> 8) & 255u32) as u8),
+        salt[5] ^ ((ssrc & 255u32) as u8),
+        salt[6] ^ (((roc >> 24) & 255u32) as u8),
+        salt[7] ^ (((roc >> 16) & 255u32) as u8),
+        salt[8] ^ (((roc >> 8) & 255u32) as u8),
+        salt[9] ^ ((roc & 255u32) as u8),
+        salt[10] ^ (((seq >> 8) & 255u16) as u8),
+        salt[11] ^ ((seq & 255u16) as u8)
+    ]
+}
+
+// RFC 7714 §9.1: IV = salt XOR (0x00, 0x00, SSRC[0..4], 0x00, 0x00, (0 || srtcp_index_31bit)).
+public machine build_srtcp_iv(
+    salt: @[u8; 12],
+    ssrc: u32,
+    srtcp_index: u32
+) -> [u8; 12]
+    reaches none
+{
+    let idx31: u32 = srtcp_index & MAX_SRTCP_INDEX;
+    [
+        salt[0],
+        salt[1],
+        salt[2] ^ (((ssrc >> 24) & 255u32) as u8),
+        salt[3] ^ (((ssrc >> 16) & 255u32) as u8),
+        salt[4] ^ (((ssrc >> 8) & 255u32) as u8),
+        salt[5] ^ ((ssrc & 255u32) as u8),
+        salt[6],
+        salt[7],
+        salt[8] ^ (((idx31 >> 24) & 255u32) as u8),
+        salt[9] ^ (((idx31 >> 16) & 255u32) as u8),
+        salt[10] ^ (((idx31 >> 8) & 255u32) as u8),
+        salt[11] ^ ((idx31 & 255u32) as u8)
+    ]
+}
+
+// RFC 3711 Appendix A: estimate 48-bit packet index (v << 16 | seq) from (roc, s_l, seq).
+// Refuses underflow below ROC 0 and overflow past 0xffffffff (preventing 48-bit IV wraparound).
+public machine estimate_packet_index(
+    roc: u32,
+    s_l: u16,
+    has_received: bool8,
+    seq: u16
+) -> IndexEstimate
+    ensures !result.ok || result.index <= MAX_SRTP_INDEX
+    reaches none
+{
+    let s_l64: u64 = s_l as u64;
+    let seq64: u64 = seq as u64;
+    let roc64: u64 = roc as u64;
+    transition !has_received {
+        true -> IndexEstimate { ok: true, roc: roc, index: (roc64 * 65536u64) + seq64 },
+        false -> estimate_after_first(roc, s_l64, seq64)
+    }
+
+    machine estimate_after_first(
+        roc: u32,
+        s_l64: u64,
+        seq64: u64
+    ) -> IndexEstimate
+        requires s_l64 <= 65535 && seq64 <= 65535
+        ensures !result.ok || result.index <= MAX_SRTP_INDEX
+    {
+        let roc64: u64 = roc as u64;
+        let underflow_prev: bool8 = s_l64 < 32768 && seq64 > s_l64 + 32768 && roc == 0u32;
+        let use_prev: bool8 = s_l64 < 32768 && seq64 > s_l64 + 32768 && roc > 0u32;
+        let overflow_next: bool8 = s_l64 >= 32768 && s_l64 - 32768 > seq64 && roc == 0xffffffffu32;
+        let use_next: bool8 = s_l64 >= 32768 && s_l64 - 32768 > seq64 && roc < 0xffffffffu32;
+        transition {
+            underflow_prev || overflow_next -> IndexEstimate { .. },
+            use_prev -> IndexEstimate {
+                    ok: true,
+                    roc: roc - 1u32,
+                    index: ((roc64 - 1u64) * 65536u64) + seq64
+                },
+            use_next -> IndexEstimate {
+                    ok: true,
+                    roc: roc + 1u32,
+                    index: ((roc64 + 1u64) * 65536u64) + seq64
+                },
+            _ -> IndexEstimate { ok: true, roc: roc, index: (roc64 * 65536u64) + seq64 }
+        }
+    }
+}
+
+// RFC 3711 §3.3.2 read-only 64-bit sliding anti-replay check (never mutates window).
+public machine replay_check(
+    win: @ReplayWindow,
+    pkt_index: u64
+) -> bool8
+    reaches none
+{
+    transition {
+        !win.initialized -> true,
+        pkt_index > win.highest -> true,
+        win.highest - pkt_index >= 64u64 -> false,
+        _ -> check_bit(win.bitmap, win.highest - pkt_index)
+    }
+
+    machine check_bit(
+        bitmap: u64,
+        delta: u64
+    ) -> bool8
+        requires delta < 64u64
+    {
+        ((bitmap >>(delta as u8)) & 1u64) == 0u64
+    }
+}
+
+// RFC 3711 §3.3.2 anti-replay commit (invoke ONLY AFTER AEAD authentication succeeds!).
+// Proves monotonic highest index and strict non-mutation on duplicate/too-old refusal.
+public machine replay_commit(
+    win: @mutable ReplayWindow,
+    pkt_index: u64
+) -> bool8
+    ensures !result || (win.initialized && win.highest >= old(win.highest))
+    ensures result || (win.highest == old(win.highest) && win.bitmap == old(win.bitmap))
+    reaches none
+{
+    let allowed: bool8 = replay_check(win, pkt_index);
+    transition !allowed {
+        true -> false,
+        false -> commit_valid(win, pkt_index)
+    }
+
+    machine commit_valid(
+        w: @mutable ReplayWindow,
+        idx: u64
+    ) -> bool8
+        ensures result && w.initialized && w.highest >= old(w.highest)
+    {
+        transition {
+            !w.initialized -> commit_first(w, idx),
+            idx > w.highest -> commit_advance(w, idx),
+            _ -> commit_in_window(w, idx)
+        }
+    }
+
+    machine commit_first(
+        w: @mutable ReplayWindow,
+        idx: u64
+    ) -> bool8
+        ensures result && w.initialized && w.highest >= old(w.highest)
+    {
+        let next_high: u64 = match idx >= w.highest {
+            true -> idx,
+            false -> w.highest
+        };
+        w.initialized = true;
+        w.highest = next_high;
+        w.bitmap = 1u64;
+        true
+    }
+
+    machine commit_advance(
+        w: @mutable ReplayWindow,
+        idx: u64
+    ) -> bool8
+        requires idx > w.highest
+        ensures result && w.initialized && w.highest >= old(w.highest)
+    {
+        let diff: u64 = idx - w.highest;
+        let shifted: u64 = match diff >= 64u64 {
+            true -> 0u64,
+            false -> shift_left(w.bitmap, diff)
+        };
+        w.initialized = true;
+        w.highest = idx;
+        w.bitmap = shifted | 1u64;
+        true
+    }
+
+    machine shift_left(
+        val: u64,
+        shift: u64
+    ) -> u64
+        requires shift < 64u64
+    {
+        val <<% (shift as u8)
+    }
+
+    machine commit_in_window(
+        w: @mutable ReplayWindow,
+        idx: u64
+    ) -> bool8
+        requires idx <= w.highest
+        ensures result && w.initialized && w.highest >= old(w.highest)
+    {
+        let delta: u64 = w.highest - idx;
+        match delta < 64u64 {
+            true -> {
+                w.bitmap = w.bitmap | (1u64 << (delta as u8));
+            },
+            false -> {}
+        };
+        w.initialized = true;
+        true
+    }
+}
+
+machine aead_seal_profile(
+    profile: u16,
+    key32: @[u8; 32],
+    iv: @[u8; 12],
+    aad: @[u8],
+    plaintext: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    transition {
+        profile == |dts|::SRTP_AEAD_AES_128_GCM -> seal128(key32, iv, aad, plaintext, out),
+        profile == |dts|::SRTP_AEAD_AES_256_GCM -> |gcm256|::seal(key32, iv, aad, plaintext, out),
+        _ -> 0
+    }
+
+    machine seal128(
+        key32: @[u8; 32],
+        iv: @[u8; 12],
+        aad: @[u8],
+        plaintext: @[u8],
+        out: @mutable [u8]
+    ) -> u64
+        ensures result <= out.length
+    {
+        mutable k16: [u8; 16];
+        _ = |slice|::copy_bytes_range(@key32[..], @mutable k16[..], 0, 0, 16);
+        |gcm128|::seal(@k16, iv, aad, plaintext, out)
+    }
+}
+
+machine aead_open_profile(
+    profile: u16,
+    key32: @[u8; 32],
+    iv: @[u8; 12],
+    aad: @[u8],
+    sealed: @[u8],
+    plaintext_out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    transition {
+        profile == |dts|::SRTP_AEAD_AES_128_GCM -> open128(key32, iv, aad, sealed, plaintext_out),
+        profile == |dts|::SRTP_AEAD_AES_256_GCM -> |gcm256|::open(key32, iv, aad, sealed, plaintext_out),
+        _ -> false
+    }
+
+    machine open128(
+        key32: @[u8; 32],
+        iv: @[u8; 12],
+        aad: @[u8],
+        sealed: @[u8],
+        plaintext_out: @mutable [u8]
+    ) -> bool8 {
+        mutable k16: [u8; 16];
+        _ = |slice|::copy_bytes_range(@key32[..], @mutable k16[..], 0, 0, 16);
+        |gcm128|::open(@k16, iv, aad, sealed, plaintext_out)
+    }
+}
+
+// RFC 7714 §8.2: Protect an RTP packet -> [RTP header | ciphertext | 16B GCM tag].
+public machine protect_rtp(
+    ctx: @mutable SrtpContext,
+    rtp: @[u8],
+    out: @mutable [u8]
+) -> SrtpOutcome
+    ensures result.status != OK || (result.length >= 28 && result.length <= out.length)
+    ensures result.status == OK || result.length == 0
+    reaches none
+{
+    let hlen: u64 = rtp_header_length(rtp);
+    let supported: bool8 = ctx.profile == |dts|::SRTP_AEAD_AES_128_GCM || ctx.profile == |dts|::SRTP_AEAD_AES_256_GCM;
+    let fits: bool8 = out.length >= AEAD_TAG_LEN && rtp.length <= out.length - AEAD_TAG_LEN;
+    transition {
+        !ctx.active || !supported -> SrtpOutcome { status: UNSUPPORTED, length: 0, .. },
+        ctx.srtp_sent_count >= MAX_SRTP_INDEX -> SrtpOutcome { status: LIFETIME_EXCEEDED, length: 0, .. },
+        hlen == 0 -> SrtpOutcome { status: INVALID, length: 0, .. },
+        !fits -> SrtpOutcome { status: SHORT_BUFFER, length: 0, .. },
+        _ -> run_protect(ctx, rtp, hlen, out)
+    }
+
+    machine run_protect(
+        ctx: @mutable SrtpContext,
+        rtp: @[u8],
+        hlen: u64,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires hlen >= 12 && hlen <= rtp.length && out.length >= AEAD_TAG_LEN && rtp.length <= out.length - AEAD_TAG_LEN
+        ensures result.status != OK || (result.length >= 28 && result.length <= out.length)
+        ensures result.status == OK || result.length == 0
+    {
+        let seq: u16 = |be|::word(rtp, 2);
+        let ssrc: u32 = |be|::dword(rtp, 8);
+        let est: IndexEstimate = estimate_packet_index(ctx.roc, ctx.s_l, ctx.has_received, seq);
+        transition !est.ok {
+            true -> SrtpOutcome { status: LIFETIME_EXCEEDED, length: 0, .. },
+            false -> seal_packet(ctx, rtp, hlen, ssrc, seq, est, out)
+        }
+    }
+
+    machine seal_packet(
+        ctx: @mutable SrtpContext,
+        rtp: @[u8],
+        hlen: u64,
+        ssrc: u32,
+        seq: u16,
+        est: IndexEstimate,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires hlen >= 12 && hlen <= rtp.length && out.length >= AEAD_TAG_LEN && rtp.length <= out.length - AEAD_TAG_LEN
+        ensures result.status != OK || (result.length >= 28 && result.length <= out.length)
+        ensures result.status == OK || result.length == 0
+    {
+        let iv: [u8; 12] = build_srtp_iv(@ctx.srtp_salt, ssrc, est.roc, seq);
+        let pt_len: u64 = rtp.length - hlen;
+        let expected_sealed: u64 = pt_len + AEAD_TAG_LEN;
+        let hdr_ok: bool8 = |slice|::copy_bytes_range(rtp, out, 0, 0, hlen);
+        let sealed_len: u64 = match hdr_ok {
+            true -> aead_seal_profile(ctx.profile, @ctx.srtp_key, @iv, @rtp[0..hlen], @rtp[hlen..rtp.length], @mutable out[hlen..rtp.length + AEAD_TAG_LEN]),
+            false -> 0
+        };
+        transition hdr_ok && sealed_len == expected_sealed {
+            true -> finish_protect(ctx, rtp.length + AEAD_TAG_LEN, ssrc, seq, est),
+            false -> SrtpOutcome { status: INVALID, length: 0, .. }
+        }
+    }
+
+    machine finish_protect(
+        ctx: @mutable SrtpContext,
+        total_len: u64,
+        ssrc: u32,
+        seq: u16,
+        est: IndexEstimate
+    ) -> SrtpOutcome
+        requires total_len >= 28
+        ensures result.status == OK && result.length == total_len
+    {
+        match !ctx.has_received || est.roc > ctx.roc || (est.roc == ctx.roc && seq > ctx.s_l) {
+            true -> {
+                ctx.has_received = true;
+                ctx.roc = est.roc;
+                ctx.s_l = seq;
+            },
+            false -> {}
+        };
+        ctx.srtp_sent_count = ctx.srtp_sent_count +| 1;
+        SrtpOutcome { status: OK, length: total_len, index: est.index, ssrc: ssrc }
+    }
+}
+
+// RFC 7714 §8.2 / §5.3 + RFC 3711 §3.3.2:
+// Verify replay (read-only), verify 16B GCM tag in constant time before releasing plaintext,
+// and commit anti-replay window + ROC update ONLY after AEAD authentication succeeds.
+public machine unprotect_rtp(
+    ctx: @mutable SrtpContext,
+    srtp_pkt: @[u8],
+    out: @mutable [u8]
+) -> SrtpOutcome
+    ensures result.status != OK || (result.length >= 12 && result.length <= out.length)
+    ensures result.status == OK
+        || (result.length == 0 && ctx.rtp_replay.highest == old(ctx.rtp_replay.highest) && ctx.rtp_replay.bitmap == old(ctx.rtp_replay.bitmap))
+    reaches none
+{
+    let hlen: u64 = rtp_header_length(srtp_pkt);
+    let supported: bool8 = ctx.profile == |dts|::SRTP_AEAD_AES_128_GCM || ctx.profile == |dts|::SRTP_AEAD_AES_256_GCM;
+    let has_tag: bool8 = hlen >= 12 && srtp_pkt.length >= AEAD_TAG_LEN && hlen <= srtp_pkt.length - AEAD_TAG_LEN;
+    let out_len: u64 = match has_tag {
+        true -> srtp_pkt.length - AEAD_TAG_LEN,
+        false -> 0
+    };
+    transition {
+        !ctx.active || !supported -> SrtpOutcome { status: UNSUPPORTED, length: 0, .. },
+        !has_tag -> SrtpOutcome { status: INVALID, length: 0, .. },
+        out.length < out_len -> SrtpOutcome { status: SHORT_BUFFER, length: 0, .. },
+        _ -> run_unprotect(ctx, srtp_pkt, hlen, out_len, out)
+    }
+
+    machine run_unprotect(
+        ctx: @mutable SrtpContext,
+        srtp_pkt: @[u8],
+        hlen: u64,
+        out_len: u64,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires hlen >= 12
+            && srtp_pkt.length >= AEAD_TAG_LEN
+            && hlen <= srtp_pkt.length - AEAD_TAG_LEN
+            && out_len == srtp_pkt.length - AEAD_TAG_LEN
+            && out_len <= out.length
+        ensures result.status != OK || (result.length >= 12 && result.length <= out.length)
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtp_replay.highest == old(ctx.rtp_replay.highest) && ctx.rtp_replay.bitmap == old(ctx.rtp_replay.bitmap))
+    {
+        let seq: u16 = |be|::word(srtp_pkt, 2);
+        let ssrc: u32 = |be|::dword(srtp_pkt, 8);
+        let est: IndexEstimate = estimate_packet_index(ctx.roc, ctx.s_l, ctx.has_received, seq);
+        let fresh: bool8 = est.ok && replay_check(@ctx.rtp_replay, est.index);
+        transition {
+            !est.ok -> SrtpOutcome { status: LIFETIME_EXCEEDED, length: 0, .. },
+            !fresh -> SrtpOutcome { status: REPLAY, length: 0, .. },
+            _ -> verify_and_open(ctx, srtp_pkt, hlen, out_len, ssrc, seq, est, out)
+        }
+    }
+
+    machine verify_and_open(
+        ctx: @mutable SrtpContext,
+        srtp_pkt: @[u8],
+        hlen: u64,
+        out_len: u64,
+        ssrc: u32,
+        seq: u16,
+        est: IndexEstimate,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires hlen >= 12
+            && srtp_pkt.length >= AEAD_TAG_LEN
+            && hlen <= srtp_pkt.length - AEAD_TAG_LEN
+            && out_len == srtp_pkt.length - AEAD_TAG_LEN
+            && out_len <= out.length
+        ensures result.status != OK || (result.length >= 12 && result.length <= out.length)
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtp_replay.highest == old(ctx.rtp_replay.highest) && ctx.rtp_replay.bitmap == old(ctx.rtp_replay.bitmap))
+    {
+        let iv: [u8; 12] = build_srtp_iv(@ctx.srtp_salt, ssrc, est.roc, seq);
+        let opened: bool8 = aead_open_profile(
+            ctx.profile,
+            @ctx.srtp_key,
+            @iv,
+            @srtp_pkt[0..hlen],
+            @srtp_pkt[hlen..srtp_pkt.length],
+            @mutable out[hlen..out_len]
+        );
+        transition opened {
+            true -> commit_opened(ctx, srtp_pkt, hlen, out_len, ssrc, seq, est, out),
+            false -> SrtpOutcome { status: AUTH_FAILED, length: 0, .. }
+        }
+    }
+
+    machine commit_opened(
+        ctx: @mutable SrtpContext,
+        srtp_pkt: @[u8],
+        hlen: u64,
+        out_len: u64,
+        ssrc: u32,
+        seq: u16,
+        est: IndexEstimate,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires hlen >= 12 && hlen <= srtp_pkt.length && hlen <= out_len && out_len <= out.length
+        ensures result.status != OK || (result.length >= 12 && result.length <= out.length)
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtp_replay.highest == old(ctx.rtp_replay.highest) && ctx.rtp_replay.bitmap == old(ctx.rtp_replay.bitmap))
+    {
+        let hdr_ok: bool8 = |slice|::copy_bytes_range(srtp_pkt, out, 0, 0, hlen);
+        transition hdr_ok {
+            true -> commit_replay_rtp(ctx, out_len, ssrc, seq, est),
+            false -> SrtpOutcome { status: INVALID, length: 0, .. }
+        }
+    }
+
+    machine commit_replay_rtp(
+        ctx: @mutable SrtpContext,
+        out_len: u64,
+        ssrc: u32,
+        seq: u16,
+        est: IndexEstimate
+    ) -> SrtpOutcome
+        requires out_len >= 12
+        ensures result.status != OK || result.length == out_len
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtp_replay.highest == old(ctx.rtp_replay.highest) && ctx.rtp_replay.bitmap == old(ctx.rtp_replay.bitmap))
+    {
+        let committed: bool8 = replay_commit(@mutable ctx.rtp_replay, est.index);
+        transition committed {
+            true -> finish_unprotect(ctx, out_len, ssrc, seq, est),
+            false -> SrtpOutcome { status: REPLAY, length: 0, .. }
+        }
+    }
+
+    machine finish_unprotect(
+        ctx: @mutable SrtpContext,
+        out_len: u64,
+        ssrc: u32,
+        seq: u16,
+        est: IndexEstimate
+    ) -> SrtpOutcome
+        requires out_len >= 12
+        ensures result.status == OK && result.length == out_len
+    {
+        match !ctx.has_received || est.roc > ctx.roc || (est.roc == ctx.roc && seq > ctx.s_l) {
+            true -> {
+                ctx.has_received = true;
+                ctx.roc = est.roc;
+                ctx.s_l = seq;
+            },
+            false -> {}
+        };
+        SrtpOutcome { status: OK, length: out_len, index: est.index, ssrc: ssrc }
+    }
+}
+
+// RFC 7714 §9.2 (encrypt=true, E=1) & §9.3 (encrypt=false, E=0): Protect an RTCP compound packet.
+// Wire output: [RTCP header (8B) | ct_or_body | 16B GCM tag | (E || 31-bit SRTCP index)].
+public machine protect_rtcp(
+    ctx: @mutable SrtpContext,
+    rtcp: @[u8],
+    encrypt: bool8,
+    out: @mutable [u8]
+) -> SrtpOutcome
+    ensures result.status != OK || (result.length >= 28 && result.length <= out.length)
+    ensures result.status == OK || result.length == 0
+    reaches none
+{
+    let supported: bool8 = ctx.profile == |dts|::SRTP_AEAD_AES_128_GCM || ctx.profile == |dts|::SRTP_AEAD_AES_256_GCM;
+    let ver_ok: bool8 = rtcp.length >= 8 && rtcp.length <= MAX_RTCP_AAD - 4 && ((rtcp[0] >> 6) == 2u8);
+    let overhead: u64 = AEAD_TAG_LEN + SRTCP_TRAILER_LEN;
+    let fits: bool8 = out.length >= overhead && rtcp.length <= out.length - overhead;
+    transition {
+        !ctx.active || !supported -> SrtpOutcome { status: UNSUPPORTED, length: 0, .. },
+        ctx.srtcp_send_index >= MAX_SRTCP_INDEX -> SrtpOutcome { status: LIFETIME_EXCEEDED, length: 0, .. },
+        !ver_ok -> SrtpOutcome { status: INVALID, length: 0, .. },
+        !fits -> SrtpOutcome { status: SHORT_BUFFER, length: 0, .. },
+        _ -> run_protect_rtcp(ctx, rtcp, encrypt, out)
+    }
+
+    machine run_protect_rtcp(
+        ctx: @mutable SrtpContext,
+        rtcp: @[u8],
+        encrypt: bool8,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires rtcp.length >= 8
+            && rtcp.length <= MAX_RTCP_AAD - 4
+            && out.length >= AEAD_TAG_LEN + SRTCP_TRAILER_LEN
+            && rtcp.length <= out.length - (AEAD_TAG_LEN + SRTCP_TRAILER_LEN)
+        ensures result.status != OK || (result.length >= 28 && result.length <= out.length)
+        ensures result.status == OK || result.length == 0
+    {
+        let ssrc: u32 = |be|::dword(rtcp, 4);
+        let idx31: u32 = ctx.srtcp_send_index & MAX_SRTCP_INDEX;
+        let e_word: u32 = match encrypt {
+            true -> 0x80000000u32 | idx31,
+            false -> idx31
+        };
+        let iv: [u8; 12] = build_srtcp_iv(@ctx.srtcp_salt, ssrc, idx31);
+        mutable aad_buf: [u8; 2048];
+        let aad_prefix: u64 = match encrypt {
+            true -> 8,
+            false -> rtcp.length
+        };
+        let aad_len: u64 = aad_prefix + 4;
+        let aad_ok: bool8 = |slice|::copy_bytes_range(rtcp, @mutable aad_buf[..], 0, 0, aad_prefix);
+        |be|::put32(@mutable aad_buf[..], aad_prefix, e_word);
+        let hdr_ok: bool8 = aad_ok && |slice|::copy_bytes_range(rtcp, out, 0, 0, aad_prefix);
+        let pt_len: u64 = rtcp.length - aad_prefix;
+        let sealed_len: u64 = match hdr_ok {
+            true ->
+                aead_seal_profile(
+                    ctx.profile,
+                    @ctx.srtcp_key,
+                    @iv,
+                    @aad_buf[0..aad_len],
+                    @rtcp[aad_prefix..rtcp.length],
+                    @mutable out[aad_prefix..rtcp.length + AEAD_TAG_LEN]
+                ),
+            false -> 0
+        };
+        let total_len: u64 = rtcp.length + AEAD_TAG_LEN + SRTCP_TRAILER_LEN;
+        transition hdr_ok && sealed_len == pt_len + AEAD_TAG_LEN {
+            true -> finish_protect_rtcp(ctx, out, rtcp.length + AEAD_TAG_LEN, total_len, e_word, idx31, ssrc),
+            false -> SrtpOutcome { status: INVALID, length: 0, .. }
+        }
+    }
+
+    machine finish_protect_rtcp(
+        ctx: @mutable SrtpContext,
+        out: @mutable [u8],
+        trailer_off: u64,
+        total_len: u64,
+        e_word: u32,
+        idx31: u32,
+        ssrc: u32
+    ) -> SrtpOutcome
+        requires total_len >= 28 && total_len <= out.length && trailer_off == total_len - 4
+        ensures result.status == OK && result.length == total_len
+    {
+        |be|::put32(out, trailer_off, e_word);
+        ctx.srtcp_send_index = ctx.srtcp_send_index +| 1u32;
+        SrtpOutcome {
+            status: OK,
+            length: total_len,
+            index: idx31 as u64,
+            ssrc: ssrc
+        }
+    }
+}
+
+// RFC 7714 §9.2 / §9.3: Authenticate (and decrypt if E=1) an SRTCP compound packet.
+// Commits rtcp_replay ONLY after constant-time AEAD tag verification succeeds.
+public machine unprotect_rtcp(
+    ctx: @mutable SrtpContext,
+    srtcp: @[u8],
+    out: @mutable [u8]
+) -> SrtpOutcome
+    ensures result.status != OK || (result.length >= 8 && result.length <= out.length)
+    ensures result.status == OK
+        || (result.length == 0 && ctx.rtcp_replay.highest == old(ctx.rtcp_replay.highest) && ctx.rtcp_replay.bitmap == old(ctx.rtcp_replay.bitmap))
+    reaches none
+{
+    let supported: bool8 = ctx.profile == |dts|::SRTP_AEAD_AES_128_GCM || ctx.profile == |dts|::SRTP_AEAD_AES_256_GCM;
+    let overhead: u64 = AEAD_TAG_LEN + SRTCP_TRAILER_LEN;
+    let ver_ok: bool8 = srtcp.length >= 8 + overhead && srtcp.length - overhead <= MAX_RTCP_AAD - 4 && ((srtcp[0] >> 6) == 2u8);
+    let out_len: u64 = match ver_ok {
+        true -> srtcp.length - overhead,
+        false -> 0
+    };
+    transition {
+        !ctx.active || !supported -> SrtpOutcome { status: UNSUPPORTED, length: 0, .. },
+        !ver_ok -> SrtpOutcome { status: INVALID, length: 0, .. },
+        out.length < out_len -> SrtpOutcome { status: SHORT_BUFFER, length: 0, .. },
+        _ -> run_unprotect_rtcp(ctx, srtcp, out_len, out)
+    }
+
+    machine run_unprotect_rtcp(
+        ctx: @mutable SrtpContext,
+        srtcp: @[u8],
+        out_len: u64,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires out_len >= 8 && out_len <= MAX_RTCP_AAD - 4 && srtcp.length == out_len + AEAD_TAG_LEN + SRTCP_TRAILER_LEN && out_len <= out.length
+        ensures result.status != OK || (result.length >= 8 && result.length <= out.length)
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtcp_replay.highest == old(ctx.rtcp_replay.highest) && ctx.rtcp_replay.bitmap == old(ctx.rtcp_replay.bitmap))
+    {
+        let ssrc: u32 = |be|::dword(srtcp, 4);
+        let e_word: u32 = |be|::dword(srtcp, out_len + AEAD_TAG_LEN);
+        let encrypted: bool8 = (e_word & 0x80000000u32) != 0u32;
+        let idx31: u32 = e_word & MAX_SRTCP_INDEX;
+        let fresh: bool8 = replay_check(@ctx.rtcp_replay, idx31 as u64);
+        transition !fresh {
+            true -> SrtpOutcome { status: REPLAY, length: 0, .. },
+            false -> verify_rtcp(ctx, srtcp, out_len, ssrc, e_word, encrypted, idx31, out)
+        }
+    }
+
+    machine verify_rtcp(
+        ctx: @mutable SrtpContext,
+        srtcp: @[u8],
+        out_len: u64,
+        ssrc: u32,
+        e_word: u32,
+        encrypted: bool8,
+        idx31: u32,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires out_len >= 8 && out_len <= MAX_RTCP_AAD - 4 && srtcp.length == out_len + AEAD_TAG_LEN + SRTCP_TRAILER_LEN && out_len <= out.length
+        ensures result.status != OK || (result.length >= 8 && result.length <= out.length)
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtcp_replay.highest == old(ctx.rtcp_replay.highest) && ctx.rtcp_replay.bitmap == old(ctx.rtcp_replay.bitmap))
+    {
+        let iv: [u8; 12] = build_srtcp_iv(@ctx.srtcp_salt, ssrc, idx31);
+        mutable aad_buf: [u8; 2048];
+        let aad_prefix: u64 = match encrypted {
+            true -> 8,
+            false -> out_len
+        };
+        let aad_len: u64 = aad_prefix + 4;
+        let aad_ok: bool8 = |slice|::copy_bytes_range(srtcp, @mutable aad_buf[..], 0, 0, aad_prefix);
+        |be|::put32(@mutable aad_buf[..], aad_prefix, e_word);
+        let opened: bool8 = aad_ok && aead_open_profile(
+            ctx.profile,
+            @ctx.srtcp_key,
+            @iv,
+            @aad_buf[0..aad_len],
+            @srtcp[aad_prefix..out_len + AEAD_TAG_LEN],
+            @mutable out[aad_prefix..out_len]
+        );
+        transition opened {
+            true -> commit_rtcp(ctx, srtcp, aad_prefix, out_len, ssrc, idx31, out),
+            false -> SrtpOutcome { status: AUTH_FAILED, length: 0, .. }
+        }
+    }
+
+    machine commit_rtcp(
+        ctx: @mutable SrtpContext,
+        srtcp: @[u8],
+        aad_prefix: u64,
+        out_len: u64,
+        ssrc: u32,
+        idx31: u32,
+        out: @mutable [u8]
+    ) -> SrtpOutcome
+        requires aad_prefix <= out_len && out_len >= 8 && out_len <= srtcp.length && out_len <= out.length
+        ensures result.status != OK || (result.length >= 8 && result.length <= out.length)
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtcp_replay.highest == old(ctx.rtcp_replay.highest) && ctx.rtcp_replay.bitmap == old(ctx.rtcp_replay.bitmap))
+    {
+        let hdr_ok: bool8 = |slice|::copy_bytes_range(srtcp, out, 0, 0, aad_prefix);
+        transition hdr_ok {
+            true -> commit_replay_rtcp(ctx, out_len, ssrc, idx31),
+            false -> SrtpOutcome { status: INVALID, length: 0, .. }
+        }
+    }
+
+    machine commit_replay_rtcp(
+        ctx: @mutable SrtpContext,
+        out_len: u64,
+        ssrc: u32,
+        idx31: u32
+    ) -> SrtpOutcome
+        requires out_len >= 8
+        ensures result.status != OK || result.length == out_len
+        ensures result.status == OK
+            || (result.length == 0 && ctx.rtcp_replay.highest == old(ctx.rtcp_replay.highest) && ctx.rtcp_replay.bitmap == old(ctx.rtcp_replay.bitmap))
+    {
+        let committed: bool8 = replay_commit(@mutable ctx.rtcp_replay, idx31 as u64);
+        transition committed {
+            true -> SrtpOutcome { status: OK, length: out_len, index: idx31 as u64, ssrc: ssrc },
+            false -> SrtpOutcome { status: REPLAY, length: 0, .. }
+        }
+    }
+}

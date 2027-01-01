@@ -12,6 +12,7 @@ use {system}/time/time_host.omg as timer;
 use {network_host}/datagram.omg as udp;
 use {network_ice_full}/agent.omg as ice;
 use {network_ice_full}/dtls_srtp.omg as srtp;
+use {network_ice_full}/srtp.omg as media;
 use {network_stun}/envelope.omg as env;
 use {network_stun}/wire.omg as stun;
 use {network_stun_auth}/binding.omg;
@@ -841,35 +842,15 @@ machine run_ice_mode(
     }
 }
 
-machine run_srtp_mode(
-) -> i32 {
-    mutable c_hex: [u8; 64];
-    mutable s_hex: [u8; 64];
-    mutable exp_hex: [u8; 256];
-    let c_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2, @mutable c_hex[..]);
-    let s_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3, @mutable s_hex[..]);
-    let profile_num: u64 = read_arg_u64(4);
-    let e_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5, @mutable exp_hex[..]);
-    let stun_b0: u64 = read_arg_u64(6);
-    let dtls_b0: u64 = read_arg_u64(7);
-    let rtp_b0: u64 = read_arg_u64(8);
-    let c_hlen: u64 = match c_arg {
-        |args|::ArgumentRead::Ok { length } ->
-            match length <= 64 {
-                true -> length,
-                false -> 0
-            },
-        _ -> 0
-    };
-    let s_hlen: u64 = match s_arg {
-        |args|::ArgumentRead::Ok { length } ->
-            match length <= 64 {
-                true -> length,
-                false -> 0
-            },
-        _ -> 0
-    };
-    let e_hlen: u64 = match e_arg {
+machine read_arg_hex(
+    arg_idx: u64,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+{
+    mutable hex_buf: [u8; 256];
+    let arg_res: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_idx, @mutable hex_buf[..]);
+    let hlen: u64 = match arg_res {
         |args|::ArgumentRead::Ok { length } ->
             match length <= 256 {
                 true -> length,
@@ -877,12 +858,26 @@ machine run_srtp_mode(
             },
         _ -> 0
     };
+    decode_hex(@hex_buf[..hlen], dst)
+}
+
+machine run_srtp_mode(
+) -> i32 {
     mutable c_bytes: [u8; 32];
     mutable s_bytes: [u8; 32];
     mutable exp_bytes: [u8; 128];
-    let c_len: u64 = decode_hex(@c_hex[..c_hlen], @mutable c_bytes[..]);
-    let s_len: u64 = decode_hex(@s_hex[..s_hlen], @mutable s_bytes[..]);
-    let e_len: u64 = decode_hex(@exp_hex[..e_hlen], @mutable exp_bytes[..]);
+    mutable rtp_in: [u8; 128];
+    mutable rtcp_in: [u8; 128];
+    let c_len: u64 = read_arg_hex(2, @mutable c_bytes[..]);
+    let s_len: u64 = read_arg_hex(3, @mutable s_bytes[..]);
+    let profile_num: u64 = read_arg_u64(4);
+    let e_len: u64 = read_arg_hex(5, @mutable exp_bytes[..]);
+    let stun_b0: u64 = read_arg_u64(6);
+    let dtls_b0: u64 = read_arg_u64(7);
+    let rtp_b0: u64 = read_arg_u64(8);
+    let rtp_len: u64 = read_arg_hex(9, @mutable rtp_in[..]);
+    let rtcp_len: u64 = read_arg_hex(10, @mutable rtcp_in[..]);
+
     let c_ext: |srtp|::UseSrtpExt = |srtp|::parse_use_srtp_ext(@c_bytes[..c_len]);
     let s_ext: |srtp|::UseSrtpExt = |srtp|::parse_use_srtp_ext(@s_bytes[..s_len]);
     mutable rt_buf: [u8; 32];
@@ -901,9 +896,82 @@ machine run_srtp_mode(
     let ks_unk: |srtp|::SrtpKeySet = |srtp|::slice_srtp_keys(0x9999u16, @exp_bytes[..e_len]);
     let demux_ok: bool8 = stun_b0 <= 255 && dtls_b0 <= 255 && rtp_b0 <= 255 && |srtp|::demux_datagram(stun_b0 as u8) == |srtp|::DEMUX_STUN && |srtp|::demux_datagram(dtls_b0 as u8) == |srtp|::DEMUX_DTLS
         && |srtp|::demux_datagram(rtp_b0 as u8) == |srtp|::DEMUX_RTP_RTCP;
+
+    // Derive RFC 7714 SRTP/SRTCP AEAD-AES-GCM session contexts from live OpenSSL DTLS-SRTP exported keys
+    let key_slice_ok: bool8 = ks.status == |srtp|::OK && ks.key_length <= 32 && ks.salt_length <= 12;
+    let klen: u64 = match key_slice_ok {
+        true -> ks.key_length,
+        false -> 0
+    };
+    let slen: u64 = match key_slice_ok {
+        true -> ks.salt_length,
+        false -> 0
+    };
+    mutable cli_tx: |media|::SrtpContext = |media|::derive_session_keys(prof_u16, @ks.client_write_key[..klen], @ks.client_write_salt[..slen]);
+    mutable srv_rx: |media|::SrtpContext = |media|::derive_session_keys(prof_u16, @ks.client_write_key[..klen], @ks.client_write_salt[..slen]);
+    mutable srv_tx: |media|::SrtpContext = |media|::derive_session_keys(prof_u16, @ks.server_write_key[..klen], @ks.server_write_salt[..slen]);
+    mutable cli_rx: |media|::SrtpContext = |media|::derive_session_keys(prof_u16, @ks.server_write_key[..klen], @ks.server_write_salt[..slen]);
+
+    mutable srtp_wire: [u8; 160];
+    mutable rtp_dec: [u8; 160];
+    let p_rtp: |media|::SrtpOutcome = |media|::protect_rtp(@mutable cli_tx, @rtp_in[..rtp_len], @mutable srtp_wire[..]);
+    let rtp_wire_len: u64 = match p_rtp.status == |media|::OK && p_rtp.length <= 160 {
+        true -> p_rtp.length,
+        false -> 0
+    };
+    // Tamper 1 bit in SRTP wire packet -> AUTH_FAILED and replay window untouched
+    match rtp_wire_len >= 28 {
+        true -> {
+            srtp_wire[rtp_wire_len - 1] = srtp_wire[rtp_wire_len - 1] ^ 0x01u8;
+        },
+        false -> {}
+    };
+    let bad_rtp: |media|::SrtpOutcome = |media|::unprotect_rtp(@mutable srv_rx, @srtp_wire[..rtp_wire_len], @mutable rtp_dec[..]);
+    match rtp_wire_len >= 28 {
+        true -> {
+            srtp_wire[rtp_wire_len - 1] = srtp_wire[rtp_wire_len - 1] ^ 0x01u8;
+        },
+        false -> {}
+    };
+    let u_rtp: |media|::SrtpOutcome = |media|::unprotect_rtp(@mutable srv_rx, @srtp_wire[..rtp_wire_len], @mutable rtp_dec[..]);
+    let rep_rtp: |media|::SrtpOutcome = |media|::unprotect_rtp(@mutable srv_rx, @srtp_wire[..rtp_wire_len], @mutable rtp_dec[..]);
+
+    mutable srtcp_wire: [u8; 160];
+    mutable rtcp_dec: [u8; 160];
+    let p_rtcp: |media|::SrtpOutcome = |media|::protect_rtcp(@mutable srv_tx, @rtcp_in[..rtcp_len], true, @mutable srtcp_wire[..]);
+    let rtcp_wire_len: u64 = match p_rtcp.status == |media|::OK && p_rtcp.length <= 160 {
+        true -> p_rtcp.length,
+        false -> 0
+    };
+    match rtcp_wire_len >= 28 {
+        true -> {
+            srtcp_wire[rtcp_wire_len - 5] = srtcp_wire[rtcp_wire_len - 5] ^ 0x01u8;
+        },
+        false -> {}
+    };
+    let bad_rtcp: |media|::SrtpOutcome = |media|::unprotect_rtcp(@mutable cli_rx, @srtcp_wire[..rtcp_wire_len], @mutable rtcp_dec[..]);
+    match rtcp_wire_len >= 28 {
+        true -> {
+            srtcp_wire[rtcp_wire_len - 5] = srtcp_wire[rtcp_wire_len - 5] ^ 0x01u8;
+        },
+        false -> {}
+    };
+    let u_rtcp: |media|::SrtpOutcome = |media|::unprotect_rtcp(@mutable cli_rx, @srtcp_wire[..rtcp_wire_len], @mutable rtcp_dec[..]);
+    let rep_rtcp: |media|::SrtpOutcome = |media|::unprotect_rtcp(@mutable cli_rx, @srtcp_wire[..rtcp_wire_len], @mutable rtcp_dec[..]);
+
+    |media|::clear_context(@mutable cli_tx);
+    |media|::clear_context(@mutable srv_rx);
+    |media|::clear_context(@mutable srv_tx);
+    |media|::clear_context(@mutable cli_rx);
+
+    let media_ok: bool8 = rtp_len >= 12 && rtcp_len >= 8 && p_rtp.status == |media|::OK && bad_rtp.status == |media|::AUTH_FAILED && u_rtp.status == |media|::OK
+        && u_rtp.length == rtp_len && |slice|::bytes_equal(@rtp_dec[..u_rtp.length], @rtp_in[..rtp_len]) && rep_rtp.status == |media|::REPLAY
+        && p_rtcp.status == |media|::OK && bad_rtcp.status == |media|::AUTH_FAILED && u_rtcp.status == |media|::OK && u_rtcp.length == rtcp_len
+        && |slice|::bytes_equal(@rtcp_dec[..u_rtcp.length], @rtcp_in[..rtcp_len]) && rep_rtcp.status == |media|::REPLAY && !cli_tx.active && !srv_rx.active;
+
     let all_ok: bool8 = c_len > 0 && s_len > 0 && e_len > 0 && c_ext.status == |srtp|::OK && s_ext.status == |srtp|::OK && s_ext.profile_count == 1
-        && s_ext.profiles[0] == prof_u16 && rt_match && ks.status == |srtp|::OK && ks.key_length <= 32 && ks.salt_length <= 14 && ks_short.status == |srtp|::INVALID
-        && ks_short.key_length == 0 && ks_unk.status == |srtp|::UNSUPPORTED && ks_unk.key_length == 0 && demux_ok;
+        && s_ext.profiles[0] == prof_u16 && rt_match && key_slice_ok && ks_short.status == |srtp|::INVALID && ks_short.key_length == 0 && ks_unk.status == |srtp|::UNSUPPORTED
+        && ks_unk.key_length == 0 && demux_ok && media_ok;
     let code: i32 = match all_ok {
         false -> 10,
         true -> {
@@ -924,7 +992,11 @@ machine run_srtp_mode(
             append_hex(@mutable out, @ks.client_write_salt[..ks.salt_length]);
             append_bytes(@mutable out, "\",\"server_write_salt\":\"");
             append_hex(@mutable out, @ks.server_write_salt[..ks.salt_length]);
-            append_bytes(@mutable out, "\",\"demux_ok\":true}\n");
+            append_bytes(@mutable out, "\",\"srtp_hex\":\"");
+            append_hex(@mutable out, @srtp_wire[..rtp_wire_len]);
+            append_bytes(@mutable out, "\",\"srtcp_hex\":\"");
+            append_hex(@mutable out, @srtcp_wire[..rtcp_wire_len]);
+            append_bytes(@mutable out, "\",\"demux_ok\":true,\"media_ok\":true}\n");
             flush_out(@out);
             0
         }
