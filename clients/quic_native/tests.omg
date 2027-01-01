@@ -338,6 +338,7 @@ machine run_full_handshake(
     check(|qsess|::client_set_utc_time(@mutable cli, 1798761600i64));
     // Pre-ESTABLISHED send_stream_packet and initiate_key_update MUST be refused!
     check(|qsess|::send_stream_packet(@mutable cli, 0, "early", false, 105, @mutable pkt_buf[..]) == 0);
+    check(|qsess|::send_0rtt_stream_packet(@mutable cli, 0, "early", false, 105, @mutable pkt_buf[..]) == 0);
     check(!|qsess|::initiate_key_update(@mutable cli));
 
     // 2. Server accepts Initial, emits coalesced [Server Initial || Server Handshake].
@@ -357,18 +358,38 @@ machine run_full_handshake(
     // 3. Client verifies Initial + Handshake + CA + SAN + UTC + CertificateVerify + Server Finished -> emits Client Finished!
     let cli_out: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli, @srv_flight[0..srv_out.flight_len], 120, @mutable cli_hs[..]);
     check(cli_out.ok && cli_out.flight_len > 60 && cli.state == |qsess|::STATE_ESTABLISHED);
-    check(cli.cert_verified == 1u8 && cli.cv_verified == 1u8 && cli.time_verified == 1u8);
+    check(cli.cert_verified == 1u8 && cli.cv_verified == 1u8 && cli.time_verified == 1u8 && cli.has_resumption_master == 1u8);
     // Both sides derived identical 1-RTT application secrets!
     check(|kdf|::ct_eq32(@cli.client_app_secret[..], @srv.client_app_secret[..]));
     check(|kdf|::ct_eq32(@cli.server_app_secret[..], @srv.server_app_secret[..]));
 
     // 4. Server verifies Client Finished -> emits 1-RTT HANDSHAKE_DONE!
     let srv_fin: |qsess|::StepOutcome = |qsess|::server_receive_client_finished(@mutable srv, @cli_hs[0..cli_out.flight_len], 130, @mutable srv_done[..]);
-    check(srv_fin.ok && srv_fin.handshake_done && srv_fin.flight_len >= 25 && srv.state == |qsess|::STATE_ESTABLISHED);
+    check(srv_fin.ok && srv_fin.handshake_done && srv_fin.flight_len >= 25 && srv.state == |qsess|::STATE_ESTABLISHED && srv.has_resumption_master == 1u8);
+    check(|kdf|::ct_eq32(@cli.resumption_master_secret[..], @srv.resumption_master_secret[..]));
 
-    // 5. Client receives 1-RTT HANDSHAKE_DONE!
+    // 5. Client receives 1-RTT HANDSHAKE_DONE and Server issues 1-RTT NewSessionTicket (early_data=0xffffffff) -> matching derived PSK!
     let hd_ev: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli, @srv_done[0..srv_fin.flight_len], 140);
     check(hd_ev.ok && hd_ev.handshake_done && cli.transport.handshake_confirmed);
+    mutable nst_pkt: [u8; 768];
+    mutable srv_ticket: |qsess|::ResumptionTicket;
+    let nst_nonce: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8];
+    let nst_out: |qsess|::StepOutcome = |qsess|::server_issue_session_ticket(
+        @mutable srv,
+        3600u32,
+        0x11223344u32,
+        @nst_nonce[..],
+        "omega-quic-session-ticket-v1-opaque-payload",
+        true,
+        142,
+        @mutable nst_pkt[..],
+        @mutable srv_ticket
+    );
+    check(nst_out.ok && nst_out.flight_len > 0 && srv_ticket.valid && srv_ticket.early_data_allowed);
+    let cli_nst: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli, @nst_pkt[0..nst_out.flight_len], 145);
+    check(cli_nst.ok && cli.has_ticket == 1u8 && cli.received_ticket.valid && cli.received_ticket.early_data_allowed);
+    check(|kdf|::ct_eq32(@cli.received_ticket.psk[..], @srv_ticket.psk[..]));
+    check(cli.received_ticket.ticket_len == srv_ticket.ticket_len);
 
     // 6. Client sends encrypted 1-RTT STREAM 0 request -> Server decrypts and reads exact bytes!
     let req_pkt: u64 = |qsess|::send_stream_packet(@mutable cli, 0, "GET /quic-verified\r\n", true, 150, @mutable pkt_buf[..]);
@@ -739,4 +760,253 @@ machine test_version_negotiation_and_expiry()
     check(|qsess|::client_set_utc_time(@mutable cli, 2208988800i64));
     let r_exp: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli, @srv_flight[0..srv_out.flight_len], 120, @mutable cli_hs[..]);
     check(!r_exp.ok && r_exp.error == |qsess|::ERR_CERT_EXPIRED && cli.state == |qsess|::STATE_FAILED);
+}
+
+machine build_test_ticket(
+) -> |qsess|::ResumptionTicket {
+    mutable ticket_bytes: [u8; 512];
+    let ticket_str: @[u8] = "omega-quic-session-ticket-v1-opaque-payload";
+    _ = |slice|::copy_bytes_range(ticket_str, @mutable ticket_bytes[..], 0, 0, ticket_str.length);
+    mutable alpn_bytes: [u8; 32];
+    alpn_bytes[0] = 0x68u8;
+    alpn_bytes[1] = 0x33u8;
+    mutable sni_bytes: [u8; 128];
+    let sni_str: @[u8] = "tls13.example.test";
+    _ = |slice|::copy_bytes_range(sni_str, @mutable sni_bytes[..], 0, 0, sni_str.length);
+    |qsess|::ResumptionTicket {
+        valid: true,
+        cipher_alg: |qcrypto|::CIPHER_AES128_GCM,
+        early_data_allowed: true,
+        ticket_lifetime: 3600u32,
+        ticket_age_add: 0x11223344u32,
+        ticket: ticket_bytes,
+        ticket_len: ticket_str.length,
+        psk: fill32(0x9au8),
+        alpn: alpn_bytes,
+        alpn_len: 2,
+        sni: sni_bytes,
+        sni_len: sni_str.length
+    }
+}
+
+// 7. Full RFC 9001 / RFC 8446 0-RTT Early Data & TLS 1.3 PSK Session Resumption:
+//    client_begin_0rtt (explicit ticket_age_ms, zero ambient clock) + send_0rtt_stream_packet ->
+//    server_accept_initial_with_psk + server_receive_0rtt_packet (delivers 0-RTT STREAM before
+//    Client Finished!) -> 2-message PSK Server Handshake flight -> shared PN space 1-RTT response.
+//    (NewSessionTicket issuance & matching PSK derivation are verified in run_full_handshake.)
+machine test_quic_0rtt_psk_resumption()
+    satisfies QuicNativeTests::run
+{
+    let c_cid2: [u8; 8] = [0x91u8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8];
+    let init_dcid2: [u8; 8] = [0xa1u8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8, 0xa8u8];
+    let s_cid2: [u8; 8] = [0xb1u8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8];
+    let c_rand2: [u8; 32] = fill32(0x55u8);
+    let c_priv2: [u8; 32] = fill32(0x66u8);
+    let s_rand2: [u8; 32] = fill32(0x77u8);
+    let s_priv2: [u8; 32] = fill32(0x88u8);
+    let leaf_seed: [u8; 32] = fill32(0xb1u8);
+    let leaf_der: [u8; 238] = build_ed25519_leaf_cert();
+    let ticket: |qsess|::ResumptionTicket = build_test_ticket();
+
+    mutable cli2: |qsess|::QuicSession;
+    mutable srv2: |qsess|::QuicSession;
+    mutable init2: [u8; 1400];
+    mutable early_pkt: [u8; 256];
+    mutable srv_f2: [u8; 2048];
+    mutable cli_hs2: [u8; 256];
+    mutable hd2: [u8; 128];
+    mutable resp2_pkt: [u8; 256];
+    mutable read_buf: [u8; 128];
+
+    // Client begins 0-RTT + PSK resumption (require_cert=true, no CA pin needed when PSK accepted!).
+    let i2_len: u64 = |qsess|::client_begin_0rtt(
+        @mutable cli2,
+        |qwire|::VERSION1,
+        @c_cid2,
+        @init_dcid2,
+        @c_rand2,
+        @c_priv2,
+        "tls13.example.test",
+        "h3",
+        true,
+        @ticket,
+        250u32,
+        200,
+        @mutable init2[..]
+    );
+    check(i2_len == 1200 && cli2.has_psk == 1u8 && cli2.early_keys_ready == 1u8);
+
+    // Emit 0-RTT EARLY stream packet BEFORE receiving any server flight!
+    let e_len: u64 = |qsess|::send_0rtt_stream_packet(@mutable cli2, 0, "GET /early-0rtt\r\n", true, 205, @mutable early_pkt[..]);
+    check(e_len > 0);
+    let e_hdr: |qwire|::Packet = |qwire|::read(@early_pkt[0..e_len], e_len);
+    check((e_hdr.status in |qwire|::Status::Complete) && e_hdr.kind == |qwire|::EARLY && e_hdr.version == |qwire|::VERSION1);
+
+    // Server accepts PSK + 0-RTT, decrypts 0-RTT STREAM before Client Finished, and emits 2-message PSK flight!
+    let s2_out: |qsess|::StepOutcome = |qsess|::server_accept_initial_with_psk(
+        @mutable srv2,
+        @s_cid2,
+        @s_rand2,
+        @s_priv2,
+        @leaf_der[..],
+        @leaf_seed,
+        @ticket,
+        @init2[0..i2_len],
+        210,
+        @mutable srv_f2[..]
+    );
+    check(s2_out.ok && s2_out.flight_len > 0 && srv2.psk_accepted == 1u8 && srv2.early_data_accepted == 1u8 && srv2.early_keys_ready == 1u8);
+    let s2_early: |qsess|::StepOutcome = |qsess|::server_receive_0rtt_packet(@mutable srv2, @early_pkt[0..e_len], 212);
+    check(s2_early.ok);
+    let r_early: |qtr|::ReadResult = |qsess|::read_stream_data(@srv2, 0, 0, @mutable read_buf[..]);
+    check(r_early.ok && r_early.fin && r_early.bytes_read == 17 && |slice|::bytes_equal(@read_buf[0..17], "GET /early-0rtt\r\n"));
+
+    // Client completes PSK handshake (EE + early_data + Finished) and exchanges 1-RTT reply in shared PN space!
+    let c2_out: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli2, @srv_f2[0..s2_out.flight_len], 220, @mutable cli_hs2[..]);
+    check(c2_out.ok && cli2.state == |qsess|::STATE_ESTABLISHED && cli2.psk_accepted == 1u8 && cli2.early_data_accepted == 1u8);
+    let s2_fin: |qsess|::StepOutcome = |qsess|::server_receive_client_finished(@mutable srv2, @cli_hs2[0..c2_out.flight_len], 230, @mutable hd2[..]);
+    check(s2_fin.ok && srv2.state == |qsess|::STATE_ESTABLISHED);
+    let c2_hd: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli2, @hd2[0..s2_fin.flight_len], 235);
+    check(c2_hd.ok && c2_hd.handshake_done);
+    let resp_len: u64 = |qsess|::send_stream_packet(@mutable srv2, 0, "200-0RTT-OK\r\n", true, 240, @mutable resp2_pkt[..]);
+    check(resp_len > 0);
+    let c2_resp: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli2, @resp2_pkt[0..resp_len], 245);
+    check(c2_resp.ok);
+    let r_resp: |qtr|::ReadResult = |qsess|::read_stream_data(@cli2, 0, 0, @mutable read_buf[..]);
+    check(r_resp.ok && r_resp.fin && r_resp.bytes_read == 13 && |slice|::bytes_equal(@read_buf[0..13], "200-0RTT-OK\r\n"));
+}
+
+// 8. Adversarial 0-RTT & PSK resumption refusals:
+//    - Forged PSK binder (1-bit PSK mismatch) -> server fails closed with ERR_BAD_PSK_BINDER
+//    - Unknown ticket -> server falls back to full Ed25519 handshake; unpinned client refuses ERR_CERT_MISMATCH
+machine test_quic_0rtt_binder_and_unpinned_fallback()
+    satisfies QuicNativeTests::run
+{
+    let c_cid2: [u8; 8] = [0x91u8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8];
+    let init_dcid2: [u8; 8] = [0xa1u8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8, 0xa8u8];
+    let s_cid2: [u8; 8] = [0xb1u8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8];
+    let c_rand2: [u8; 32] = fill32(0x55u8);
+    let c_priv2: [u8; 32] = fill32(0x66u8);
+    let s_rand2: [u8; 32] = fill32(0x77u8);
+    let s_priv2: [u8; 32] = fill32(0x88u8);
+    let leaf_seed: [u8; 32] = fill32(0xb1u8);
+    let leaf_der: [u8; 238] = build_ed25519_leaf_cert();
+    let cli_ticket: |qsess|::ResumptionTicket = build_test_ticket();
+    mutable bad_srv_ticket: |qsess|::ResumptionTicket = cli_ticket;
+    bad_srv_ticket.psk[0] = bad_srv_ticket.psk[0] ^ 0x01u8;
+    mutable unknown_ticket: |qsess|::ResumptionTicket;
+
+    mutable cli_fb1: |qsess|::QuicSession;
+    mutable srv_bad: |qsess|::QuicSession;
+    mutable srv_fb: |qsess|::QuicSession;
+    mutable init2: [u8; 1400];
+    mutable srv_f2: [u8; 2048];
+    mutable cli_hs2: [u8; 256];
+
+    let ifb_len: u64 = |qsess|::client_begin_0rtt(
+        @mutable cli_fb1,
+        |qwire|::VERSION1,
+        @c_cid2,
+        @init_dcid2,
+        @c_rand2,
+        @c_priv2,
+        "tls13.example.test",
+        "h3",
+        true,
+        @cli_ticket,
+        250u32,
+        300,
+        @mutable init2[..]
+    );
+    check(ifb_len == 1200);
+
+    // Forged PSK binder (1-bit PSK mismatch) -> server MUST fail closed with ERR_BAD_PSK_BINDER!
+    let sb_out: |qsess|::StepOutcome = |qsess|::server_accept_initial_with_psk(
+        @mutable srv_bad,
+        @s_cid2,
+        @s_rand2,
+        @s_priv2,
+        @leaf_der[..],
+        @leaf_seed,
+        @bad_srv_ticket,
+        @init2[0..ifb_len],
+        310,
+        @mutable srv_f2[..]
+    );
+    check(!sb_out.ok && sb_out.error == |qsess|::ERR_BAD_PSK_BINDER && srv_bad.state == |qsess|::STATE_FAILED);
+
+    // Unknown ticket -> server falls back to full Ed25519 handshake; unpinned client MUST refuse!
+    let sfb_out: |qsess|::StepOutcome = |qsess|::server_accept_initial_with_psk(
+        @mutable srv_fb,
+        @s_cid2,
+        @s_rand2,
+        @s_priv2,
+        @leaf_der[..],
+        @leaf_seed,
+        @unknown_ticket,
+        @init2[0..ifb_len],
+        410,
+        @mutable srv_f2[..]
+    );
+    check(sfb_out.ok && srv_fb.psk_accepted == 0u8 && srv_fb.early_data_accepted == 0u8);
+    let cfb1_out: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli_fb1, @srv_f2[0..sfb_out.flight_len], 420, @mutable cli_hs2[..]);
+    check(!cfb1_out.ok && cfb1_out.error == |qsess|::ERR_CERT_MISMATCH && cli_fb1.state == |qsess|::STATE_FAILED);
+}
+
+// 9. PSK-rejection fallback with pinned Ed25519 CA + valid UTC -> completes full Ed25519 authentication!
+machine test_quic_0rtt_pinned_fallback()
+    satisfies QuicNativeTests::run
+{
+    let c_cid2: [u8; 8] = [0x91u8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8];
+    let init_dcid2: [u8; 8] = [0xa1u8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8, 0xa8u8];
+    let s_cid2: [u8; 8] = [0xb1u8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8];
+    let c_rand2: [u8; 32] = fill32(0x55u8);
+    let c_priv2: [u8; 32] = fill32(0x66u8);
+    let s_rand2: [u8; 32] = fill32(0x77u8);
+    let s_priv2: [u8; 32] = fill32(0x88u8);
+    let leaf_seed: [u8; 32] = fill32(0xb1u8);
+    let leaf_der: [u8; 238] = build_ed25519_leaf_cert();
+    let cli_ticket: |qsess|::ResumptionTicket = build_test_ticket();
+    mutable unknown_ticket: |qsess|::ResumptionTicket;
+
+    mutable cli_fb2: |qsess|::QuicSession;
+    mutable srv_fb: |qsess|::QuicSession;
+    mutable init2: [u8; 1400];
+    mutable srv_f2: [u8; 2048];
+    mutable cli_hs2: [u8; 256];
+
+    let ifb2_len: u64 = |qsess|::client_begin_0rtt(
+        @mutable cli_fb2,
+        |qwire|::VERSION1,
+        @c_cid2,
+        @init_dcid2,
+        @c_rand2,
+        @c_priv2,
+        "tls13.example.test",
+        "h3",
+        true,
+        @cli_ticket,
+        250u32,
+        300,
+        @mutable init2[..]
+    );
+    check(ifb2_len == 1200);
+    check(|qsess|::client_set_trusted_ca_ed25519(@mutable cli_fb2, @TEST_CA_PUB));
+    check(|qsess|::client_set_utc_time(@mutable cli_fb2, 1798761600i64));
+    let sfb_out: |qsess|::StepOutcome = |qsess|::server_accept_initial_with_psk(
+        @mutable srv_fb,
+        @s_cid2,
+        @s_rand2,
+        @s_priv2,
+        @leaf_der[..],
+        @leaf_seed,
+        @unknown_ticket,
+        @init2[0..ifb2_len],
+        410,
+        @mutable srv_f2[..]
+    );
+    check(sfb_out.ok && srv_fb.psk_accepted == 0u8 && srv_fb.early_data_accepted == 0u8);
+    let cfb2_out: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli_fb2, @srv_f2[0..sfb_out.flight_len], 420, @mutable cli_hs2[..]);
+    check(cfb2_out.ok && cli_fb2.state == |qsess|::STATE_ESTABLISHED && cli_fb2.psk_accepted == 0u8 && cli_fb2.early_data_accepted == 0u8 && cli_fb2.cert_verified == 1u8
+        && cli_fb2.cv_verified == 1u8);
 }

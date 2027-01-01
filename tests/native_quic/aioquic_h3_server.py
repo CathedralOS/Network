@@ -17,15 +17,15 @@ RESPONSE_BODY = b"hello-from-aioquic-to-pure-omega-quic\n"
 
 
 class H3InteropProtocol(QuicConnectionProtocol):
-    def __init__(self, *args, done_event: asyncio.Event, do_key_update: bool = False, **kwargs):
+    def __init__(self, *args, on_close, do_key_update: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self._http = None
-        self._done_event = done_event
+        self._on_close = on_close
         self._do_key_update = do_key_update
 
     def quic_event_received(self, event: QuicEvent) -> None:
         if isinstance(event, ConnectionTerminated):
-            self._done_event.set()
+            self._on_close()
             return
         if self._http is None:
             self._http = H3Connection(self._quic)
@@ -60,7 +60,15 @@ class H3InteropProtocol(QuicConnectionProtocol):
                 self.transmit()
 
 
-async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool, key_update: bool, v1_only: bool) -> None:
+async def run_server(
+    cert_path: str,
+    key_path: str,
+    port_file: str,
+    retry: bool,
+    key_update: bool,
+    v1_only: bool,
+    allow_0rtt: bool,
+) -> None:
     from aioquic.quic.packet import QuicProtocolVersion
 
     cfg = QuicConfiguration(
@@ -71,9 +79,24 @@ async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool,
         cfg.supported_versions = [QuicProtocolVersion.VERSION_1]
     cfg.load_cert_chain(cert_path, key_path)
     done_event = asyncio.Event()
+    expected_closes = 2 if allow_0rtt else 1
+    closes = 0
+    tickets = {}
+
+    def on_close() -> None:
+        nonlocal closes
+        closes += 1
+        if closes >= expected_closes:
+            done_event.set()
 
     def create_protocol(*args, **kwargs):
-        return H3InteropProtocol(*args, done_event=done_event, do_key_update=key_update, **kwargs)
+        return H3InteropProtocol(*args, on_close=on_close, do_key_update=key_update, **kwargs)
+
+    def save_ticket(ticket) -> None:
+        tickets[ticket.ticket] = ticket
+
+    def fetch_ticket(ticket_id: bytes):
+        return tickets.get(ticket_id)
 
     server = await serve(
         "127.0.0.1",
@@ -81,6 +104,8 @@ async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool,
         configuration=cfg,
         create_protocol=create_protocol,
         retry=retry,
+        session_ticket_handler=save_ticket if allow_0rtt else None,
+        session_ticket_fetcher=fetch_ticket if allow_0rtt else None,
     )
     sock = server._transport.get_extra_info("socket")
     bound_port = sock.getsockname()[1]
@@ -99,7 +124,7 @@ async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool,
 
 def main() -> None:
     if len(sys.argv) < 4:
-        sys.stderr.write("usage: aioquic_h3_server.py CERT_PEM KEY_PEM PORT_FILE [--retry] [--key-update] [--v1-only]\n")
+        sys.stderr.write("usage: aioquic_h3_server.py CERT_PEM KEY_PEM PORT_FILE [--retry] [--key-update] [--v1-only] [--0rtt]\n")
         sys.exit(2)
     flags = set(sys.argv[4:])
     asyncio.run(
@@ -110,6 +135,7 @@ def main() -> None:
             "--retry" in flags,
             "--key-update" in flags,
             "--v1-only" in flags,
+            "--0rtt" in flags,
         )
     )
 

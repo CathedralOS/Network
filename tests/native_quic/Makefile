@@ -122,5 +122,26 @@ check:
 	    echo "$$vnrku_kp" | grep -qiE '(^|,)(false|0)(,|$$)'; \
 	    echo "$$vnrku_kp" | grep -qiE '(^|,)(true|1)(,|$$)'; \
 	    test "$$vnrku_h3" = "$$want_hex"; \
-	    echo "PURE-OMEGA QUIC v1/v2 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP (STANDARD + VERSION NEGOTIATION + RETRY + BIDIRECTIONAL KEY UPDATE) + TSHARK PASSED!"; \
+	    echo "=== Live pure-Omega QUIC v1 / HTTP/3 0-RTT Early Data + TLS 1.3 NewSessionTicket Resumption <-> aioquic (--0rtt) over UDP ==="; \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" --0rtt & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    test -s "$$d/port"; \
+	    srv_port=$$(cat "$$d/port"); \
+	    (ulimit -s 3072; timeout 15 build/native_quic/native_quic --h3-peer-0rtt "$$srv_port" "$$ca_hex" "$$now_unix" "$$d/zrtt.pcap" "$$d/zrtt.keys" </dev/null); \
+	    wait "$$srv_pid" || true; \
+	    test -s "$$d/zrtt.pcap" && test -s "$$d/zrtt.keys"; \
+	    zrtt_early=$$(tshark -r "$$d/zrtt.pcap" -Y 'quic.long.packet_type == 1' -T fields -e frame.number | wc -l); \
+	    zrtt_psk_ext=$$(tshark -r "$$d/zrtt.pcap" -o "tls.keylog_file:$$d/zrtt.keys" -Y 'tls.handshake.extension.type == 41' -T fields -e frame.number | wc -l); \
+	    zrtt_ed_ext=$$(tshark -r "$$d/zrtt.pcap" -o "tls.keylog_file:$$d/zrtt.keys" -Y 'tls.handshake.extension.type == 42' -T fields -e frame.number | wc -l); \
+	    zrtt_certs=$$(tshark -r "$$d/zrtt.pcap" -o "tls.keylog_file:$$d/zrtt.keys" -Y 'tls.handshake.type == 11' -T fields -e frame.number | wc -l); \
+	    zrtt_h3_cnt=$$(tshark -r "$$d/zrtt.pcap" -o "tls.keylog_file:$$d/zrtt.keys" -Y 'http3.data' -T fields -e http3.data | tr -d ':' | grep -cx "$$want_hex"); \
+	    echo "TShark 0-RTT packets=$$zrtt_early, pre_shared_key exts=$$zrtt_psk_ext, early_data exts=$$zrtt_ed_ext, Certificate msgs=$$zrtt_certs, matched HTTP/3 DATA=$$zrtt_h3_cnt"; \
+	    test "$$zrtt_early" -ge 2; \
+	    test "$$zrtt_psk_ext" -ge 2; \
+	    test "$$zrtt_ed_ext" -ge 2; \
+	    test "$$zrtt_certs" -eq 1; \
+	    test "$$zrtt_h3_cnt" -eq 2; \
+	    echo "PURE-OMEGA QUIC v1/v2 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP (STANDARD + VN + RETRY + KEY UPDATE + 0-RTT EARLY DATA) + TSHARK PASSED!"; \
 	  fi
