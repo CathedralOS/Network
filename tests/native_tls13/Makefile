@@ -42,4 +42,6 @@ check:
 	  if [[ $$gen_ok != 0 ]]; then echo "expected valid GeneralizedTime (2053) handshake 0, got $$gen_ok"; cat long.log; exit 1; fi; \
 	  gen_exp=0; timeout 20 ../native_tls13 "$$ca_hex" 3000000000 30771 </dev/null || gen_exp=$$?; \
 	  if [[ $$gen_exp != 59 ]]; then echo "expected expired GeneralizedTime (2065) refusal 59 (ERR_CERT_EXPIRED), got $$gen_exp"; cat long.log; exit 1; fi; \
-	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 (ED25519 CA + RFC 5280 UTCTime/GeneralizedTime VALIDITY + CERT_VERIFY + ZERO OPENSSL LINKED) PASSED!"
+	  hyb_ok=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30770 hybrid </dev/null || hyb_ok=$$?; \
+	  if [[ $$hyb_ok != 0 ]]; then echo "expected hybrid dual-keyshare ClientHello live OpenSSL 3 fallback 0, got $$hyb_ok"; cat srv.log; exit 1; fi; \
+	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 (X25519MLKEM768 HYBRID + ED25519 CA + RFC 5280 UTCTime/GeneralizedTime + CERT_VERIFY + ZERO OPENSSL LINKED) PASSED!"

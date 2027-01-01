@@ -8,6 +8,7 @@ use {system}/network/readiness.omg as poll;
 use {network_racing}/race.omg;
 use {network_hosted_racing}/dial.omg;
 use {network_tls13}/handshake.omg as tls;
+use {network_tls13_hybrid}/hybrid.omg as pq_tls;
 
 machine make_seed(
     base: u8
@@ -159,7 +160,8 @@ machine contains_sub(
 }
 
 data ClientLoop {
-    conn: |tls|::Connection;
+    hybrid: |pq_tls|::HybridClient;
+    use_hybrid: bool8;
     rx: [u8; 32768];
     rx_used: u64;
     app: [u8; 16384];
@@ -195,7 +197,10 @@ machine pump(
             true -> s.rx_used,
             false -> 32768
         };
-        let ev: |tls|::StepEvent = |tls|::client_step(@mutable s.conn, @s.rx[0..used], @mutable app_chunk[..], @mutable flight[..]);
+        let ev: |tls|::StepEvent = match s.use_hybrid {
+            true -> |pq_tls|::client_step_hybrid(@mutable s.hybrid, @s.rx[0..used], @mutable app_chunk[..], @mutable flight[..]),
+            false -> |tls|::client_step(@mutable s.hybrid.conn, @s.rx[0..used], @mutable app_chunk[..], @mutable flight[..])
+        };
         match ev.consumed > 0 && ev.consumed <= used {
             true -> {
                 let left: u64 = used - ev.consumed;
@@ -211,7 +216,7 @@ machine pump(
         match ev.kind == |tls|::EV_ESTABLISHED && fl_ok && !s.sent_http {
             true -> {
                 mutable http_rec: [u8; 256];
-                let hlen: u64 = |tls|::write_app_data(@mutable s.conn, "GET / HTTP/1.0\r\nHost: tls13.fixture.test\r\n\r\n", @mutable http_rec[..]);
+                let hlen: u64 = |tls|::write_app_data(@mutable s.hybrid.conn, "GET / HTTP/1.0\r\nHost: tls13.fixture.test\r\n\r\n", @mutable http_rec[..]);
                 match hlen > 0 && blocks? write_all(f, @http_rec[0..hlen], 0) {
                     true -> {
                         s.sent_http = true;
@@ -251,7 +256,7 @@ machine pump(
         match fl_ok && ev.kind != |tls|::EV_ERROR && got_resp {
             true -> {
                 mutable cn: [u8; 64];
-                let cn_len: u64 = |tls|::write_close_notify(@mutable s.conn, @mutable cn[..]);
+                let cn_len: u64 = |tls|::write_close_notify(@mutable s.hybrid.conn, @mutable cn[..]);
                 match cn_len > 0 {
                     true -> {
                         _ = blocks? write_all(f, @cn[0..cn_len], 0);
@@ -402,12 +407,28 @@ machine parse_u64_dec(
     }
 }
 
+machine is_all_zero_2432(
+    buf: @[u8; 2432],
+    idx: u64
+) -> bool8
+    requires idx <= 2432
+    terminates by 2432 - idx
+{
+    let nz: bool8 = idx < 2432 && buf[idx] != 0u8;
+    transition {
+        idx >= 2432 -> true,
+        nz -> false,
+        _ -> is_all_zero_2432(buf, idx + 1)
+    }
+}
+
 machine connect_tcp(
     race_state: @mutable |race|::Race,
     sockets: |dial|::Live,
     ca_pub: @[u8; 32],
     has_utc: bool8,
-    utc_now: i64
+    utc_now: i64,
+    use_hybrid: bool8
 ) -> i32
     blocks?
     terminates?
@@ -415,8 +436,8 @@ machine connect_tcp(
     let progress: |dial|::Progress = blocks? |dial|::step(race_state, sockets, 250);
     transition progress {
         |dial|::Progress::Failed -> 10,
-        |dial|::Progress::More { sockets as pending } -> blocks? connect_tcp(race_state, pending, ca_pub, has_utc, utc_now),
-        |dial|::Progress::Open { flow } -> blocks? run_tls13(flow, ca_pub, has_utc, utc_now)
+        |dial|::Progress::More { sockets as pending } -> blocks? connect_tcp(race_state, pending, ca_pub, has_utc, utc_now, use_hybrid),
+        |dial|::Progress::Open { flow } -> blocks? run_tls13(flow, ca_pub, has_utc, utc_now, use_hybrid)
     }
 }
 
@@ -424,25 +445,45 @@ machine run_tls13(
     flow: |net|::ConnectedFlow,
     ca_pub: @[u8; 32],
     has_utc: bool8,
-    utc_now: i64
+    utc_now: i64,
+    use_hybrid: bool8
 ) -> i32
     blocks?
     terminates?
 {
     mutable st: ClientLoop;
+    st.use_hybrid = use_hybrid;
     let rand32: [u8; 32] = make_seed(0x41u8);
     let priv32: [u8; 32] = make_seed(0x73u8);
-    mutable ch_buf: [u8; 512];
-    let ch_len: u64 = |tls|::client_begin(@mutable st.conn, @rand32, @priv32, "tls13.fixture.test", "http/1.1", true, @mutable ch_buf[..]);
-    let ca_ok: bool8 = ch_len > 0 && |tls|::client_set_trusted_ca_ed25519(@mutable st.conn, ca_pub);
-    let time_ok: bool8 = !has_utc || |tls|::client_set_utc_time(@mutable st.conn, utc_now);
+    let mlkem_d: [u8; 32] = make_seed(0x91u8);
+    let mlkem_z: [u8; 32] = make_seed(0xa7u8);
+    mutable ch_buf: [u8; 2048];
+    let ch_len: u64 = match use_hybrid {
+        true ->
+            |pq_tls|::client_begin_hybrid(
+                @mutable st.hybrid,
+                @rand32,
+                @mlkem_d,
+                @mlkem_z,
+                @priv32,
+                "tls13.fixture.test",
+                "http/1.1",
+                true,
+                false,
+                @mutable ch_buf[..]
+            ),
+        false -> |tls|::client_begin(@mutable st.hybrid.conn, @rand32, @priv32, "tls13.fixture.test", "http/1.1", true, @mutable ch_buf[..])
+    };
+    let ca_ok: bool8 = ch_len > 0 && |tls|::client_set_trusted_ca_ed25519(@mutable st.hybrid.conn, ca_pub);
+    let time_ok: bool8 = !has_utc || |tls|::client_set_utc_time(@mutable st.hybrid.conn, utc_now);
     let rc: i32 = match ca_ok && time_ok && blocks? write_all(@flow, @ch_buf[0..ch_len], 0) {
         true -> blocks? pump(@flow, @mutable st, 200),
         false -> 20
     };
     _ = blocks? |net|::NetworkService::close_flow(flow);
-    let time_check_ok: bool8 = !has_utc || st.conn.time_verified == 1u8;
-    let final_rc: i32 = match rc == 0 && (st.conn.cert_verified != 1u8 || st.conn.cv_verified != 1u8 || !time_check_ok) {
+    let time_check_ok: bool8 = !has_utc || st.hybrid.conn.time_verified == 1u8;
+    let wipe_ok: bool8 = !use_hybrid || (st.hybrid.has_pq_secret == 0u8 && st.hybrid.conn.pq_offered == 0u8 && is_all_zero_2432(@st.hybrid.pq_secret_key, 0));
+    let final_rc: i32 = match rc == 0 && (st.hybrid.conn.cert_verified != 1u8 || st.hybrid.conn.cv_verified != 1u8 || !time_check_ok || !wipe_ok) {
         true -> 46,
         false -> rc
     };
@@ -667,6 +708,8 @@ machine run_ed25519_selftest(
     let e4b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e4a.consumed..sf4], @mutable app_buf[..], @mutable cli_flight[..]);
     let ok4: bool8 = e4b.kind == |tls|::EV_ERROR && e4b.error == |tls|::ERR_CERT_MISMATCH && cli.state == |tls|::STATE_FAILED;
 
+    let pq_rc: i32 = run_pq_ed25519_selftest();
+
     transition {
         !ok1 -> 61,
         !ok2 -> 62,
@@ -674,7 +717,189 @@ machine run_ed25519_selftest(
         !ok4 -> 64,
         !ok5 -> 65,
         !ok6 -> 66,
+        pq_rc != 0 -> pq_rc,
         _ -> 0
+    }
+}
+
+// Exercise 4 full-curve + post-quantum RFC 10024 (X25519MLKEM768) + Ed25519 TLS 1.3 paths natively:
+//   7. Positive: X25519MLKEM768 + Ed25519 CA + UTC validity + CertificateVerify + secret wipe + app data
+//   8. Strict require_pq client vs classical Ed25519 server -> ERR_PQ_DOWNGRADE + secret wipe
+//   9. Corrupted FIPS 203 §7.2 ML-KEM-768 encapsulation key in hybrid ClientHello -> ERR_PROTOCOL
+//  10. Low-order all-zero X25519 suffix inside hybrid ServerShare -> ERR_LOW_ORDER_KEY + secret wipe
+machine run_pq_ed25519_selftest(
+) -> i32 {
+    let leaf_seed: [u8; 32] = fill_const32(0xb1u8);
+    let c_rand: [u8; 32] = fill_const32(0x11u8);
+    let c_seed_d: [u8; 32] = fill_const32(0x21u8);
+    let c_seed_z: [u8; 32] = fill_const32(0x22u8);
+    let c_priv: [u8; 32] = fill_const32(0x23u8);
+    let s_rand: [u8; 32] = fill_const32(0x33u8);
+    let s_coins: [u8; 32] = fill_const32(0x41u8);
+    let s_priv: [u8; 32] = fill_const32(0x44u8);
+    let leaf_cert: [u8; 238] = build_selftest_cert();
+
+    mutable cli: |pq_tls|::HybridClient;
+    mutable srv: |tls|::Connection;
+    mutable ch_wire: [u8; 2048];
+    mutable srv_flight: [u8; 2560];
+    mutable cli_flight: [u8; 256];
+    mutable app_buf: [u8; 256];
+    mutable wire_app: [u8; 256];
+
+    // 7. Full X25519MLKEM768 + Ed25519 CA + UTC validity + CertificateVerify
+    let ch7: u64 = |pq_tls|::client_begin_hybrid(
+        @mutable cli,
+        @c_rand,
+        @c_seed_d,
+        @c_seed_z,
+        @c_priv,
+        "tls13.example.test",
+        "http/1.1",
+        true,
+        true,
+        @mutable ch_wire[..]
+    );
+    let ca7: bool8 = |tls|::client_set_trusted_ca_ed25519(@mutable cli.conn, @SELFTEST_CA_PUB);
+    let tm7: bool8 = |tls|::client_set_utc_time(@mutable cli.conn, 1800000000i64);
+    let sf7: u64 = |pq_tls|::server_accept_client_hello_ed25519_hybrid(
+        @mutable srv,
+        @s_rand,
+        @s_coins,
+        @s_priv,
+        @leaf_seed,
+        @leaf_cert[..],
+        true,
+        @ch_wire[0..ch7],
+        @mutable srv_flight[..]
+    );
+    let e7a: |tls|::StepEvent = |pq_tls|::client_step_hybrid(@mutable cli, @srv_flight[0..sf7], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e7b: |tls|::StepEvent = |pq_tls|::client_step_hybrid(@mutable cli, @srv_flight[e7a.consumed..sf7], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e7c: |tls|::StepEvent = |tls|::server_step(@mutable srv, @cli_flight[0..e7b.flight_len], @mutable app_buf[..]);
+    let app7: u64 = |tls|::write_app_data(@mutable cli.conn, "verified-pq-ed25519", @mutable wire_app[..]);
+    let e7d: |tls|::StepEvent = |tls|::server_step(@mutable srv, @wire_app[0..app7], @mutable app_buf[..]);
+    let ok7: bool8 = ca7 && tm7 && sf7 > 1400 && e7b.kind == |tls|::EV_ESTABLISHED && cli.conn.negotiated_group == |tls|::GROUP_X25519_MLKEM768
+        && srv.negotiated_group == |tls|::GROUP_X25519_MLKEM768 && cli.conn.cert_verified == 1u8 && cli.conn.cv_verified == 1u8 && cli.conn.time_verified == 1u8
+        && cli.has_pq_secret == 0u8 && cli.conn.pq_offered == 0u8 && is_all_zero_2432(@cli.pq_secret_key, 0) && e7c.kind == |tls|::EV_ESTABLISHED
+        && e7d.kind == |tls|::EV_APP_DATA && e7d.app_data_len == 19 && |slice|::bytes_equal(@app_buf[0..19], "verified-pq-ed25519");
+
+    // 8. Dual-keyshare ClientHello with require_pq=false -> classical server selects X25519,
+    //    then feed that classical ServerHello to a strict require_pq=true client -> ERR_PQ_DOWNGRADE!
+    let ch8_fb: u64 = |pq_tls|::client_begin_hybrid(
+        @mutable cli,
+        @c_rand,
+        @c_seed_d,
+        @c_seed_z,
+        @c_priv,
+        "tls13.example.test",
+        "http/1.1",
+        true,
+        false,
+        @mutable ch_wire[..]
+    );
+    let sf8_cl: u64 = |tls|::server_accept_client_hello_ed25519(
+        @mutable srv,
+        @s_rand,
+        @s_priv,
+        @leaf_seed,
+        @leaf_cert[..],
+        @ch_wire[0..ch8_fb],
+        @mutable srv_flight[..]
+    );
+    let ch8_strict: u64 = |pq_tls|::client_begin_hybrid(
+        @mutable cli,
+        @c_rand,
+        @c_seed_d,
+        @c_seed_z,
+        @c_priv,
+        "tls13.example.test",
+        "http/1.1",
+        true,
+        true,
+        @mutable ch_wire[..]
+    );
+    let e8: |tls|::StepEvent = |pq_tls|::client_step_hybrid(@mutable cli, @srv_flight[0..sf8_cl], @mutable app_buf[..], @mutable cli_flight[..]);
+    let ok8: bool8 = ch8_strict > 1300 && sf8_cl > 200 && e8.kind == |tls|::EV_ERROR && e8.error == |tls|::ERR_PQ_DOWNGRADE && cli.conn.state == |tls|::STATE_FAILED
+        && cli.has_pq_secret == 0u8 && is_all_zero_2432(@cli.pq_secret_key, 0);
+
+    // 9. FIPS 203 §7.2 corrupted ML-KEM-768 encapsulation key (12-bit coeff 0xfff >= q = 3329) -> server refuses!
+    //    In ch8_strict (pq_only=true), the 1216B client share ends at ch8_strict; corrupt its first 3 bytes (ek[0..3]).
+    let ek_start: u64 = match ch8_strict > 1216 {
+        true -> ch8_strict - 1216,
+        false -> 0
+    };
+    ch_wire[ek_start] = 0xffu8;
+    ch_wire[ek_start + 1] = 0xffu8;
+    ch_wire[ek_start + 2] = 0xffu8;
+    let sf9: u64 = |pq_tls|::server_accept_client_hello_ed25519_hybrid(
+        @mutable srv,
+        @s_rand,
+        @s_coins,
+        @s_priv,
+        @leaf_seed,
+        @leaf_cert[..],
+        true,
+        @ch_wire[0..ch8_strict],
+        @mutable srv_flight[..]
+    );
+    let ok9: bool8 = sf9 == 0 && srv.state == |tls|::STATE_FAILED && srv.error == |tls|::ERR_PROTOCOL;
+
+    // 10. Low-order all-zero X25519 ephemeral key inside hybrid ServerShare -> client refuses with ERR_LOW_ORDER_KEY!
+    let ch10: u64 = |pq_tls|::client_begin_hybrid(
+        @mutable cli,
+        @c_rand,
+        @c_seed_d,
+        @c_seed_z,
+        @c_priv,
+        "tls13.example.test",
+        "http/1.1",
+        true,
+        true,
+        @mutable ch_wire[..]
+    );
+    let sf10: u64 = |pq_tls|::server_accept_client_hello_ed25519_hybrid(
+        @mutable srv,
+        @s_rand,
+        @s_coins,
+        @s_priv,
+        @leaf_seed,
+        @leaf_cert[..],
+        true,
+        @ch_wire[0..ch10],
+        @mutable srv_flight[..]
+    );
+    // ServerHello record length is 1215 bytes (sid_len=32); its last 32 bytes [1183..1215] hold the X25519 peer share.
+    zero_range32(@mutable srv_flight, 1183, 0);
+    let e10: |tls|::StepEvent = |pq_tls|::client_step_hybrid(@mutable cli, @srv_flight[0..sf10], @mutable app_buf[..], @mutable cli_flight[..]);
+    let ok10: bool8 = sf10 > 1215 && e10.kind == |tls|::EV_ERROR && e10.error == |tls|::ERR_LOW_ORDER_KEY && cli.conn.state == |tls|::STATE_FAILED
+        && cli.has_pq_secret == 0u8 && is_all_zero_2432(@cli.pq_secret_key, 0);
+
+    transition {
+        !ok7 -> 67,
+        !ok8 -> 68,
+        !ok9 -> 69,
+        !ok10 -> 70,
+        _ -> 0
+    }
+
+    machine zero_range32(
+        buf: @mutable [u8; 2560],
+        off: u64,
+        idx: u64
+    )
+        requires off <= 2528 && idx <= 32
+        terminates by 32 - idx
+    {
+        match idx < 32 {
+            true -> {
+                buf[off + idx] = 0u8;
+            },
+            false -> {}
+        };
+        transition idx >= 32 {
+            true -> {},
+            false -> zero_range32(buf, off, idx + 1)
+        }
     }
 }
 
@@ -723,13 +948,21 @@ public machine main()
         false -> 30770u16
     };
 
+    mutable mode_buf: [u8; 16];
+    let mode_read: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(4, @mutable mode_buf[..]);
+    let mode_len: u64 = match mode_read {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let use_hybrid: bool8 = mode_len == 6 && |slice|::bytes_equal(@mode_buf[0..6], "hybrid");
+
     let code: i32 = match {
         is_selftest -> run_ed25519_selftest(),
         !have_ca -> 9,
         _ -> {
             let peer: [|race|::Candidate; 1] = [|race|::Candidate { family: 4, octets: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port: port, scope: 0, grant: 77 }];
             mutable race_state: |race|::Race = |dial|::begin(@peer[..], 4, 50, 10000);
-            blocks? connect_tcp(@mutable race_state, |dial|::Live::Idle { }, @ca_pub, has_utc, utc_now)
+            blocks? connect_tcp(@mutable race_state, |dial|::Live::Idle { }, @ca_pub, has_utc, utc_now, use_hybrid)
         }
     };
     |proc|::ProcessExit::exit_process(code)
