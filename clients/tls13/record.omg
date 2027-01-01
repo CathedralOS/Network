@@ -1,8 +1,12 @@
-// Pure-Omega RFC 8446 §5.2 TLS 1.3 record layer (`TLS_CHACHA20_POLY1305_SHA256`, `reaches none`):
+// Pure-Omega RFC 8446 §5.2 TLS 1.3 record layer (`reaches none`):
+//   - AEADs: TLS_CHACHA20_POLY1305_SHA256 (0x1303), TLS_AES_128_GCM_SHA256 (0x1301),
+//     and TLS_AES_256_GCM_SHA384 (0x1302)
 //   - Per-record nonce = static_iv XOR seq_be64 (monotonic sequence counter, refuses wrap)
 //   - 5-byte outer header AAD `[0x17, 0x03, 0x03, len_hi, len_lo]`
-//   - Zero plaintext release before constant-time Poly1305 tag verification
+//   - Zero plaintext release before constant-time AEAD tag verification
 //   - Strict RFC 8446 §5.4 inner content-type extraction and trailing zero-padding strip
+use aes128_gcm.omg as aes128;
+use aes256_gcm.omg as aes256;
 use chacha20_poly1305.omg as aead;
 use sha256.omg as kdf;
 use {omega}/language/core/collections/slice.omg;
@@ -24,8 +28,13 @@ public const SEQ_EXHAUSTED: u8 = 5;
 public const CIPHER_INACTIVE: u8 = 0;
 public const CIPHER_ACTIVE: u8 = 1;
 
+public const AEAD_CHACHA20_POLY1305: u8 = 0;
+public const AEAD_AES_128_GCM: u8 = 1;
+public const AEAD_AES_256_GCM: u8 = 2;
+
 public data RecordCipher [copy] {
     active: u8;
+    aead_kind: u8;
     key: [u8; 32];
     iv: [u8; 12];
     seq: u64;
@@ -40,10 +49,58 @@ public data DecryptResult [copy] {
 public machine cipher_init(
     keys: |kdf|::TrafficKeys
 ) -> RecordCipher
-    ensures result.active == CIPHER_ACTIVE && result.seq == 0
+    ensures result.active == CIPHER_ACTIVE && result.seq == 0 && result.aead_kind == AEAD_CHACHA20_POLY1305
     reaches none
 {
-    RecordCipher { active: CIPHER_ACTIVE, key: keys.key, iv: keys.iv, seq: 0 }
+    RecordCipher {
+        active: CIPHER_ACTIVE,
+        aead_kind: AEAD_CHACHA20_POLY1305,
+        key: keys.key,
+        iv: keys.iv,
+        seq: 0
+    }
+}
+
+public machine cipher_init_aead(
+    aead_kind: u8,
+    key: @[u8; 32],
+    iv: @[u8; 12]
+) -> RecordCipher
+    ensures result.active == CIPHER_ACTIVE && result.seq == 0 && result.aead_kind == aead_kind
+    reaches none
+{
+    RecordCipher {
+        active: CIPHER_ACTIVE,
+        aead_kind: aead_kind,
+        key: $key,
+        iv: $iv,
+        seq: 0
+    }
+}
+
+machine key_prefix16(
+    key32: @[u8; 32]
+) -> [u8; 16]
+    reaches none
+{
+    [
+        key32[0],
+        key32[1],
+        key32[2],
+        key32[3],
+        key32[4],
+        key32[5],
+        key32[6],
+        key32[7],
+        key32[8],
+        key32[9],
+        key32[10],
+        key32[11],
+        key32[12],
+        key32[13],
+        key32[14],
+        key32[15]
+    ]
 }
 
 machine make_nonce(
@@ -75,6 +132,7 @@ public machine encrypt_record(
 ) -> u64
     ensures result <= out.length
     ensures cipher.active == old(cipher.active)
+    ensures cipher.aead_kind == old(cipher.aead_kind)
     ensures old(cipher.active) == CIPHER_ACTIVE || (result == 0 && cipher.seq == old(cipher.seq))
     ensures old(cipher.seq) != 0xffffffffffffffffu64 || (result == 0 && cipher.seq == old(cipher.seq))
     ensures content.length <= MAX_PLAINTEXT || (result == 0 && cipher.seq == old(cipher.seq))
@@ -110,8 +168,19 @@ public machine encrypt_record(
                     out[4] = aad[4];
                     let nonce: [u8; 12] = make_nonce(@cipher.iv, cipher.seq);
                     let sealed_len: u64 = match copied {
-                        true -> |aead|::seal(@cipher.key, @nonce, @aad[..], @inner[0..(plen + 1)], @mutable out[5..total_len]),
-                        false -> 0
+                        false -> 0,
+                        true ->
+                            match {
+                                cipher.aead_kind == AEAD_CHACHA20_POLY1305 ->
+                                    |aead|::seal(@cipher.key, @nonce, @aad[..], @inner[0..(plen + 1)], @mutable out[5..total_len]),
+                                cipher.aead_kind == AEAD_AES_128_GCM -> {
+                                    let k16: [u8; 16] = key_prefix16(@cipher.key);
+                                    |aes128|::seal(@k16, @nonce, @aad[..], @inner[0..(plen + 1)], @mutable out[5..total_len])
+                                },
+                                cipher.aead_kind == AEAD_AES_256_GCM ->
+                                    |aes256|::seal(@cipher.key, @nonce, @aad[..], @inner[0..(plen + 1)], @mutable out[5..total_len]),
+                                _ -> 0
+                            }
                     };
                     match sealed_len == ct_len {
                         true -> {
@@ -141,6 +210,7 @@ public machine decrypt_record_preserving(
     requires preserved < 16384
     ensures result.plaintext_len <= MAX_PLAINTEXT
     ensures cipher.active == old(cipher.active)
+    ensures cipher.aead_kind == old(cipher.aead_kind)
     ensures result.status == OK || result.plaintext_len == 0
     ensures result.status == OK || out[preserved] == old(out[preserved])
     ensures old(cipher.active) == CIPHER_ACTIVE || (result.status == UNEXPECTED_MESSAGE && cipher.seq == old(cipher.seq))
@@ -193,6 +263,7 @@ public machine decrypt_record_preserving(
             && preserved < 16384
         ensures result.plaintext_len <= MAX_PLAINTEXT
         ensures c.active == old(c.active)
+        ensures c.aead_kind == old(c.aead_kind)
         ensures result.status == OK || result.plaintext_len == 0
         ensures result.status == OK || dst[preserved] == old(dst[preserved])
         ensures result.status != BAD_RECORD_MAC || c.seq == old(c.seq)
@@ -202,7 +273,15 @@ public machine decrypt_record_preserving(
         let inner_len: u64 = ct_len - 16;
         mutable tmp: [u8; 16640];
         let nonce: [u8; 12] = make_nonce(@c.iv, c.seq);
-        let auth_ok: bool8 = |aead|::open_preserving(@c.key, @nonce, @rec[0..5], @rec[5..(5 + ct_len)], @mutable tmp, 0);
+        let auth_ok: bool8 = match {
+            c.aead_kind == AEAD_CHACHA20_POLY1305 -> |aead|::open_preserving(@c.key, @nonce, @rec[0..5], @rec[5..(5 + ct_len)], @mutable tmp, 0),
+            c.aead_kind == AEAD_AES_128_GCM -> {
+                let k16: [u8; 16] = key_prefix16(@c.key);
+                |aes128|::open_preserving_tls(@k16, @nonce, @rec[0..5], @rec[5..(5 + ct_len)], @mutable tmp, 0)
+            },
+            c.aead_kind == AEAD_AES_256_GCM -> |aes256|::open_preserving_tls(@c.key, @nonce, @rec[0..5], @rec[5..(5 + ct_len)], @mutable tmp, 0),
+            _ -> false
+        };
         let res: DecryptResult = match !auth_ok {
             true -> DecryptResult { status: BAD_RECORD_MAC, .. },
             false -> {

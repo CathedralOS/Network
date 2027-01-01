@@ -29,9 +29,21 @@ check:
 	  expired_utc=$$(( now_utc + 172800 )); \
 	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -alpn http/1.1 -www -accept 127.0.0.1:30770 -cert srv.pem -key srv.key >srv.log 2>&1 & peers+=($$!); \
 	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -alpn http/1.1 -www -accept 127.0.0.1:30771 -cert long.pem -key srv.key >long.log 2>&1 & peers+=($$!); \
-	  sleep 0.4; kill -0 "$${peers[0]}" "$${peers[1]}"; \
+	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 -alpn http/1.1 -www -accept 127.0.0.1:30772 -cert srv.pem -key srv.key >aes128.log 2>&1 & peers+=($$!); \
+	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 -alpn http/1.1 -www -accept 127.0.0.1:30773 -cert srv.pem -key srv.key >aes256.log 2>&1 & peers+=($$!); \
+	  sleep 0.4; kill -0 "$${peers[0]}" "$${peers[1]}" "$${peers[2]}" "$${peers[3]}"; \
 	  code=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30770 </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat srv.log; exit "$$code"; fi; \
+	  a128_auto=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30772 </dev/null || a128_auto=$$?; \
+	  if [[ $$a128_auto != 0 ]]; then echo "expected live TLS_AES_128_GCM_SHA256 auto-negotiation 0, got $$a128_auto"; cat aes128.log; exit 1; fi; \
+	  a128_pin=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30772 aes128 </dev/null || a128_pin=$$?; \
+	  if [[ $$a128_pin != 0 ]]; then echo "expected live TLS_AES_128_GCM_SHA256 pinned 0, got $$a128_pin"; cat aes128.log; exit 1; fi; \
+	  a256_auto=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30773 </dev/null || a256_auto=$$?; \
+	  if [[ $$a256_auto != 0 ]]; then echo "expected live TLS_AES_256_GCM_SHA384 auto-negotiation 0, got $$a256_auto"; cat aes256.log; exit 1; fi; \
+	  a256_pin=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30773 aes256 </dev/null || a256_pin=$$?; \
+	  if [[ $$a256_pin != 0 ]]; then echo "expected live TLS_AES_256_GCM_SHA384 pinned 0, got $$a256_pin"; cat aes256.log; exit 1; fi; \
+	  cs_mis=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30772 aes256 </dev/null || cs_mis=$$?; \
+	  if [[ $$cs_mis == 0 ]]; then echo "expected pinned aes256 vs aes128-only server refusal, got 0"; cat aes128.log; exit 1; fi; \
 	  bad_code=0; timeout 20 ../native_tls13 "$$wrong_hex" "$$now_utc" 30770 </dev/null || bad_code=$$?; \
 	  if [[ $$bad_code != 55 ]]; then echo "expected untrusted CA refusal 55 (ERR_CERT_MISMATCH), got $$bad_code"; cat srv.log; exit 1; fi; \
 	  exp_code=0; timeout 20 ../native_tls13 "$$ca_hex" "$$expired_utc" 30770 </dev/null || exp_code=$$?; \
@@ -44,4 +56,4 @@ check:
 	  if [[ $$gen_exp != 59 ]]; then echo "expected expired GeneralizedTime (2065) refusal 59 (ERR_CERT_EXPIRED), got $$gen_exp"; cat long.log; exit 1; fi; \
 	  hyb_ok=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30770 hybrid </dev/null || hyb_ok=$$?; \
 	  if [[ $$hyb_ok != 0 ]]; then echo "expected hybrid dual-keyshare ClientHello live OpenSSL 3 fallback 0, got $$hyb_ok"; cat srv.log; exit 1; fi; \
-	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 (X25519MLKEM768 HYBRID + ED25519 CA + RFC 5280 UTCTime/GeneralizedTime + CERT_VERIFY + ZERO OPENSSL LINKED) PASSED!"
+	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 (ALL 3 RFC 8446 SUITES 0x1301/0x1302/0x1303 + X25519MLKEM768 HYBRID + ED25519 CA + RFC 5280 VALIDITY + CERT_VERIFY + ZERO OPENSSL LINKED) PASSED!"
