@@ -267,6 +267,26 @@ It re-reads the selected payloads only after validating every stream.
 `--object` preserves stored content coding. `--decoded` joins the selected
 DATA bytes in stream order before decoding the complete representation.
 
+## Decrypted TLS HTTP/1.1 and HTTP/2 objects
+
+With caller-supplied secrets (`--keylog FILE` or PCAPNG `--dsb`), the optional
+`inspect_decoded` build also catalogs and exports HTTP/1.1 and HTTP/2 response
+bodies from decrypted TLS 1.2 and TLS 1.3 TCP conversations, auto-selecting
+HTTP/2 when TLS ALPN negotiates `h2` (or accepting explicit `--http` / `--http2`).
+
+```sh
+build/decoded/inspect_decoded capture.pcapng --follow 1 --tls --dsb --objects
+build/decoded/inspect_decoded capture.pcapng --follow 1 --tls --dsb --object 1 >build/tls-raw.bin
+build/decoded/inspect_decoded capture.pcapng --follow 1 --tls --dsb --decoded 2 >build/tls-decoded.bin
+```
+
+Every TLS record in both directions is authenticated before object indexing or
+decompression (`gzip`, `deflate`, `br`, `zstd`) runs. Tampered ciphertext or
+missing secrets exit 19 with zero stdout bytes; out-of-range selections exit 11,
+and the pure `inspect` build refuses decryption with exit 15. See
+[tests/differential/tls-decrypt.mk](../../../tests/differential/tls-decrypt.mk)
+for live `nginx` + OpenSSL 3 + TShark differential checks.
+
 ## HTTP/3 response objects
 
 Use the optional `inspect_decoded` build with caller-supplied QUIC/TLS 1.3
