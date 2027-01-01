@@ -83,9 +83,9 @@ check:
 	    echo "$$kp_vals" | grep -qiE '(^|,)(false|0)(,|$$)'; \
 	    echo "$$kp_vals" | grep -qiE '(^|,)(true|1)(,|$$)'; \
 	    test "$$rku_h3" = "$$want_hex"; \
-	    echo "=== Live pure-Omega QUIC v2 -> Version Negotiation -> v1 / HTTP/3 <-> aioquic over UDP ==="; \
+	    echo "=== Live pure-Omega QUIC v2 -> Version Negotiation -> v1 / HTTP/3 <-> aioquic (--v1-only) over UDP ==="; \
 	    rm -f "$$d/port"; \
-	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" & \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" --v1-only & \
 	    srv_pid=$$!; \
 	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
 	    test -s "$$d/port"; \
@@ -100,9 +100,9 @@ check:
 	    echo "$$vn_vers" | grep -qiE '(^|,)0x6b3343cf(,|$$)'; \
 	    echo "$$vn_vers" | grep -qiE '(^|,)0x0*1(,|$$)'; \
 	    test "$$vn_h3" = "$$want_hex"; \
-	    echo "=== Live pure-Omega QUIC v2 -> VN -> v1 + Retry + Bidirectional Key Update <-> aioquic over UDP ==="; \
+	    echo "=== Live pure-Omega QUIC v2 -> VN -> v1 + Retry + Bidirectional Key Update <-> aioquic (--v1-only --retry --key-update) over UDP ==="; \
 	    rm -f "$$d/port"; \
-	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" --retry --key-update & \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" --v1-only --retry --key-update & \
 	    srv_pid=$$!; \
 	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
 	    test -s "$$d/port"; \
