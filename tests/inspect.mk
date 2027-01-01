@@ -157,6 +157,12 @@ inspect:
 	grep -Fq '"kind":"summary","reason":"eof","packets":2,"matched":2,' build/stream-dns.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stream --flush-every 0 </dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stream --where 'dns.qname ~= "[bad"' </dev/null 2>/dev/null ; test $$? = 2
+	(ulimit -s 3072; cat tests/replay/dns.pcap | timeout 10 build/inspect/inspect /dev/stdin --stream --protobuf) >build/stream-dns.pb
+	test -s build/stream-dns.pb && test "$$(od -An -tx1 -N1 build/stream-dns.pb | tr -d ' \n')" = "0a"
+	(ulimit -s 3072; printf 'summary\npacket 1\nbytes 1 0 14\nquery udp.dst_port=53\nquit\n' | timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --protobuf) >build/session-dns.pb
+	test -s build/session-dns.pb && test "$$(od -An -tx1 -N1 build/session-dns.pb | tr -d ' \n')" = "0a"
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --protobuf --protobuf </dev/null 2>/dev/null ; test $$? = 2
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stream --protobuf --protobuf </dev/null 2>/dev/null ; test $$? = 2
 	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/hello.pcap --fingerprints </dev/null) >build/fingerprints.jsonl
 	grep -Fq '"kind":"tls_fingerprint","direction":"client","first":1,"packet":4,"src_port":54332,"dst_port":38443,"sni":"fixture.test","ja3":"e76a0f62365580e0413c3dbc1ba4bf8d"' build/fingerprints.jsonl
 	grep -Fq '"ja4":"t13d0312h2_55b375c5d22e_199193a2bd39"' build/fingerprints.jsonl

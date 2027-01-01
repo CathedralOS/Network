@@ -39,9 +39,9 @@ check:
 	# 3. Indexed query + pagination + stream/flow filters differentially checked against batch `inspect --where` and TShark.
 	(ulimit -s 3072; printf 'query tcp.stream=1 && flow.reverse=true\nquery --limit 1 --offset 1 tcp.stream=1 && flow.reverse=true\nconversations\nflow 9\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session) >$(D)/app-session.jsonl
 	timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --where 'tcp.stream=1 && flow.reverse=true' </dev/null >$(D)/app-batch.jsonl
-	jq -c 'select(.packet != null)' $(D)/app-session.jsonl | head -n 2 | cmp - $(D)/app-batch.jsonl
+	jq -c 'select(.packet != null)' $(D)/app-session.jsonl | sed -n '1,2p' | cmp - $(D)/app-batch.jsonl
 	tshark_pkts=$$(timeout 15 $(TSHARK) -n -r $(FIXTURES)/application.pcap -Y 'tcp.stream==1 && tcp.srcport==443' -T fields -e frame.number | paste -sd, -); \
-	session_pkts=$$(jq -r 'select(.packet != null) | .packet' $(D)/app-session.jsonl | head -n 2 | paste -sd, -); \
+	session_pkts=$$(jq -r 'select(.packet != null) | .packet' $(D)/app-session.jsonl | sed -n '1,2p' | paste -sd, -); \
 	test "$$tshark_pkts" = "$$session_pkts"
 	# Paginated second query returned only packet 14 (offset 1, limit 1).
 	jq -e '[.[] | select(.kind=="query_done")] | .[0].matched==2 and .[0].emitted==2 and .[1].matched==2 and .[1].emitted==1' -s $(D)/app-session.jsonl >/dev/null

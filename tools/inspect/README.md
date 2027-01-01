@@ -206,18 +206,20 @@ native and Psi checks and command examples. Use the
 
 ## Headless indexed session
 
-Use `inspect FILE --session [--capacity N]` to index a seekable PCAP or
-PCAPNG capture once into a bounded OS-paged `PacketEntry` table (default
-65,536 packets, configurable up to 4,194,304 via `--capacity`) and serve
-line-oriented JSONL commands over standard input/output without
-re-scanning the file on every request. Supported commands ([session_commands.omg](views/session/session_commands.omg),
+Use `inspect FILE --session [--capacity N] [--protobuf]` to index a seekable
+PCAP or PCAPNG capture once into a bounded OS-paged `PacketEntry` table
+(default 65,536 packets, configurable up to 4,194,304 via `--capacity`) and
+serve line-oriented JSONL or immediate length-delimited Protobuf
+([session.proto](session.proto), `cathedral.network.session.v1.Session`)
+responses over standard input/output without re-scanning the file on every
+request. Supported commands ([session_commands.omg](views/session/session_commands.omg),
 [session.omg](views/session/session.omg)) include `summary`, `packet N`, `tree N`,
 `bytes N [OFFSET [LENGTH]]`, `query [--limit L] [--offset O] EXPR`,
 `timeline START END [--limit L] [--offset O]`, `conversations [--limit L] [--offset O]`,
 `flow FIRST [--limit L] [--offset O]`, `follow FIRST`, and `quit`/`exit`.
 Non-seekable inputs are refused with exit code 3; malformed or overlong
-(>4,096-byte) commands return a `session_error` line without closing the
-session.
+(>4,096-byte) commands return a `session_error` / `Error` response without
+closing the session.
 
 ## Heuristic protocol classification
 
@@ -231,15 +233,17 @@ protocol (`http2`, `websocket`, etc.).
 
 ## Continuous live streaming
 
-Use `inspect FILE --stream [--where EXPR] [--flush-every N] [--port-fallback]`
+Use `inspect FILE --stream [--where EXPR] [--flush-every N] [--port-fallback] [--protobuf]`
 ([stream.omg](views/session/stream.omg)) to consume a PCAP or PCAPNG stream sequentially
 from `/dev/stdin`, a FIFO, a live `capture` pipeline, or a file without seeking.
-It runs in constant OS-paged memory and writes unbuffered real-time JSONL events
-as packets arrive: `flow_open` on first observation of a conversation,
-`heuristic_detection` on content or ALPN/Upgrade classification, `diagnostic` on
-packet errors or bounded flow-table saturation (`flow_table_full`, continuing
-without dropping packets), `packet` for every frame matching `--where`, and
-`summary` at optional `--flush-every N` checkpoints and EOF.
+It runs in constant OS-paged memory and writes unbuffered real-time JSONL or
+immediate length-delimited Protobuf ([stream.proto](stream.proto),
+`cathedral.network.stream.v1.Stream`) events as packets arrive: `flow_open` on
+first observation of a conversation, `heuristic_detection` on content or
+ALPN/Upgrade classification, `diagnostic` on packet errors or bounded
+flow-table saturation (`flow_table_full`, continuing without dropping packets),
+`packet` for every frame matching `--where`, and `summary` at optional
+`--flush-every N` checkpoints and EOF.
 
 
 
