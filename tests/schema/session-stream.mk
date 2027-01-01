@@ -94,9 +94,96 @@ check:
 	grep -qx '    preview_a: "\\000\\377AB\\n"' $(D)/exp-sess.txt
 	grep -qx '    preview_b: "R"' $(D)/exp-sess.txt
 
-	# 5. CLI refusals: duplicate --protobuf fails with exit 2 and empty stdout.
+	# 5. CLI refusals: duplicate --protobuf / --protobuf-in fails with exit 2 and empty stdout.
 	rc=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --protobuf --protobuf </dev/null >$(D)/refused 2>/dev/null || rc=$$?
+	test $$rc = 2 && test ! -s $(D)/refused
+	rc=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --protobuf-in --protobuf-in </dev/null >$(D)/refused 2>/dev/null || rc=$$?
 	test $$rc = 2 && test ! -s $(D)/refused
 	rc=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --stream --protobuf --protobuf </dev/null >$(D)/refused 2>/dev/null || rc=$$?
 	test $$rc = 2 && test ! -s $(D)/refused
+
+	# 6. Full-duplex binary Protobuf requests (`--session --protobuf --protobuf-in`):
+	#    protoc encodes RequestStream -> inspect serves all 10 request variants -> protoc decodes & re-encodes canonical Session!
+	ENCODE_REQS="timeout 30 $(PROTOC) -Itools/inspect --encode=cathedral.network.session.v1.RequestStream session.proto"
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) tests/replay/dns.pcap --session --protobuf --protobuf-in >$(D)/pb-in-dns.pb
+	requests { summary {} }
+	requests { packet { packet: 1 } }
+	requests { tree { packet: 2 } }
+	requests { bytes { packet: 1 offset: 0 length: 14 } }
+	requests { query { expression: "udp.dst_port=53" limit: 10 offset: 0 } }
+	requests { packet { packet: 0 } }
+	requests { quit {} }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-in-dns.pb >$(D)/pb-in-dns.txt
+	$(ENCODE_SESSION) <$(D)/pb-in-dns.txt | cmp - $(D)/pb-in-dns.pb
+	grep -qx '  ready {' $(D)/pb-in-dns.txt
+	grep -qx '  summary {' $(D)/pb-in-dns.txt
+	grep -qx '  bytes {' $(D)/pb-in-dns.txt
+	grep -qx '    data: "\\002\\000\\000\\000\\000\\002\\002\\000\\000\\000\\000\\001\\010\\000"' $(D)/pb-in-dns.txt
+	grep -qx '  query_done {' $(D)/pb-in-dns.txt
+	grep -qx '    matched: 1' $(D)/pb-in-dns.txt
+	grep -qx '    emitted: 1' $(D)/pb-in-dns.txt
+	# In-frame invalid Request (`packet: 0`) returns error code 2 and recovers cleanly to process `quit`!
+	grep -qx '  error {' $(D)/pb-in-dns.txt
+	grep -qx '    code: 2' $(D)/pb-in-dns.txt
+	grep -qx '  closed {' $(D)/pb-in-dns.txt
+	grep -qx '    requests: 6' $(D)/pb-in-dns.txt
+
+	# 7. Binary Protobuf requests covering O(1) protocol-bitmask pre-filter skip, conversations, flow, timeline, follow, and JSONL output mode.
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) $(FIXTURES)/application.pcap --session --capacity 64 --protobuf --protobuf-in >$(D)/pb-in-app.pb
+	requests { query { expression: "dns" } }
+	requests { conversations { limit: 10 offset: 0 } }
+	requests { flow { first: 9 limit: 10 offset: 0 } }
+	requests { quit {} }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-in-app.pb >$(D)/pb-in-app.txt
+	$(ENCODE_SESSION) <$(D)/pb-in-app.txt | cmp - $(D)/pb-in-app.pb
+	grep -qx '    scanned: 14' $(D)/pb-in-app.txt
+	grep -qx '    inspected: 0' $(D)/pb-in-app.txt
+	grep -qx '    skipped: 14' $(D)/pb-in-app.txt
+	grep -qx '  conversations_done {' $(D)/pb-in-app.txt
+	grep -qx '    total: 2' $(D)/pb-in-app.txt
+	grep -qx '  flow_done {' $(D)/pb-in-app.txt
+	grep -qx '    first: 9' $(D)/pb-in-app.txt
+	grep -qx '    matched: 6' $(D)/pb-in-app.txt
+
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) $(FIXTURES)/export.pcap --session --capacity 16 --protobuf --protobuf-in >$(D)/pb-in-exp.pb
+	requests { timeline { start_time: 1000000 end_time: 3000000 limit: 10 offset: 0 } }
+	requests { follow { packet: 1 } }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-in-exp.pb >$(D)/pb-in-exp.txt
+	$(ENCODE_SESSION) <$(D)/pb-in-exp.txt | cmp - $(D)/pb-in-exp.pb
+	grep -qx '  timeline_done {' $(D)/pb-in-exp.txt
+	grep -qx '  follow {' $(D)/pb-in-exp.txt
+	grep -qx '    bytes_a: 5' $(D)/pb-in-exp.txt
+	grep -qx '    bytes_b: 1' $(D)/pb-in-exp.txt
+	grep -qx '    preview_a: "\\000\\377AB\\n"' $(D)/pb-in-exp.txt
+	grep -qx '    preview_b: "R"' $(D)/pb-in-exp.txt
+	grep -qx '    requests: 2' $(D)/pb-in-exp.txt
+
+	# Mixed mode: binary Protobuf stdin (`--protobuf-in`) with JSONL stdout.
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) tests/replay/dns.pcap --session --protobuf-in >$(D)/pb-in-jsonl.jsonl
+	requests { summary {} }
+	requests { quit {} }
+	REQ
+	test "$$(jq -r 'select(.kind=="session_summary") | .packets' $(D)/pb-in-jsonl.jsonl)" = 2
+	test "$$(jq -r 'select(.kind=="session_closed") | .requests' $(D)/pb-in-jsonl.jsonl)" = 1
+
+	# 8. Adversarial binary framing refusals: bad outer tag, over-budget (>4096B) length varint, and truncated payload.
+	printf '\x12\x00' | timeout 15 $(INSPECT) tests/replay/dns.pcap --session --protobuf --protobuf-in >$(D)/bad-tag.pb
+	$(DECODE_SESSION) <$(D)/bad-tag.pb >$(D)/bad-tag.txt
+	grep -qx '    code: 2' $(D)/bad-tag.txt
+	grep -qx '  closed {' $(D)/bad-tag.txt
+
+	# Over-budget length varint: field 1 tag 0x0a + length 4097 (0x81 0x20) -> error code 4.
+	printf '\x0a\x81\x20' | timeout 15 $(INSPECT) tests/replay/dns.pcap --session --protobuf --protobuf-in >$(D)/bad-len.pb
+	$(DECODE_SESSION) <$(D)/bad-len.pb >$(D)/bad-len.txt
+	grep -qx '    code: 4' $(D)/bad-len.txt
+	grep -qx '  closed {' $(D)/bad-len.txt
+
+	# Truncated payload: field 1 tag 0x0a + length 10 + only 2 bytes -> error code 2.
+	printf '\x0a\x0a\x0a\x00' | timeout 15 $(INSPECT) tests/replay/dns.pcap --session --protobuf --protobuf-in >$(D)/bad-trunc.pb
+	$(DECODE_SESSION) <$(D)/bad-trunc.pb >$(D)/bad-trunc.txt
+	grep -qx '    code: 2' $(D)/bad-trunc.txt
+	grep -qx '  closed {' $(D)/bad-trunc.txt
 	@echo "session-stream protobuf schema suite passed"
