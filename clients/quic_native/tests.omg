@@ -266,6 +266,33 @@ machine test_rfc9001_appendix_a_vectors()
     let next_v1: [u8; 32] = |qcrypto|::derive_next_app_secret(|qwire|::VERSION1, @a5_secret);
     let next_v2: [u8; 32] = |qcrypto|::derive_next_app_secret(|qwire|::VERSION2, @a5_secret);
     check(!|kdf|::ct_eq32(@next_v1[..], @a5_secret[..]) && !|kdf|::ct_eq32(@next_v1[..], @next_v2[..]));
+
+    // Exact RFC 9001 Appendix A.4 Retry Integrity Tag vector (ODCID = 0x8394c8f03e515708).
+    let a4_body: [u8; 20] = [
+        0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x08u8, 0xf0u8, 0x67u8, 0xa5u8, 0x50u8, 0x2au8, 0x42u8, 0x62u8, 0xb5u8, 0x74u8, 0x6fu8, 0x6bu8, 0x65u8,
+        0x6eu8
+    ];
+    let want_a4_tag: [u8; 16] = [
+        0x04u8, 0xa2u8, 0x65u8, 0xbau8, 0x2eu8, 0xffu8, 0x4du8, 0x82u8, 0x90u8, 0x58u8, 0xfbu8, 0x3fu8, 0x0fu8, 0x24u8, 0x96u8, 0xbau8
+    ];
+    mutable got_tag: [u8; 16];
+    check(|qcrypto|::compute_retry_integrity_tag(|qwire|::VERSION1, @dcid[..], @a4_body[..], @mutable got_tag));
+    check(|kdf|::ct_eq16(@got_tag[..], @want_a4_tag[..]));
+    mutable a4_full: [u8; 36];
+    _ = |slice|::copy_range::<u8>(@a4_body[..], @mutable a4_full[..], 0, 0, 20);
+    _ = |slice|::copy_range::<u8>(@got_tag[..], @mutable a4_full[..], 0, 20, 16);
+    check(|qcrypto|::verify_retry_integrity_tag(|qwire|::VERSION1, @dcid[..], @a4_full[..]));
+    a4_full[35] = a4_full[35] ^ 0x01u8;
+    check(!|qcrypto|::verify_retry_integrity_tag(|qwire|::VERSION1, @dcid[..], @a4_full[..]));
+
+    // QUIC v2 Retry Integrity Tag (RFC 9369 §3.3.3) round-trip + cross-version refusal.
+    let c_cid_v2: [u8; 8] = [0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8];
+    let r_scid_v2: [u8; 8] = [0x91u8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8];
+    mutable r_v2: [u8; 128];
+    let rlen2: u64 = |qsess|::server_build_retry(|qwire|::VERSION2, @c_cid_v2[..], @dcid[..], @r_scid_v2[..], "v2-retry", @mutable r_v2[..]);
+    check(rlen2 == 7 + 8 + 8 + 8 + 16 && r_v2[0] == 0xc0u8);
+    check(|qcrypto|::verify_retry_integrity_tag(|qwire|::VERSION2, @dcid[..], @r_v2[0..rlen2]));
+    check(!|qcrypto|::verify_retry_integrity_tag(|qwire|::VERSION1, @dcid[..], @r_v2[0..rlen2]));
 }
 
 machine run_full_handshake(
@@ -309,8 +336,9 @@ machine run_full_handshake(
     check(init_len == 1200 && cli.state == |qsess|::STATE_WAIT_SH);
     check(|qsess|::client_set_trusted_ca_ed25519(@mutable cli, @TEST_CA_PUB));
     check(|qsess|::client_set_utc_time(@mutable cli, 1798761600i64));
-    // Pre-ESTABLISHED send_stream_packet MUST be refused!
+    // Pre-ESTABLISHED send_stream_packet and initiate_key_update MUST be refused!
     check(|qsess|::send_stream_packet(@mutable cli, 0, "early", false, 105, @mutable pkt_buf[..]) == 0);
+    check(!|qsess|::initiate_key_update(@mutable cli));
 
     // 2. Server accepts Initial, emits coalesced [Server Initial || Server Handshake].
     let srv_out: |qsess|::StepOutcome = |qsess|::server_accept_initial(
@@ -364,7 +392,38 @@ machine run_full_handshake(
     let r2: |qtr|::ReadResult = |qsess|::read_stream_data(@cli, 0, 0, @mutable read_buf[..]);
     check(r2.ok && r2.fin && r2.bytes_read == 20 && |slice|::bytes_equal(@read_buf[0..20], "QUIC-NATIVE-OK:200\r\n"));
 
-    // 8. Client sends encrypted 1-RTT CONNECTION_CLOSE -> Server transitions to STATE_CLOSED!
+    // 8. RFC 9001 §6 Bidirectional 1-RTT Key Update (Phase 0 -> 1 -> 0) + HP preservation + forgery check!
+    let orig_hp: [u8; 32] = cli.tx_app_keys.hp;
+    check(|qsess|::initiate_key_update(@mutable cli));
+    check(cli.key_phase == 1u8 && cli.rx_key_phase == 0u8 && cli.key_update_pending == 1u8 && cli.key_update_count == 1);
+    check(|kdf|::ct_eq32(@cli.tx_app_keys.hp[..], @orig_hp[..]));
+    check(!|qsess|::initiate_key_update(@mutable cli));
+    let ku1_len: u64 = |qsess|::send_stream_packet(@mutable cli, 4, "phase1-req", true, 182, @mutable pkt_buf[..]);
+    check(ku1_len > 30);
+    // Forged phase-1 packet MUST fail with ERR_BAD_AEAD and ZERO key-phase mutation on Server!
+    pkt_buf[ku1_len - 1] = pkt_buf[ku1_len - 1] ^ 0x01u8;
+    let bad_ku: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable srv, @pkt_buf[0..ku1_len], 183);
+    check(!bad_ku.ok && bad_ku.error == |qsess|::ERR_BAD_AEAD && srv.key_phase == 0u8 && srv.rx_key_phase == 0u8 && srv.key_update_count == 0);
+    pkt_buf[ku1_len - 1] = pkt_buf[ku1_len - 1] ^ 0x01u8;
+    let ok_ku1: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable srv, @pkt_buf[0..ku1_len], 184);
+    check(ok_ku1.ok && srv.key_phase == 1u8 && srv.rx_key_phase == 1u8 && srv.key_update_count == 1);
+    let r_ku1: |qtr|::ReadResult = |qsess|::read_stream_data(@srv, 4, 0, @mutable read_buf[..]);
+    check(r_ku1.ok && r_ku1.fin && r_ku1.bytes_read == 10 && |slice|::bytes_equal(@read_buf[0..10], "phase1-req"));
+    let ku1_ack: u64 = |qsess|::send_stream_packet(@mutable srv, 4, "phase1-ack", false, 185, @mutable pkt_buf[..]);
+    check(ku1_ack > 30);
+    let cli_ku1: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli, @pkt_buf[0..ku1_ack], 186);
+    check(cli_ku1.ok && cli.key_phase == 1u8 && cli.rx_key_phase == 1u8 && cli.key_update_pending == 0u8);
+    // Server initiates Key Update #2 (Phase 1 -> 0) -> Client rotates automatically to Phase 0!
+    check(|qsess|::initiate_key_update(@mutable srv));
+    check(srv.key_phase == 0u8 && srv.rx_key_phase == 1u8 && srv.key_update_pending == 1u8 && srv.key_update_count == 2);
+    let ku2_len: u64 = |qsess|::send_stream_packet(@mutable srv, 4, "-phase0-ok", true, 187, @mutable pkt_buf[..]);
+    check(ku2_len > 30);
+    let cli_ku2: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli, @pkt_buf[0..ku2_len], 188);
+    check(cli_ku2.ok && cli.key_phase == 0u8 && cli.rx_key_phase == 0u8 && cli.key_update_pending == 0u8 && cli.key_update_count == 2);
+    let r_ku2: |qtr|::ReadResult = |qsess|::read_stream_data(@cli, 4, 0, @mutable read_buf[..]);
+    check(r_ku2.ok && r_ku2.fin && r_ku2.bytes_read == 20 && |slice|::bytes_equal(@read_buf[0..20], "phase1-ack-phase0-ok"));
+
+    // 9. Client sends encrypted 1-RTT CONNECTION_CLOSE -> Server transitions to STATE_CLOSED!
     let cls_pkt: u64 = |qsess|::send_connection_close(@mutable cli, 0, 190, @mutable pkt_buf[..]);
     check(cls_pkt >= 25 && cli.state == |qsess|::STATE_CLOSED);
     let rx_cls: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable srv, @pkt_buf[0..cls_pkt], 200);
@@ -377,13 +436,7 @@ machine test_quic_v1_handshake()
     run_full_handshake(|qwire|::VERSION1);
 }
 
-machine test_quic_v2_handshake()
-    satisfies QuicNativeTests::run
-{
-    run_full_handshake(|qwire|::VERSION2);
-}
-
-machine test_adversarial_cert_refusals()
+machine test_adversarial_aead_and_noca()
     satisfies QuicNativeTests::run
 {
     let c_cid: [u8; 8] = [0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8];
@@ -432,46 +485,10 @@ machine test_adversarial_cert_refusals()
     let r_noca: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli0, @srv_flight[0..srv_out.flight_len], 120, @mutable cli_hs[..]);
     check(!r_noca.ok && r_noca.error == |qsess|::ERR_CERT_MISMATCH && cli0.state == |qsess|::STATE_FAILED);
 
-    // Refusal 2: Expired UTC timestamp (2040-01-01 = 2208988800 > 2036-01-01) -> ERR_CERT_EXPIRED, STATE_FAILED.
-    mutable cli_exp: |qsess|::QuicSession;
-    _ = |qsess|::client_begin(
-        @mutable cli_exp,
-        |qwire|::VERSION1,
-        @c_cid,
-        @init_dcid,
-        @c_rand,
-        @c_priv,
-        "tls13.example.test",
-        "hq-interop",
-        true,
-        100,
-        @mutable init_pkt[..]
-    );
-    check(|qsess|::client_set_trusted_ca_ed25519(@mutable cli_exp, @TEST_CA_PUB));
-    check(|qsess|::client_set_utc_time(@mutable cli_exp, 2208988800i64));
-    let r_exp: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli_exp, @srv_flight[0..srv_out.flight_len], 120, @mutable cli_hs[..]);
-    check(!r_exp.ok && r_exp.error == |qsess|::ERR_CERT_EXPIRED && cli_exp.state == |qsess|::STATE_FAILED);
-}
-
-machine test_adversarial_aead_and_sizing_refusals()
-    satisfies QuicNativeTests::run
-{
-    let c_cid: [u8; 8] = [0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8];
-    let init_dcid: [u8; 8] = [0x83u8, 0x94u8, 0xc8u8, 0xf0u8, 0x3eu8, 0x51u8, 0x57u8, 0x08u8];
-    let s_cid: [u8; 8] = [0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8];
-    let c_rand: [u8; 32] = fill32(0x11u8);
-    let c_priv: [u8; 32] = fill32(0x22u8);
-    let s_rand: [u8; 32] = fill32(0x33u8);
-    let s_priv: [u8; 32] = fill32(0x44u8);
-    let leaf_seed: [u8; 32] = fill32(0xb1u8);
-    let leaf_der: [u8; 238] = build_ed25519_leaf_cert();
-
+    // Refusal 2: 1-bit tamper in Server Handshake packet -> ERR_BAD_AEAD, STATE_FAILED.
     mutable cli_bad: |qsess|::QuicSession;
-    mutable srv0: |qsess|::QuicSession;
-    mutable init_pkt: [u8; 1400];
-    mutable srv_flight: [u8; 2048];
-    mutable cli_hs: [u8; 256];
-    let init_len: u64 = |qsess|::client_begin(
+    mutable init_bad: [u8; 1400];
+    let init_bad_len: u64 = |qsess|::client_begin(
         @mutable cli_bad,
         |qwire|::VERSION1,
         @c_cid,
@@ -480,31 +497,16 @@ machine test_adversarial_aead_and_sizing_refusals()
         @c_priv,
         "tls13.example.test",
         "hq-interop",
-        true,
+        false,
         100,
-        @mutable init_pkt[..]
+        @mutable init_bad[..]
     );
-    check(init_len == 1200);
-    check(|qsess|::client_set_trusted_ca_ed25519(@mutable cli_bad, @TEST_CA_PUB));
-    let srv_out: |qsess|::StepOutcome = |qsess|::server_accept_initial(
-        @mutable srv0,
-        @s_cid,
-        @s_rand,
-        @s_priv,
-        @leaf_der[..],
-        @leaf_seed,
-        @init_pkt[0..init_len],
-        110,
-        @mutable srv_flight[..]
-    );
-    check(srv_out.ok && srv_out.flight_len > 0);
-
-    // Refusal 3: 1-bit tamper in Server Handshake packet -> ERR_BAD_AEAD, STATE_FAILED.
+    check(init_bad_len == 1200);
     srv_flight[srv_out.flight_len - 1] = srv_flight[srv_out.flight_len - 1] ^ 0x01u8;
     let r_aead: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli_bad, @srv_flight[0..srv_out.flight_len], 120, @mutable cli_hs[..]);
     check(!r_aead.ok && r_aead.error == |qsess|::ERR_BAD_AEAD && cli_bad.state == |qsess|::STATE_FAILED);
 
-    // Refusal 4: Under-sized Client Initial (< 1200 bytes) MUST be refused by Server (RFC 9000 §14.1)!
+    // Refusal 3: Under-sized Client Initial (< 1200 bytes) MUST be refused by Server (RFC 9000 §14.1)!
     mutable srv_short: |qsess|::QuicSession;
     let r_short: |qsess|::StepOutcome = |qsess|::server_accept_initial(
         @mutable srv_short,
@@ -520,11 +522,12 @@ machine test_adversarial_aead_and_sizing_refusals()
     check(!r_short.ok && r_short.error == |qsess|::ERR_LIMIT && srv_short.state == |qsess|::STATE_FAILED);
 }
 
-machine test_split_datagram_feed_and_ack()
+machine test_quic_v2_retry_split_and_key_update()
     satisfies QuicNativeTests::run
 {
     let c_cid: [u8; 8] = [0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8];
     let init_dcid: [u8; 8] = [0x83u8, 0x94u8, 0xc8u8, 0xf0u8, 0x3eu8, 0x51u8, 0x57u8, 0x08u8];
+    let retry_scid: [u8; 8] = [0x91u8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8];
     let s_cid: [u8; 8] = [0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8];
     let c_rand: [u8; 32] = fill32(0x11u8);
     let c_priv: [u8; 32] = fill32(0x22u8);
@@ -536,28 +539,47 @@ machine test_split_datagram_feed_and_ack()
     mutable cli: |qsess|::QuicSession;
     mutable srv: |qsess|::QuicSession;
     mutable init_pkt: [u8; 1400];
+    mutable retry_pkt: [u8; 128];
+    mutable retried_init: [u8; 1400];
     mutable srv_flight: [u8; 2048];
     mutable cli_hs: [u8; 256];
     mutable hd_pkt: [u8; 256];
-    mutable ack_pkt: [u8; 128];
+    mutable pkt_buf: [u8; 512];
+    mutable read_buf: [u8; 128];
 
     let init_len: u64 = |qsess|::client_begin(
         @mutable cli,
-        |qwire|::VERSION1,
+        |qwire|::VERSION2,
         @c_cid,
         @init_dcid,
         @c_rand,
         @c_priv,
         "tls13.example.test",
         "h3",
-        true,
+        false,
         100,
         @mutable init_pkt[..]
     );
-    check(init_len == 1200);
-    check(|qsess|::client_set_trusted_ca_ed25519(@mutable cli, @TEST_CA_PUB));
-    check(|qsess|::client_set_utc_time(@mutable cli, 1798761600i64));
+    check(init_len == 1200 && cli.version == |qwire|::VERSION2);
 
+    // Exercise RFC 9369 §3.3.3 QUIC v2 Retry before Server Initial: forged tag refused, valid Retry accepted,
+    // second Retry refused (anti-loop), retried Initial carries exact token!
+    let rlen: u64 = |qsess|::server_build_retry(|qwire|::VERSION2, @c_cid[..], @init_dcid[..], @retry_scid[..], "omega-retry-tok", @mutable retry_pkt[..]);
+    check(rlen == 7 + 8 + 8 + 15 + 16);
+    retry_pkt[rlen - 1] = retry_pkt[rlen - 1] ^ 0x40u8;
+    let bad_r: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @retry_pkt[0..rlen], 105, @mutable retried_init[..]);
+    check(!bad_r.ok && bad_r.error == |qsess|::ERR_BAD_RETRY && cli.retry_received == 0u8 && cli.state == |qsess|::STATE_WAIT_SH);
+    retry_pkt[rlen - 1] = retry_pkt[rlen - 1] ^ 0x40u8;
+
+    let ok_r: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @retry_pkt[0..rlen], 108, @mutable retried_init[..]);
+    check(ok_r.ok && ok_r.flight_len >= 1200 && cli.retry_received == 1u8 && cli.retry_token_len == 15);
+    let parsed_ri: |qwire|::Packet = |qwire|::read(@retried_init[0..ok_r.flight_len], ok_r.flight_len);
+    check((parsed_ri.status in |qwire|::Status::Complete) && parsed_ri.version == |qwire|::VERSION2 && parsed_ri.kind == |qwire|::INITIAL && parsed_ri.token.value == 15);
+
+    let dup_r: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @retry_pkt[0..rlen], 109, @mutable retried_init[..]);
+    check(!dup_r.ok && dup_r.error == |qsess|::ERR_BAD_RETRY && cli.retry_received == 1u8);
+
+    // Server accepts the retried QUIC v2 Initial and emits coalesced [Initial || Handshake].
     let srv_out: |qsess|::StepOutcome = |qsess|::server_accept_initial(
         @mutable srv,
         @s_cid,
@@ -565,11 +587,11 @@ machine test_split_datagram_feed_and_ack()
         @s_priv,
         @leaf_der[..],
         @leaf_seed,
-        @init_pkt[0..init_len],
+        @retried_init[0..ok_r.flight_len],
         110,
         @mutable srv_flight[..]
     );
-    check(srv_out.ok && srv_out.flight_len > 0);
+    check(srv_out.ok && srv_out.flight_len > 0 && srv.version == |qwire|::VERSION2);
 
     // Split coalesced [Initial || Handshake] into two separate UDP datagrams!
     let p1: |qwire|::Packet = |qwire|::read(@srv_flight[0..srv_out.flight_len], srv_out.flight_len);
@@ -589,8 +611,132 @@ machine test_split_datagram_feed_and_ack()
     // Feed 1-RTT HANDSHAKE_DONE through client_feed_datagram and emit 1-RTT ACK via send_ack_packet!
     let f3: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @hd_pkt[0..srv_fin.flight_len], 135, @mutable cli_hs[..]);
     check(f3.ok && f3.handshake_done);
-    let ack_len: u64 = |qsess|::send_ack_packet(@mutable cli, 140, @mutable ack_pkt[..]);
+    let ack_len: u64 = |qsess|::send_ack_packet(@mutable cli, 140, @mutable pkt_buf[..]);
     check(ack_len > 0);
-    let srv_ack: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable srv, @ack_pkt[0..ack_len], 145);
+    let srv_ack: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable srv, @pkt_buf[0..ack_len], 145);
     check(srv_ack.ok);
+
+    // Exercise QUIC v2 bidirectional RFC 9001 §6 Key Update (phase 0 -> 1 -> 0) with HP key preservation!
+    let hp_before: [u8; 32] = cli.tx_app_keys.hp;
+    check(|qsess|::initiate_key_update(@mutable cli));
+    check(cli.key_phase == 1u8 && |kdf|::ct_eq32(@cli.tx_app_keys.hp[..], @hp_before[..]));
+    let ku1_len: u64 = |qsess|::send_stream_packet(@mutable cli, 0, "v2-ku-phase1", true, 150, @mutable pkt_buf[..]);
+    check(ku1_len > 30);
+    let srv_ku1: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable srv, @pkt_buf[0..ku1_len], 155);
+    check(srv_ku1.ok && srv.key_phase == 1u8 && srv.rx_key_phase == 1u8 && srv.key_update_count == 1);
+    let r_v2: |qtr|::ReadResult = |qsess|::read_stream_data(@srv, 0, 0, @mutable read_buf[..]);
+    check(r_v2.ok && r_v2.fin && r_v2.bytes_read == 12 && |slice|::bytes_equal(@read_buf[0..12], "v2-ku-phase1"));
+
+    // Server replies in phase 1 on client-opened bidi stream 0 so client clears key_update_pending (RFC 9001 §6.2).
+    let ku1_ack: u64 = |qsess|::send_stream_packet(@mutable srv, 0, "v2-ack-", false, 157, @mutable pkt_buf[..]);
+    check(ku1_ack > 30);
+    let cli_ku1: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli, @pkt_buf[0..ku1_ack], 158);
+    check(cli_ku1.ok && cli.key_phase == 1u8 && cli.rx_key_phase == 1u8 && cli.key_update_pending == 0u8);
+
+    check(|qsess|::initiate_key_update(@mutable srv));
+    let ku2_len: u64 = |qsess|::send_stream_packet(@mutable srv, 0, "phase0", true, 160, @mutable pkt_buf[..]);
+    check(ku2_len > 30);
+    let cli_ku2: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli, @pkt_buf[0..ku2_len], 165);
+    check(cli_ku2.ok && cli.key_phase == 0u8 && cli.rx_key_phase == 0u8 && cli.key_update_count == 2);
+    let r_v2_srv: |qtr|::ReadResult = |qsess|::read_stream_data(@cli, 0, 0, @mutable read_buf[..]);
+    check(r_v2_srv.ok && r_v2_srv.fin && r_v2_srv.bytes_read == 13 && |slice|::bytes_equal(@read_buf[0..13], "v2-ack-phase0"));
+}
+
+machine test_version_negotiation_and_expiry()
+    satisfies QuicNativeTests::run
+{
+    let c_cid: [u8; 8] = [0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8];
+    let init_dcid: [u8; 8] = [0x83u8, 0x94u8, 0xc8u8, 0xf0u8, 0x3eu8, 0x51u8, 0x57u8, 0x08u8];
+    let s_cid: [u8; 8] = [0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8];
+    let c_rand: [u8; 32] = fill32(0x11u8);
+    let c_priv: [u8; 32] = fill32(0x22u8);
+    let s_rand: [u8; 32] = fill32(0x33u8);
+    let s_priv: [u8; 32] = fill32(0x44u8);
+    let leaf_seed: [u8; 32] = fill32(0xb1u8);
+    let leaf_der: [u8; 238] = build_ed25519_leaf_cert();
+
+    mutable cli: |qsess|::QuicSession;
+    mutable srv: |qsess|::QuicSession;
+    mutable init_pkt: [u8; 1400];
+    mutable vn_init: [u8; 1400];
+    mutable srv_flight: [u8; 2048];
+    mutable cli_hs: [u8; 256];
+
+    // Client begins with QUIC v2 (require_cert = true).
+    let init_len: u64 = |qsess|::client_begin(
+        @mutable cli,
+        |qwire|::VERSION2,
+        @c_cid,
+        @init_dcid,
+        @c_rand,
+        @c_priv,
+        "tls13.example.test",
+        "h3",
+        true,
+        100,
+        @mutable init_pkt[..]
+    );
+    check(init_len == 1200 && cli.version == |qwire|::VERSION2);
+
+    // Build Version Negotiation packet echoing VERSION2 -> MUST be refused per RFC 9000 §6.2!
+    mutable vn_pkt: [u8; 31];
+    vn_pkt[0] = 0x80u8;
+    vn_pkt[5] = 8u8;
+    _ = |slice|::copy_range::<u8>(@c_cid[..], @mutable vn_pkt[..], 0, 6, 8);
+    vn_pkt[14] = 8u8;
+    _ = |slice|::copy_range::<u8>(@init_dcid[..], @mutable vn_pkt[..], 0, 15, 8);
+    vn_pkt[23] = 0x6bu8;
+    vn_pkt[24] = 0x33u8;
+    vn_pkt[25] = 0x43u8;
+    vn_pkt[26] = 0xcfu8;
+    vn_pkt[27] = 0x00u8;
+    vn_pkt[28] = 0x00u8;
+    vn_pkt[29] = 0x00u8;
+    vn_pkt[30] = 0x01u8;
+    let r_echo: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @vn_pkt[..], 105, @mutable vn_init[..]);
+    check(!r_echo.ok && r_echo.error == |qsess|::ERR_VERSION_NEGOTIATION && cli.version == |qwire|::VERSION2 && cli.vn_received == 0u8);
+
+    // Unknown-only version list MUST be refused!
+    vn_pkt[23] = 0x1au8;
+    vn_pkt[24] = 0x2au8;
+    vn_pkt[25] = 0x3au8;
+    vn_pkt[26] = 0x4au8;
+    vn_pkt[27] = 0x5au8;
+    vn_pkt[28] = 0x6au8;
+    vn_pkt[29] = 0x7au8;
+    vn_pkt[30] = 0x8au8;
+    let r_unk: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @vn_pkt[..], 106, @mutable vn_init[..]);
+    check(!r_unk.ok && r_unk.error == |qsess|::ERR_VERSION_NEGOTIATION && cli.version == |qwire|::VERSION2 && cli.vn_received == 0u8);
+
+    // Valid [GREASE, VERSION1] -> switches to v1 and emits a 1,200B v1 Client Initial!
+    vn_pkt[27] = 0x00u8;
+    vn_pkt[28] = 0x00u8;
+    vn_pkt[29] = 0x00u8;
+    vn_pkt[30] = 0x01u8;
+    let r_ok: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @vn_pkt[..], 108, @mutable vn_init[..]);
+    check(r_ok.ok && r_ok.flight_len == 1200 && cli.version == |qwire|::VERSION1 && cli.vn_received == 1u8);
+    let p_v1: |qwire|::Packet = |qwire|::read(@vn_init[0..r_ok.flight_len], r_ok.flight_len);
+    check((p_v1.status in |qwire|::Status::Complete) && p_v1.version == |qwire|::VERSION1 && p_v1.kind == |qwire|::INITIAL);
+
+    // Second Version Negotiation MUST be refused!
+    let r_dup: |qsess|::StepOutcome = |qsess|::client_feed_datagram(@mutable cli, @vn_pkt[..], 109, @mutable vn_init[..]);
+    check(!r_dup.ok && r_dup.error == |qsess|::ERR_VERSION_NEGOTIATION);
+
+    // v1 Server accepts the version-negotiated v1 Client Initial, and client enforces RFC 5280 UTC expiry (2040-01-01 > 2036-01-01)!
+    let srv_out: |qsess|::StepOutcome = |qsess|::server_accept_initial(
+        @mutable srv,
+        @s_cid,
+        @s_rand,
+        @s_priv,
+        @leaf_der[..],
+        @leaf_seed,
+        @vn_init[0..r_ok.flight_len],
+        110,
+        @mutable srv_flight[..]
+    );
+    check(srv_out.ok && srv_out.flight_len > 0 && srv.version == |qwire|::VERSION1);
+    check(|qsess|::client_set_trusted_ca_ed25519(@mutable cli, @TEST_CA_PUB));
+    check(|qsess|::client_set_utc_time(@mutable cli, 2208988800i64));
+    let r_exp: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli, @srv_flight[0..srv_out.flight_len], 120, @mutable cli_hs[..]);
+    check(!r_exp.ok && r_exp.error == |qsess|::ERR_CERT_EXPIRED && cli.state == |qsess|::STATE_FAILED);
 }

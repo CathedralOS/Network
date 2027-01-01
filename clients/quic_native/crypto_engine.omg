@@ -148,6 +148,115 @@ public machine derive_next_app_secret(
     next
 }
 
+// RFC 9001 §6.1: derive updated 1-RTT AEAD key & IV from `next_secret` while strictly preserving
+// the original Header Protection key (`current_keys.hp`) verbatim.
+public machine derive_updated_packet_keys(
+    version: u32,
+    next_secret: @[u8; 32],
+    current_keys: @PacketKeys
+) -> PacketKeys
+    ensures !result.valid || (result.cipher == current_keys.cipher && (result.cipher == CIPHER_AES128_GCM || result.cipher == CIPHER_CHACHA20_POLY1305))
+    reaches none
+{
+    let derived: PacketKeys = derive_packet_keys(version, next_secret, current_keys.cipher);
+    let ok: bool8 = current_keys.valid && derived.valid && (current_keys.cipher == CIPHER_AES128_GCM || current_keys.cipher == CIPHER_CHACHA20_POLY1305);
+    transition !ok {
+        true -> PacketKeys { .. },
+        false -> PacketKeys {
+                valid: true,
+                cipher: current_keys.cipher,
+                key: derived.key,
+                iv: derived.iv,
+                hp: current_keys.hp
+            }
+    }
+}
+
+// RFC 9001 §5.8 (QUIC v1) & RFC 9369 §3.3.3 (QUIC v2): compute the 16-byte Retry Integrity Tag
+// as AES-128-GCM over empty plaintext with the Retry Pseudo-Packet `[odcid_len || odcid || retry_without_tag]` as AAD.
+public machine compute_retry_integrity_tag(
+    version: u32,
+    odcid: @[u8],
+    retry_without_tag: @[u8],
+    tag_out: @mutable [u8; 16]
+) -> bool8
+    reaches none
+{
+    let is_v1: bool8 = version == |qwire|::VERSION1;
+    let is_v2: bool8 = version == |qwire|::VERSION2;
+    let ok_args: bool8 = (is_v1 || is_v2) && odcid.length <= |qprot|::MAX_DCID_LENGTH && retry_without_tag.length > 0 && retry_without_tag.length <= 1500;
+    transition !ok_args {
+        true -> false,
+        false -> seal_retry_tag(is_v1, odcid, retry_without_tag, tag_out)
+    }
+
+    machine seal_retry_tag(
+        v1: bool8,
+        orig_dcid: @[u8],
+        body: @[u8],
+        dst: @mutable [u8; 16]
+    ) -> bool8
+        requires orig_dcid.length <= |qprot|::MAX_DCID_LENGTH && body.length > 0 && body.length <= 1500
+    {
+        let key: [u8; 16] = match v1 {
+            true -> [
+                    0xbeu8, 0x0cu8, 0x69u8, 0x0bu8, 0x9fu8, 0x66u8, 0x57u8, 0x5au8, 0x1du8, 0x76u8, 0x6bu8, 0x54u8, 0xe3u8, 0x68u8, 0xc8u8, 0x4eu8
+                ],
+            false -> [
+                    0x8fu8, 0xb4u8, 0xb0u8, 0x1bu8, 0x56u8, 0xacu8, 0x48u8, 0xe2u8, 0x60u8, 0xfbu8, 0xcbu8, 0xceu8, 0xadu8, 0x7cu8, 0xccu8, 0x92u8
+                ]
+        };
+        let nonce: [u8; 12] = match v1 {
+            true -> [
+                    0x46u8, 0x15u8, 0x99u8, 0xd3u8, 0x5du8, 0x63u8, 0x2bu8, 0xf2u8, 0x23u8, 0x98u8, 0x25u8, 0xbbu8
+                ],
+            false -> [
+                    0xd8u8, 0x69u8, 0x69u8, 0xbcu8, 0x2du8, 0x7cu8, 0x6du8, 0x99u8, 0x90u8, 0xefu8, 0xb0u8, 0x4au8
+                ]
+        };
+        mutable pseudo: [u8; 1536];
+        pseudo[0] = orig_dcid.length as u8;
+        match orig_dcid.length > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(orig_dcid, @mutable pseudo[..], 0, 1, orig_dcid.length);
+            },
+            false -> {}
+        };
+        let body_off: u64 = 1 + orig_dcid.length;
+        _ = |slice|::copy_range::<u8>(body, @mutable pseudo[..], 0, body_off, body.length);
+        let pseudo_len: u64 = body_off + body.length;
+        let written: u64 = |aes128|::seal(@key, @nonce, @pseudo[0..pseudo_len], "", @mutable dst[..]);
+        written == 16
+    }
+}
+
+// RFC 9001 §5.8 / RFC 9369 §3.3.3: constant-time verification of a Retry packet's trailing 16-byte Integrity Tag.
+public machine verify_retry_integrity_tag(
+    version: u32,
+    odcid: @[u8],
+    retry_packet: @[u8]
+) -> bool8
+    reaches none
+{
+    transition retry_packet.length < 17 || retry_packet.length > 1516 || odcid.length > |qprot|::MAX_DCID_LENGTH {
+        true -> false,
+        false -> check_tag(version, odcid, retry_packet)
+    }
+
+    machine check_tag(
+        ver: u32,
+        orig_dcid: @[u8],
+        pkt: @[u8]
+    ) -> bool8
+        requires pkt.length >= 17 && pkt.length <= 1516 && orig_dcid.length <= |qprot|::MAX_DCID_LENGTH
+    {
+        let body_len: u64 = pkt.length - 16;
+        mutable expected: [u8; 16];
+        let ok: bool8 = compute_retry_integrity_tag(ver, orig_dcid, @pkt[0..body_len], @mutable expected);
+        ok && |kdf|::ct_eq16(@expected[..], @pkt[body_len..pkt.length])
+    }
+}
+
 // Compute the 5-byte RFC 9001 §5.4 Header Protection mask for AES-128-ECB or ChaCha20.
 public machine hp_mask(
     keys: @PacketKeys,
@@ -916,6 +1025,185 @@ public machine unprotect_short_packet(
             || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
     {
         let full_pn: u64 = |qprot|::decode_packet_number(lpn, has_lpn, um.truncated_pn, um.pn_length);
+        mutable nonce: [u8; 12];
+        |qprot|::packet_nonce(@k.iv, full_pn, @mutable nonce);
+        let ok: bool8 = aead_open_preserving_dispatch(k, @nonce, @aad[0..um.aad_length], @pkt_bytes[um.ciphertext_offset..pkt_bytes.length], dst, keep);
+        transition !ok {
+            true -> UnprotectResult { .. },
+            false ->
+                UnprotectResult {
+                    ok: true,
+                    packet_kind: 0u8,
+                    packet_number: full_pn,
+                    pn_length: um.pn_length,
+                    key_phase: um.key_phase,
+                    plaintext_len: um.ciphertext_length,
+                    packet_extent: pkt_bytes.length
+                }
+        }
+    }
+}
+
+// RFC 9001 §6 phase-aware 1-RTT Short Header unprotect with formal zero-plaintext-release witness.
+// Uses `current_keys.hp` for header protection (invariant across key updates per RFC 9001 §6.1), then
+// selects `current_keys`, `prev_keys` (for reordered packets with `pn < phase_first_pn`), or `next_keys`
+// (for a peer Key Update flip). On AEAD failure, `plaintext_out[preserved]` is formally untouched.
+public machine unprotect_short_packet_with_update(
+    current_keys: @PacketKeys,
+    expected_phase: bool8,
+    prev_keys: @PacketKeys,
+    has_prev: bool8,
+    phase_first_pn: u64,
+    next_keys: @PacketKeys,
+    raw_packet: @[u8],
+    dcid_length: u64,
+    largest_pn: u64,
+    has_largest: bool8,
+    plaintext_out: @mutable [u8; 4096],
+    preserved [erased]: u64
+) -> UnprotectResult
+    requires preserved < 4096 && largest_pn <= |qprot|::MAX_PACKET_NUMBER
+    ensures result.ok || plaintext_out[preserved] == old(plaintext_out[preserved])
+    ensures !result.ok
+        || (result.plaintext_len <= 4096 && result.packet_extent == raw_packet.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    reaches none
+{
+    let valid_alg: bool8 = current_keys.valid && (current_keys.cipher == CIPHER_AES128_GCM || current_keys.cipher == CIPHER_CHACHA20_POLY1305);
+    let sh: |qprot|::ShortHeader = |qprot|::read_short_header(raw_packet, dcid_length);
+    transition !valid_alg || !sh.valid {
+        true -> UnprotectResult { .. },
+        false ->
+            open_short_u(
+                current_keys,
+                expected_phase,
+                prev_keys,
+                has_prev,
+                phase_first_pn,
+                next_keys,
+                raw_packet,
+                sh.pn_offset,
+                largest_pn,
+                has_largest,
+                plaintext_out,
+                preserved
+            )
+    }
+
+    machine open_short_u(
+        cur_k: @PacketKeys,
+        exp_phase: bool8,
+        prv_k: @PacketKeys,
+        use_prev: bool8,
+        first_pn: u64,
+        nxt_k: @PacketKeys,
+        pkt_bytes: @[u8],
+        pn_off: u64,
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires cur_k.valid && (cur_k.cipher == CIPHER_AES128_GCM || cur_k.cipher == CIPHER_CHACHA20_POLY1305)
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        mutable sample: [u8; 16];
+        let got_sample: bool8 = |qprot|::extract_sample(pkt_bytes, pn_off, @mutable sample);
+        transition !got_sample {
+            true -> UnprotectResult { .. },
+            false -> unmask_short_u(cur_k, exp_phase, prv_k, use_prev, first_pn, nxt_k, pkt_bytes, pn_off, @sample, lpn, has_lpn, dst, keep)
+        }
+    }
+
+    machine unmask_short_u(
+        cur_k: @PacketKeys,
+        exp_phase: bool8,
+        prv_k: @PacketKeys,
+        use_prev: bool8,
+        first_pn: u64,
+        nxt_k: @PacketKeys,
+        pkt_bytes: @[u8],
+        pn_off: u64,
+        smp: @[u8; 16],
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires cur_k.valid && (cur_k.cipher == CIPHER_AES128_GCM || cur_k.cipher == CIPHER_CHACHA20_POLY1305)
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        let mask: [u8; 5] = hp_mask(cur_k, smp);
+        mutable aad: [u8; 512];
+        let um: |qprot|::UnmaskedHeader = |qprot|::unmask_header(pkt_bytes, pn_off, @mask, @mutable aad);
+        transition !um.valid || um.ciphertext_length > 4096 {
+            true -> UnprotectResult { .. },
+            false -> select_and_decrypt(cur_k, exp_phase, prv_k, use_prev, first_pn, nxt_k, pkt_bytes, @aad, um, lpn, has_lpn, dst, keep)
+        }
+    }
+
+    machine select_and_decrypt(
+        cur_k: @PacketKeys,
+        exp_phase: bool8,
+        prv_k: @PacketKeys,
+        use_prev: bool8,
+        first_pn: u64,
+        nxt_k: @PacketKeys,
+        pkt_bytes: @[u8],
+        aad: @[u8; 512],
+        um: |qprot|::UnmaskedHeader,
+        lpn: u64,
+        has_lpn: bool8,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && lpn <= |qprot|::MAX_PACKET_NUMBER
+        requires cur_k.valid && (cur_k.cipher == CIPHER_AES128_GCM || cur_k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires um.valid && um.pn_length >= 1 && um.pn_length <= 4 && um.aad_length <= |qprot|::MAX_AAD_LENGTH
+        requires um.ciphertext_offset <= um.tag_offset && um.tag_offset <= pkt_bytes.length
+        requires um.ciphertext_length == um.tag_offset - um.ciphertext_offset && um.ciphertext_length <= 4096
+        requires pkt_bytes.length - um.tag_offset == |qprot|::AEAD_TAG_LENGTH
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
+        let full_pn: u64 = |qprot|::decode_packet_number(lpn, has_lpn, um.truncated_pn, um.pn_length);
+        let same_phase: bool8 = um.key_phase == exp_phase;
+        let is_reordered_prev: bool8 = !same_phase && use_prev && full_pn < first_pn;
+        let prv_ok: bool8 = prv_k.valid && (prv_k.cipher == CIPHER_AES128_GCM || prv_k.cipher == CIPHER_CHACHA20_POLY1305);
+        let nxt_ok: bool8 = nxt_k.valid && (nxt_k.cipher == CIPHER_AES128_GCM || nxt_k.cipher == CIPHER_CHACHA20_POLY1305);
+        transition {
+            same_phase -> decrypt_with_key(cur_k, pkt_bytes, aad, um, full_pn, dst, keep),
+            is_reordered_prev && prv_ok -> decrypt_with_key(prv_k, pkt_bytes, aad, um, full_pn, dst, keep),
+            !is_reordered_prev && nxt_ok -> decrypt_with_key(nxt_k, pkt_bytes, aad, um, full_pn, dst, keep),
+            _ -> UnprotectResult { .. }
+        }
+    }
+
+    machine decrypt_with_key(
+        k: @PacketKeys,
+        pkt_bytes: @[u8],
+        aad: @[u8; 512],
+        um: |qprot|::UnmaskedHeader,
+        full_pn: u64,
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> UnprotectResult
+        requires keep < 4096 && full_pn <= |qprot|::MAX_PACKET_NUMBER
+        requires k.valid && (k.cipher == CIPHER_AES128_GCM || k.cipher == CIPHER_CHACHA20_POLY1305)
+        requires um.valid && um.pn_length >= 1 && um.pn_length <= 4 && um.aad_length <= |qprot|::MAX_AAD_LENGTH
+        requires um.ciphertext_offset <= um.tag_offset && um.tag_offset <= pkt_bytes.length
+        requires um.ciphertext_length == um.tag_offset - um.ciphertext_offset && um.ciphertext_length <= 4096
+        requires pkt_bytes.length - um.tag_offset == |qprot|::AEAD_TAG_LENGTH
+        ensures result.ok || dst[keep] == old(dst[keep])
+        ensures !result.ok
+            || (result.plaintext_len <= 4096 && result.packet_extent == pkt_bytes.length && result.pn_length >= 1 && result.pn_length <= 4 && result.packet_number <= |qprot|::MAX_PACKET_NUMBER)
+    {
         mutable nonce: [u8; 12];
         |qprot|::packet_nonce(@k.iv, full_pn, @mutable nonce);
         let ok: bool8 = aead_open_preserving_dispatch(k, @nonce, @aad[0..um.aad_length], @pkt_bytes[um.ciphertext_offset..pkt_bytes.length], dst, keep);

@@ -41,6 +41,8 @@ public const ERR_LIMIT: u8 = 7;
 public const ERR_BAD_CERT_VERIFY: u8 = 8;
 public const ERR_CERT_EXPIRED: u8 = 9;
 public const ERR_AMPLIFICATION: u8 = 10;
+public const ERR_BAD_RETRY: u8 = 11;
+public const ERR_VERSION_NEGOTIATION: u8 = 12;
 
 public const CLIENT_INITIAL_MIN_BYTES: u64 = 1200;
 const CIPHER_AES_128_GCM_SHA256: u16 = 0x1301;
@@ -67,6 +69,13 @@ public data QuicSession
         || self.state > STATE_ESTABLISHED
         || self.cipher_alg == |qcrypto|::CIPHER_AES128_GCM
         || self.cipher_alg == |qcrypto|::CIPHER_CHACHA20_POLY1305
+    requires self.retry_received <= 1u8
+        && self.vn_received <= 1u8
+        && self.retry_token_len <= 256
+        && self.client_hello_len <= 512
+        && self.key_phase <= 1u8
+        && self.rx_key_phase <= 1u8
+        && self.key_update_pending <= 1u8
 {
     is_server: u8;
     state: u8;
@@ -94,6 +103,12 @@ public data QuicSession
     peer_cid: [u8; 20];
     peer_cid_len: u64;
     initial_dcid: [u8; 8];
+    retry_received: u8;
+    vn_received: u8;
+    retry_token: [u8; 256];
+    retry_token_len: u64;
+    client_hello_buf: [u8; 512];
+    client_hello_len: u64;
     client_random: [u8; 32];
     local_scalar: [u8; 32];
     local_pubkey: [u8; 32];
@@ -109,7 +124,13 @@ public data QuicSession
     rx_hs_keys: |qcrypto|::PacketKeys;
     tx_app_keys: |qcrypto|::PacketKeys;
     rx_app_keys: |qcrypto|::PacketKeys;
-    key_phase: bool8;
+    prev_rx_app_keys: |qcrypto|::PacketKeys;
+    has_prev_rx: bool8;
+    rx_phase_first_pn: u64;
+    key_phase: u8;
+    rx_key_phase: u8;
+    key_update_pending: u8;
+    key_update_count: u64;
     hs_crypto_buf: [u8; 4096];
     hs_crypto_cov: [u8; 512];
     hs_crypto_contig: u64;
@@ -636,6 +657,8 @@ public machine client_begin(
         put_u16(@mutable ch[..], 47, ep as u16);
         _ = |slice|::copy_range::<u8>(@ext[0..ep], @mutable ch[..], 0, 49, ep);
 
+        s.client_hello_buf = ch;
+        s.client_hello_len = ch_len;
         |kdf|::hasher_update(@mutable s.transcript, @ch[0..ch_len]);
 
         // Wrap ClientHello in QUIC CRYPTO frame and pad plaintext to reach >= 1200 bytes on wire.
@@ -2303,6 +2326,525 @@ machine client_finish_hs_stream(
     }
 }
 
+// Construct an RFC 9000 §17.2.5 / RFC 9369 §3.2 QUIC v1 or v2 Retry packet with its
+// 16-byte AES-128-GCM Retry Integrity Tag (RFC 9001 §5.8 / RFC 9369 §3.3.3).
+public machine server_build_retry(
+    version: u32,
+    client_cid: @[u8],
+    odcid: @[u8],
+    server_retry_scid: @[u8],
+    retry_token: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let is_v1: bool8 = version == |qwire|::VERSION1;
+    let is_v2: bool8 = version == |qwire|::VERSION2;
+    let ok_args: bool8 = (is_v1 || is_v2) && client_cid.length <= |qprot|::MAX_DCID_LENGTH && odcid.length <= |qprot|::MAX_DCID_LENGTH && server_retry_scid.length <= |qprot|::MAX_DCID_LENGTH
+        && retry_token.length > 0 && retry_token.length <= 256;
+    transition !ok_args {
+        true -> 0,
+        false -> write_retry(version, is_v1, client_cid, odcid, server_retry_scid, retry_token, out)
+    }
+
+    machine write_retry(
+        ver: u32,
+        v1: bool8,
+        dcid: @[u8],
+        orig_dcid: @[u8],
+        scid: @[u8],
+        token: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires dcid.length <= 20 && orig_dcid.length <= 20 && scid.length <= 20 && token.length > 0 && token.length <= 256
+        ensures result <= dst.length
+    {
+        let body_len: u64 = 7 + dcid.length + scid.length + token.length;
+        let total: u64 = body_len + 16;
+        transition total > dst.length {
+            true -> 0,
+            false -> encode_body_and_tag(ver, v1, dcid, orig_dcid, scid, token, body_len, total, dst)
+        }
+    }
+
+    machine encode_body_and_tag(
+        ver: u32,
+        v1: bool8,
+        dcid: @[u8],
+        orig_dcid: @[u8],
+        scid: @[u8],
+        token: @[u8],
+        body_len: u64,
+        total: u64,
+        dst: @mutable [u8]
+    ) -> u64
+        requires dcid.length <= 20 && orig_dcid.length <= 20 && scid.length <= 20 && token.length > 0 && token.length <= 256
+        requires body_len == 7 + dcid.length + scid.length + token.length && total == body_len + 16 && total <= dst.length
+        ensures result <= dst.length
+    {
+        dst[0] = match v1 {
+            true -> 0xf0u8,
+            false -> 0xc0u8
+        };
+        dst[1] = ((ver >> 24u32) & 0xffu32) as u8;
+        dst[2] = ((ver >> 16u32) & 0xffu32) as u8;
+        dst[3] = ((ver >> 8u32) & 0xffu32) as u8;
+        dst[4] = (ver & 0xffu32) as u8;
+        dst[5] = dcid.length as u8;
+        match dcid.length > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(dcid, dst, 0, 6, dcid.length);
+            },
+            false -> {}
+        };
+        let scid_len_off: u64 = 6 + dcid.length;
+        dst[scid_len_off] = scid.length as u8;
+        match scid.length > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(scid, dst, 0, scid_len_off + 1, scid.length);
+            },
+            false -> {}
+        };
+        let tok_off: u64 = scid_len_off + 1 + scid.length;
+        _ = |slice|::copy_range::<u8>(token, dst, 0, tok_off, token.length);
+        mutable tag: [u8; 16];
+        let tag_ok: bool8 = |qcrypto|::compute_retry_integrity_tag(ver, orig_dcid, @dst[0..body_len], @mutable tag);
+        let out_len: u64 = match tag_ok {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@tag[..], dst, 0, body_len, 16);
+                total
+            },
+            false -> 0
+        };
+        out_len
+    }
+}
+
+// Re-emit a 1,200-byte RFC 9000 §14.1 Client Initial carrying the saved ClientHello with
+// an updated DCID, Retry token (possibly empty for Version Negotiation), and packet number.
+machine emit_client_initial_from_saved_ch(
+    s: @mutable QuicSession,
+    dcid: @[u8],
+    token: @[u8],
+    pn: u64,
+    now: u64,
+    dst: @mutable [u8]
+) -> u64
+    requires s.is_server == 0u8 && s.state == STATE_WAIT_SH
+    requires dcid.length <= 20 && token.length <= 256 && dst.length >= CLIENT_INITIAL_MIN_BYTES
+    ensures result <= dst.length && s.state == STATE_WAIT_SH && s.is_server == 0u8
+    ensures s.retry_received == old(s.retry_received) && s.vn_received == old(s.vn_received)
+    ensures s.version == old(s.version)
+    reaches none
+{
+    let ch_len: u64 = s.client_hello_len;
+    let ch_copy: [u8; 512] = s.client_hello_buf;
+    transition ch_len < 47 || ch_len > 512 {
+        true -> 0,
+        false -> build_and_protect(s, @ch_copy[0..ch_len], dcid, token, pn, now, dst)
+    }
+
+    machine build_and_protect(
+        sess: @mutable QuicSession,
+        ch: @[u8],
+        dest_cid: @[u8],
+        tok: @[u8],
+        pkt_num: u64,
+        ts: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires sess.is_server == 0u8 && sess.state == STATE_WAIT_SH
+        requires ch.length >= 47 && ch.length <= 512 && dest_cid.length <= 20 && tok.length <= 256 && out.length >= CLIENT_INITIAL_MIN_BYTES
+        ensures result <= out.length && sess.state == STATE_WAIT_SH && sess.is_server == 0u8
+        ensures sess.retry_received == old(sess.retry_received) && sess.vn_received == old(sess.vn_received)
+        ensures sess.version == old(sess.version)
+    {
+        mutable payload: [u8; 1200];
+        let cflen: u64 = encode_crypto_frame(0, ch, @mutable payload[..], 0);
+        let tok_varint_w: u64 = match tok.length < 64 {
+            true -> 1,
+            false -> 2
+        };
+        let overhead: u64 = 34 + dest_cid.length + tok_varint_w + tok.length;
+        let pad_need: u64 = CLIENT_INITIAL_MIN_BYTES - overhead;
+        let plain_len: u64 = match pad_need > cflen {
+            true -> pad_need,
+            false -> cflen
+        };
+        let written: u64 = match cflen > 0 && plain_len <= 1200 {
+            true ->
+                |qcrypto|::protect_long_packet(
+                    @sess.tx_init_keys,
+                    sess.version,
+                    |qwire|::INITIAL,
+                    dest_cid,
+                    @sess.local_cid[..],
+                    tok,
+                    pkt_num,
+                    1,
+                    @payload[0..plain_len],
+                    out
+                ),
+            false -> 0
+        };
+        let sent_len: u64 = match written >= CLIENT_INITIAL_MIN_BYTES {
+            true -> {
+                _ = |qtr|::on_packet_sent(@mutable sess.transport, |qtr|::SPACE_INITIAL, written, true, true, ts);
+                written
+            },
+            false -> 0
+        };
+        sent_len
+    }
+}
+
+// Process a Server Retry packet (RFC 9000 §17.2.5 / RFC 9001 §5.8 / RFC 9369 §3.3.3) on the Client.
+// Formally proves:
+//   - Only accepted in `STATE_WAIT_SH` and at most ONCE per connection (`old(sess.retry_received) == 0u8`).
+//   - Forged/invalid Retry packets leave `sess.state`, `sess.retry_received`, and Initial keys untouched!
+//   - Accepted Retry re-derives Initial keys from Retry SCID, preserves Initial packet numbers (no reset!),
+//     and emits a >= 1,200-byte retried Client Initial carrying the Retry Token into `flight_out`.
+public machine client_handle_retry(
+    sess: @mutable QuicSession,
+    retry_packet: @[u8],
+    now_ms: u64,
+    flight_out: @mutable [u8]
+) -> StepOutcome
+    ensures result.flight_len <= flight_out.length
+    ensures old(sess.state) == STATE_WAIT_SH || !result.ok
+    ensures old(sess.retry_received) == 0u8 || !result.ok
+    ensures !result.ok || (sess.retry_received == 1u8 && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && sess.state == STATE_WAIT_SH)
+    ensures result.ok || (sess.retry_received == old(sess.retry_received) && sess.state == old(sess.state))
+    reaches none
+{
+    let pre_ok: bool8 = sess.is_server == 0u8 && sess.state == STATE_WAIT_SH && sess.retry_received == 0u8 && retry_packet.length >= 24 && retry_packet.length <= 1516;
+    transition !pre_ok {
+        true -> StepOutcome { ok: false, error: ERR_BAD_RETRY, .. },
+        false -> parse_and_verify_retry(sess, retry_packet, now_ms, flight_out)
+    }
+
+    machine parse_and_verify_retry(
+        s: @mutable QuicSession,
+        pkt: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8 && pkt.length >= 24 && pkt.length <= 1516
+        ensures result.flight_len <= dst.length
+        ensures !result.ok || (s.retry_received == 1u8 && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+        ensures result.ok || (s.retry_received == 0u8 && s.state == STATE_WAIT_SH)
+    {
+        let hdr: |qwire|::Packet = |qwire|::read(pkt, pkt.length);
+        let scid_off: u64 = 15;
+        let hdr_ok: bool8 = (hdr.status in |qwire|::Status::Complete) && hdr.kind == |qwire|::RETRY && hdr.version == s.version && hdr.destination == 8
+            && hdr.source <= 20 && scid_off <= hdr.ids_end && hdr.ids_end <= hdr.extent && hdr.extent <= pkt.length && hdr.source <= pkt.length - scid_off
+            && hdr.extent - hdr.ids_end > 16;
+        transition !hdr_ok {
+            true -> StepOutcome { ok: false, error: ERR_BAD_RETRY, .. },
+            false -> check_cids_and_tag(s, pkt, scid_off, hdr.source, hdr.ids_end, hdr.extent, now, dst)
+        }
+    }
+
+    machine check_cids_and_tag(
+        s: @mutable QuicSession,
+        pkt: @[u8],
+        scid_off: u64,
+        scid_len: u64,
+        tok_off: u64,
+        extent: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8
+        requires scid_off == 15 && scid_len <= 20 && scid_off <= tok_off && tok_off <= extent && extent <= pkt.length
+        requires scid_len <= pkt.length - scid_off && extent - tok_off > 16
+        ensures result.flight_len <= dst.length
+        ensures !result.ok || (s.retry_received == 1u8 && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+        ensures result.ok || (s.retry_received == 0u8 && s.state == STATE_WAIT_SH)
+    {
+        let tok_len: u64 = (extent - tok_off) - 16;
+        let dcid_match: bool8 = |slice|::bytes_equal(@pkt[6..14], @s.local_cid[..]);
+        let retry_scid: @[u8] = @pkt[scid_off..(scid_off + scid_len)];
+        let same_as_odcid: bool8 = scid_len == 8 && |slice|::bytes_equal(retry_scid, @s.initial_dcid[..]);
+        let tag_ok: bool8 = |qcrypto|::verify_retry_integrity_tag(s.version, @s.initial_dcid[..], @pkt[0..extent]);
+        let can_apply: bool8 = dcid_match && !same_as_odcid && tag_ok && tok_len > 0 && tok_len <= 256;
+        let buf_ok: bool8 = dst.length >= CLIENT_INITIAL_MIN_BYTES;
+        transition {
+            !can_apply -> StepOutcome { ok: false, error: ERR_BAD_RETRY, .. },
+            !buf_ok -> StepOutcome { ok: false, error: ERR_LIMIT, .. },
+            _ -> apply_retry(s, retry_scid, @pkt[tok_off..(tok_off + tok_len)], now, dst)
+        }
+    }
+
+    machine apply_retry(
+        s: @mutable QuicSession,
+        retry_scid: @[u8],
+        token: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8
+        requires retry_scid.length <= 20 && token.length > 0 && token.length <= 256 && dst.length >= CLIENT_INITIAL_MIN_BYTES
+        ensures result.flight_len <= dst.length
+        ensures !result.ok || (s.retry_received == 1u8 && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+        ensures result.ok || (s.retry_received == 0u8 && s.state == STATE_WAIT_SH)
+    {
+        let new_init: |qcrypto|::InitialSecrets = |qcrypto|::derive_initial_secrets(s.version, retry_scid);
+        transition !new_init.valid {
+            true -> StepOutcome { ok: false, error: ERR_BAD_RETRY, .. },
+            false -> commit_retry(s, new_init, retry_scid, token, now, dst)
+        }
+    }
+
+    machine commit_retry(
+        s: @mutable QuicSession,
+        new_init: |qcrypto|::InitialSecrets,
+        retry_scid: @[u8],
+        token: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8
+        requires retry_scid.length <= 20 && token.length > 0 && token.length <= 256 && dst.length >= CLIENT_INITIAL_MIN_BYTES
+        ensures result.flight_len <= dst.length
+        ensures !result.ok || (s.retry_received == 1u8 && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+        ensures result.ok || (s.retry_received == 0u8 && s.state == STATE_WAIT_SH)
+    {
+        let old_tx: |qcrypto|::PacketKeys = s.tx_init_keys;
+        let old_rx: |qcrypto|::PacketKeys = s.rx_init_keys;
+        s.tx_init_keys = new_init.client_keys;
+        s.rx_init_keys = new_init.server_keys;
+        // RFC 9000 §17.2.5.2: Client MUST NOT reset Initial packet numbers after Retry!
+        let next_pn: u64 = s.transport.spaces[|qtr|::SPACE_INITIAL].next_pn;
+        let written: u64 = emit_client_initial_from_saved_ch(s, retry_scid, token, next_pn, now, dst);
+        transition written < CLIENT_INITIAL_MIN_BYTES {
+            true -> rollback_retry(s, old_tx, old_rx),
+            false -> finish_retry(s, retry_scid, token, written)
+        }
+    }
+
+    machine rollback_retry(
+        s: @mutable QuicSession,
+        old_tx: |qcrypto|::PacketKeys,
+        old_rx: |qcrypto|::PacketKeys
+    ) -> StepOutcome
+        requires s.state == STATE_WAIT_SH && s.retry_received == 0u8
+        ensures !result.ok && result.flight_len == 0 && s.retry_received == 0u8 && s.state == STATE_WAIT_SH
+    {
+        s.tx_init_keys = old_tx;
+        s.rx_init_keys = old_rx;
+        StepOutcome { ok: false, error: ERR_LIMIT, .. }
+    }
+
+    machine finish_retry(
+        s: @mutable QuicSession,
+        retry_scid: @[u8],
+        token: @[u8],
+        written: u64
+    ) -> StepOutcome
+        requires s.state == STATE_WAIT_SH && s.retry_received == 0u8
+        requires retry_scid.length <= 20 && token.length > 0 && token.length <= 256 && written >= CLIENT_INITIAL_MIN_BYTES
+        ensures result.ok && result.flight_len == written && s.retry_received == 1u8 && s.state == STATE_WAIT_SH
+    {
+        match retry_scid.length > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(retry_scid, @mutable s.peer_cid[..], 0, 0, retry_scid.length);
+            },
+            false -> {}
+        };
+        s.peer_cid_len = retry_scid.length;
+        _ = |slice|::copy_range::<u8>(token, @mutable s.retry_token[..], 0, 0, token.length);
+        s.retry_token_len = token.length;
+        s.retry_received = 1u8;
+        StepOutcome { ok: true, flight_len: written, frames_processed: 1, .. }
+    }
+}
+
+data VnScan [copy] {
+    contains_current: bool8;
+    chosen: u32;
+}
+
+// Process a Server Version Negotiation packet (RFC 9000 §17.2.1 / §6.2) on the Client.
+// Formally proves:
+//   - Only accepted in `STATE_WAIT_SH` before any Retry or prior Version Negotiation.
+//   - Switches to a different supported QUIC version (`VERSION1` <-> `VERSION2`) and re-emits
+//     a >= 1,200-byte Client Initial; refuses if the offered version is echoed or unsupported.
+public machine client_handle_version_negotiation(
+    sess: @mutable QuicSession,
+    vn_packet: @[u8],
+    now_ms: u64,
+    flight_out: @mutable [u8]
+) -> StepOutcome
+    ensures result.flight_len <= flight_out.length
+    ensures old(sess.state) == STATE_WAIT_SH || !result.ok
+    ensures (old(sess.retry_received) == 0u8 && old(sess.vn_received) == 0u8) || !result.ok
+    ensures !result.ok
+        || (sess.vn_received == 1u8 && sess.version != old(sess.version) && (sess.version == |qwire|::VERSION1 || sess.version == |qwire|::VERSION2) && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && sess.state == STATE_WAIT_SH)
+    reaches none
+{
+    let pre_ok: bool8 = sess.is_server == 0u8 && sess.state == STATE_WAIT_SH && sess.retry_received == 0u8 && sess.vn_received == 0u8 && vn_packet.length >= 27
+        && vn_packet.length <= 1500;
+    transition !pre_ok {
+        true -> StepOutcome { ok: false, error: ERR_VERSION_NEGOTIATION, .. },
+        false -> parse_vn(sess, vn_packet, now_ms, flight_out)
+    }
+
+    machine scan_versions(
+        pkt: @[u8],
+        pos: u64,
+        end: u64,
+        cur_ver: u32,
+        acc: VnScan,
+        fuel: u64
+    ) -> VnScan
+        requires pos <= end && end <= pkt.length
+        requires acc.chosen == 0u32 || acc.chosen == |qwire|::VERSION1 || acc.chosen == |qwire|::VERSION2
+        ensures result.chosen == 0u32 || result.chosen == |qwire|::VERSION1 || result.chosen == |qwire|::VERSION2
+        terminates by fuel
+    {
+        let have4: bool8 = end - pos >= 4;
+        let v: u32 = match have4 {
+            true -> ((pkt[pos] as u32) <<% 24u32) | ((pkt[pos + 1] as u32) <<% 16u32) | ((pkt[pos + 2] as u32) <<% 8u32) | (pkt[pos + 3] as u32),
+            false -> 0u32
+        };
+        let hit_cur: bool8 = have4 && v == cur_ver;
+        let supported: bool8 = have4 && v != cur_ver && (v == |qwire|::VERSION1 || v == |qwire|::VERSION2);
+        let next_chosen: u32 = match acc.chosen == 0u32 && supported {
+            true -> v,
+            false -> acc.chosen
+        };
+        let next_acc: VnScan = VnScan {
+            contains_current: acc.contains_current || hit_cur,
+            chosen: next_chosen
+        };
+        transition !have4 || fuel == 0 {
+            true -> acc,
+            false -> scan_versions(pkt, pos + 4, end, cur_ver, next_acc, fuel - 1)
+        }
+    }
+
+    machine parse_vn(
+        s: @mutable QuicSession,
+        pkt: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8 && s.vn_received == 0u8 && pkt.length >= 27 && pkt.length <= 1500
+        ensures result.flight_len <= dst.length
+        ensures !result.ok
+            || (s.vn_received == 1u8 && s.version != old(s.version) && (s.version == |qwire|::VERSION1 || s.version == |qwire|::VERSION2) && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+    {
+        let hdr: |qwire|::Packet = |qwire|::read(pkt, pkt.length);
+        let hdr_ok: bool8 = (hdr.status in |qwire|::Status::Complete) && hdr.kind == |qwire|::NEGOTIATION && hdr.destination == 8 && hdr.source == 8
+            && hdr.ids_end == 23 && hdr.extent <= pkt.length && hdr.extent >= 27 && |slice|::bytes_equal(@pkt[6..14], @s.local_cid[..]) && |slice|::bytes_equal(
+            @pkt[15..23],
+            @s.initial_dcid[..]
+        );
+        transition !hdr_ok {
+            true -> StepOutcome { ok: false, error: ERR_VERSION_NEGOTIATION, .. },
+            false -> choose_version(s, pkt, hdr.extent, now, dst)
+        }
+    }
+
+    machine choose_version(
+        s: @mutable QuicSession,
+        pkt: @[u8],
+        extent: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8 && s.vn_received == 0u8 && extent >= 27 && extent <= pkt.length
+        ensures result.flight_len <= dst.length
+        ensures !result.ok
+            || (s.vn_received == 1u8 && s.version != old(s.version) && (s.version == |qwire|::VERSION1 || s.version == |qwire|::VERSION2) && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+    {
+        let scan: VnScan = scan_versions(pkt, 23, extent, s.version, VnScan { .. }, 64);
+        let ok_ver: bool8 = !scan.contains_current && scan.chosen != 0u32 && scan.chosen != s.version;
+        let buf_ok: bool8 = dst.length >= CLIENT_INITIAL_MIN_BYTES;
+        transition {
+            !ok_ver -> StepOutcome { ok: false, error: ERR_VERSION_NEGOTIATION, .. },
+            !buf_ok -> StepOutcome { ok: false, error: ERR_LIMIT, .. },
+            _ -> switch_version(s, scan.chosen, now, dst)
+        }
+    }
+
+    machine switch_version(
+        s: @mutable QuicSession,
+        new_ver: u32,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8 && s.vn_received == 0u8
+        requires new_ver != s.version && (new_ver == |qwire|::VERSION1 || new_ver == |qwire|::VERSION2) && dst.length >= CLIENT_INITIAL_MIN_BYTES
+        ensures result.flight_len <= dst.length
+        ensures !result.ok
+            || (s.vn_received == 1u8 && s.version != old(s.version) && (s.version == |qwire|::VERSION1 || s.version == |qwire|::VERSION2) && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+    {
+        let new_init: |qcrypto|::InitialSecrets = |qcrypto|::derive_initial_secrets(new_ver, @s.initial_dcid[..]);
+        transition !new_init.valid {
+            true -> StepOutcome { ok: false, error: ERR_VERSION_NEGOTIATION, .. },
+            false -> commit_vn(s, new_ver, new_init, now, dst)
+        }
+    }
+
+    machine commit_vn(
+        s: @mutable QuicSession,
+        new_ver: u32,
+        new_init: |qcrypto|::InitialSecrets,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && s.retry_received == 0u8 && s.vn_received == 0u8
+        requires new_ver != s.version && (new_ver == |qwire|::VERSION1 || new_ver == |qwire|::VERSION2) && dst.length >= CLIENT_INITIAL_MIN_BYTES
+        ensures result.flight_len <= dst.length
+        ensures !result.ok
+            || (s.vn_received == 1u8 && s.version != old(s.version) && (s.version == |qwire|::VERSION1 || s.version == |qwire|::VERSION2) && result.flight_len >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+    {
+        let old_ver: u32 = s.version;
+        let old_tx: |qcrypto|::PacketKeys = s.tx_init_keys;
+        let old_rx: |qcrypto|::PacketKeys = s.rx_init_keys;
+        let odcid: [u8; 8] = s.initial_dcid;
+        s.version = new_ver;
+        s.tx_init_keys = new_init.client_keys;
+        s.rx_init_keys = new_init.server_keys;
+        s.transport = |qtr|::init(|qtr|::ROLE_CLIENT, new_ver, 16383, 2048, now);
+        let written: u64 = emit_client_initial_from_saved_ch(s, @odcid[..], "", 0, now, dst);
+        transition written < CLIENT_INITIAL_MIN_BYTES {
+            true -> rollback_vn(s, old_ver, old_tx, old_rx, now),
+            false -> mark_vn_done(s, written)
+        }
+    }
+
+    machine rollback_vn(
+        s: @mutable QuicSession,
+        old_ver: u32,
+        old_tx: |qcrypto|::PacketKeys,
+        old_rx: |qcrypto|::PacketKeys,
+        now: u64
+    ) -> StepOutcome
+        ensures !result.ok && result.flight_len == 0
+    {
+        s.version = old_ver;
+        s.tx_init_keys = old_tx;
+        s.rx_init_keys = old_rx;
+        s.transport = |qtr|::init(|qtr|::ROLE_CLIENT, old_ver, 16383, 2048, now);
+        StepOutcome { ok: false, error: ERR_LIMIT, .. }
+    }
+
+    machine mark_vn_done(
+        s: @mutable QuicSession,
+        written: u64
+    ) -> StepOutcome
+        requires s.state == STATE_WAIT_SH && written >= CLIENT_INITIAL_MIN_BYTES
+        ensures result.ok && result.flight_len == written && s.vn_received == 1u8 && s.state == STATE_WAIT_SH && s.version == old(s.version)
+    {
+        s.vn_received = 1u8;
+        StepOutcome { ok: true, flight_len: written, frames_processed: 1, .. }
+    }
+}
+
 data DgramStep [copy] {
     next_off: u64;
     done: bool8;
@@ -2310,7 +2852,8 @@ data DgramStep [copy] {
 }
 
 // Feed any incoming UDP datagram from an external QUIC server (single or coalesced
-// `[Initial || Handshake || 1-RTT]`, across 1 or multiple datagrams) on the Client.
+// `[Initial || Handshake || 1-RTT]`, Retry, or Version Negotiation across 1 or multiple datagrams) on the Client.
+// When Retry/VN fires, emits a fresh 1,200B Client Initial into `flight_out` (requires `flight_out.length >= 1200`).
 // When the complete Server Handshake CRYPTO stream finishes authenticating, emits
 // Client Handshake (`ACK + CRYPTO(Client Finished)`) into `flight_out` (`result.flight_len > 0`)
 // and continues decrypting any trailing coalesced 1-RTT packet in the same datagram.
@@ -2445,12 +2988,40 @@ public machine client_feed_datagram(
         let ok_hdr: bool8 = (hdr.status in |qwire|::Status::Complete) && hdr.extent > 0 && hdr.extent <= rem.length;
         transition {
             !ok_hdr -> fail_step(s, dgram.length, ERR_BAD_AEAD),
+            hdr.kind == |qwire|::RETRY -> step_retry(s, rem, dgram.length, now, dst),
+            hdr.kind == |qwire|::NEGOTIATION -> step_vn(s, rem, dgram.length, now, dst),
             hdr.kind == |qwire|::INITIAL && s.state == STATE_WAIT_SH -> step_initial(s, dgram, off, acc),
             hdr.kind == |qwire|::INITIAL -> DgramStep { next_off: off + hdr.extent, done: false, acc: acc },
             hdr.kind == |qwire|::HANDSHAKE && s.state == STATE_WAIT_EE -> step_handshake(s, dgram, off, now, dst, acc),
             hdr.kind == |qwire|::HANDSHAKE -> DgramStep { next_off: off + hdr.extent, done: false, acc: acc },
             _ -> fail_step(s, dgram.length, ERR_PROTOCOL)
         }
+    }
+
+    machine step_retry(
+        s: @mutable QuicSession,
+        rem: @[u8],
+        end_off: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> DgramStep
+        ensures result.next_off == end_off && result.done && result.acc.flight_len <= dst.length
+    {
+        let res: StepOutcome = client_handle_retry(s, rem, now, dst);
+        DgramStep { next_off: end_off, done: true, acc: res }
+    }
+
+    machine step_vn(
+        s: @mutable QuicSession,
+        rem: @[u8],
+        end_off: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> DgramStep
+        ensures result.next_off == end_off && result.done && result.acc.flight_len <= dst.length
+    {
+        let res: StepOutcome = client_handle_version_negotiation(s, rem, now, dst);
+        DgramStep { next_off: end_off, done: true, acc: res }
     }
 
     machine fail_step(
@@ -2722,7 +3293,7 @@ public machine server_receive_client_finished(
             true -> s.peer_cid_len,
             false -> 8
         };
-        let pkt_len: u64 = |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase, pn, 1, @hd_payload[..], dst);
+        let pkt_len: u64 = |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase != 0u8, pn, 1, @hd_payload[..], dst);
         transition pkt_len == 0 {
             true -> fail_srv2(s, ERR_PROTOCOL),
             false -> mark_server_established(s, pkt_len, now)
@@ -2824,7 +3395,7 @@ public machine send_stream_packet(
             false -> 8
         };
         let pkt_len: u64 = match sf_len > 0 && send_len <= 1120 {
-            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase, pn, 1, @plain[0..send_len], dst),
+            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase != 0u8, pn, 1, @plain[0..send_len], dst),
             false -> 0
         };
         match pkt_len > 0 {
@@ -2895,7 +3466,7 @@ public machine send_ack_packet(
             false -> 8
         };
         let pkt_len: u64 = match ack_len > 0 && send_len <= 32 {
-            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase, pn, 1, @plain[0..send_len], dst),
+            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase != 0u8, pn, 1, @plain[0..send_len], dst),
             false -> 0
         };
         match pkt_len > 0 {
@@ -2955,7 +3526,7 @@ public machine send_connection_close(
             false -> 8
         };
         let pkt_len: u64 = match p_end > 0 {
-            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase, pn, 1, @plain[0..send_len], dst),
+            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase != 0u8, pn, 1, @plain[0..send_len], dst),
             false -> 0
         };
         match pkt_len > 0 {
@@ -2971,15 +3542,91 @@ public machine send_connection_close(
     }
 }
 
-// Receive and authenticate a 1-RTT Short Header packet, feeding its decrypted frames
-// directly into `sess.transport` (`stack/quic/transport.omg::process_packet_payload`).
-// Refuses any packet before `STATE_ESTABLISHED` and leaves state/streams untouched on AEAD failure!
+// RFC 9001 §6.1/§6.2: Initiate a local 1-RTT Key Update on an established Client or Server session.
+// Ratchets TX application traffic secret & AEAD key/IV while strictly preserving the Header Protection
+// key, flips `sess.key_phase` (`0u8 <-> 1u8`), and sets `sess.key_update_pending = 1u8` until the peer
+// responds in the new phase (allowing in-flight old-phase RX packets to continue decrypting cleanly).
+public machine initiate_key_update(
+    sess: @mutable QuicSession
+) -> bool8
+    ensures old(sess.state) == STATE_ESTABLISHED || !result
+    ensures old(sess.key_update_pending) == 0u8 || !result
+    ensures !result
+        || (sess.state == STATE_ESTABLISHED && sess.key_phase != old(sess.key_phase) && sess.key_update_pending == 1u8 && sess.tx_app_keys.valid && sess.rx_key_phase == old(sess.rx_key_phase))
+    ensures result
+        || (sess.key_phase == old(sess.key_phase) && sess.rx_key_phase == old(sess.rx_key_phase) && sess.key_update_pending == old(sess.key_update_pending) && sess.key_update_count == old(sess.key_update_count))
+    reaches none
+{
+    let can_update: bool8 = sess.state == STATE_ESTABLISHED && sess.app_keys_ready == 1u8 && sess.key_update_pending == 0u8 && sess.tx_app_keys.valid;
+    transition !can_update {
+        true -> false,
+        false -> ratchet_tx(sess)
+    }
+
+    machine ratchet_tx(
+        s: @mutable QuicSession
+    ) -> bool8
+        requires s.state == STATE_ESTABLISHED && s.app_keys_ready == 1u8 && s.key_update_pending == 0u8 && s.tx_app_keys.valid
+        ensures !result
+            || (s.state == STATE_ESTABLISHED && s.key_phase != old(s.key_phase) && s.key_update_pending == 1u8 && s.tx_app_keys.valid && s.rx_key_phase == old(s.rx_key_phase))
+        ensures result
+            || (s.key_phase == old(s.key_phase) && s.rx_key_phase == old(s.rx_key_phase) && s.key_update_pending == old(s.key_update_pending) && s.key_update_count == old(s.key_update_count))
+    {
+        let cur_tx: [u8; 32] = match s.is_server == 0u8 {
+            true -> s.client_app_secret,
+            false -> s.server_app_secret
+        };
+        let next_tx: [u8; 32] = |qcrypto|::derive_next_app_secret(s.version, @cur_tx);
+        let next_keys: |qcrypto|::PacketKeys = |qcrypto|::derive_updated_packet_keys(s.version, @next_tx, @s.tx_app_keys);
+        transition !next_keys.valid {
+            true -> false,
+            false -> commit_tx(s, @next_tx, next_keys)
+        }
+    }
+
+    machine commit_tx(
+        s: @mutable QuicSession,
+        next_tx: @[u8; 32],
+        next_keys: |qcrypto|::PacketKeys
+    ) -> bool8
+        requires s.state == STATE_ESTABLISHED && s.key_update_pending == 0u8 && next_keys.valid
+        ensures result && s.state == STATE_ESTABLISHED && s.key_phase != old(s.key_phase) && s.key_update_pending == 1u8 && s.tx_app_keys.valid
+        ensures s.rx_key_phase == old(s.rx_key_phase)
+    {
+        match s.is_server == 0u8 {
+            true -> {
+                s.client_app_secret = $next_tx;
+            },
+            false -> {
+                s.server_app_secret = $next_tx;
+            }
+        };
+        s.tx_app_keys = next_keys;
+        s.key_phase = match s.key_phase == 0u8 {
+            true -> 1u8,
+            false -> 0u8
+        };
+        s.key_update_pending = 1u8;
+        s.key_update_count = s.key_update_count +| 1;
+        true
+    }
+}
+
+// Receive and authenticate a 1-RTT Short Header packet (with RFC 9001 §6 Key Update support),
+// feeding its decrypted frames directly into `sess.transport` (`stack/quic/transport.omg`).
+// Formally proves:
+//   - Refuses any packet before `STATE_ESTABLISHED`.
+//   - Forged/unauthenticated packets (`ERR_BAD_AEAD`) NEVER mutate `key_phase`, `rx_key_phase`,
+//     `key_update_pending`, or `key_update_count` (even when the Key Phase bit is flipped!).
+//   - Authenticated peer Key Updates ratchet RX (and TX if peer-initiated) while preserving HP keys.
 public machine receive_1rtt_packet(
     sess: @mutable QuicSession,
     raw_packet: @[u8],
     now_ms: u64
 ) -> StepOutcome
     ensures old(sess.state) == STATE_ESTABLISHED || !result.ok
+    ensures result.error != ERR_BAD_AEAD
+        || (sess.key_phase == old(sess.key_phase) && sess.rx_key_phase == old(sess.rx_key_phase) && sess.key_update_pending == old(sess.key_update_pending) && sess.key_update_count == old(sess.key_update_count))
     reaches none
 {
     transition sess.state != STATE_ESTABLISHED || raw_packet.length == 0 {
@@ -2993,18 +3640,110 @@ public machine receive_1rtt_packet(
         now: u64
     ) -> StepOutcome
         requires s.state == STATE_ESTABLISHED && pkt.length > 0
+        ensures result.error != ERR_BAD_AEAD
+            || (s.key_phase == old(s.key_phase) && s.rx_key_phase == old(s.rx_key_phase) && s.key_update_pending == old(s.key_update_pending) && s.key_update_count == old(s.key_update_count))
     {
         let app_sp: |qtr|::PacketSpace = s.transport.spaces[|qtr|::SPACE_APPLICATION];
         let lpn: u64 = match app_sp.largest_recv_pn <= |qprot|::MAX_PACKET_NUMBER {
             true -> app_sp.largest_recv_pn,
             false -> 0
         };
+        let cur_rx_sec: [u8; 32] = match s.is_server == 0u8 {
+            true -> s.server_app_secret,
+            false -> s.client_app_secret
+        };
+        let next_rx_sec: [u8; 32] = |qcrypto|::derive_next_app_secret(s.version, @cur_rx_sec);
+        let next_rx_keys: |qcrypto|::PacketKeys = |qcrypto|::derive_updated_packet_keys(s.version, @next_rx_sec, @s.rx_app_keys);
         mutable plain: [u8; 4096];
-        let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_short_packet(@s.rx_app_keys, pkt, 8, lpn, app_sp.has_recv, @mutable plain, 0);
+        let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_short_packet_with_update(
+            @s.rx_app_keys,
+            s.rx_key_phase != 0u8,
+            @s.prev_rx_app_keys,
+            s.has_prev_rx,
+            s.rx_phase_first_pn,
+            @next_rx_keys,
+            pkt,
+            8,
+            lpn,
+            app_sp.has_recv,
+            @mutable plain,
+            0
+        );
         transition !ures.ok {
             true -> StepOutcome { ok: false, error: ERR_BAD_AEAD, .. },
-            false -> feed_transport(s, ures.packet_number, @plain[0..ures.plaintext_len], pkt.length, now)
+            false -> maybe_commit_key_update(s, ures, @next_rx_sec, next_rx_keys, @plain[0..ures.plaintext_len], pkt.length, now)
         }
+    }
+
+    machine maybe_commit_key_update(
+        s: @mutable QuicSession,
+        ures: |qcrypto|::UnprotectResult,
+        next_rx_sec: @[u8; 32],
+        next_rx_keys: |qcrypto|::PacketKeys,
+        plain: @[u8],
+        wire_len: u64,
+        now: u64
+    ) -> StepOutcome
+        requires s.state == STATE_ESTABLISHED && ures.ok && ures.packet_number <= |qprot|::MAX_PACKET_NUMBER
+        ensures result.error != ERR_BAD_AEAD
+    {
+        let pkt_phase: u8 = match ures.key_phase {
+            true -> 1u8,
+            false -> 0u8
+        };
+        let flipped: bool8 = pkt_phase != s.rx_key_phase;
+        let is_reordered_prev: bool8 = flipped && s.has_prev_rx && ures.packet_number < s.rx_phase_first_pn;
+        let trigger_ku: bool8 = flipped && !is_reordered_prev && next_rx_keys.valid;
+        match trigger_ku {
+            true -> {
+                s.prev_rx_app_keys = s.rx_app_keys;
+                s.has_prev_rx = true;
+                s.rx_phase_first_pn = ures.packet_number;
+                s.rx_app_keys = next_rx_keys;
+                s.rx_key_phase = pkt_phase;
+                match s.is_server == 0u8 {
+                    true -> {
+                        s.server_app_secret = $next_rx_sec;
+                    },
+                    false -> {
+                        s.client_app_secret = $next_rx_sec;
+                    }
+                };
+                match s.key_update_pending != 0u8 {
+                    true -> {
+                        // Peer acknowledged our locally-initiated Key Update.
+                        s.key_update_pending = 0u8;
+                    },
+                    false -> {
+                        // Peer initiated Key Update (RFC 9001 §6.2): ratchet TX keys immediately too!
+                        let cur_tx: [u8; 32] = match s.is_server == 0u8 {
+                            true -> s.client_app_secret,
+                            false -> s.server_app_secret
+                        };
+                        let next_tx: [u8; 32] = |qcrypto|::derive_next_app_secret(s.version, @cur_tx);
+                        let next_tx_keys: |qcrypto|::PacketKeys = |qcrypto|::derive_updated_packet_keys(s.version, @next_tx, @s.tx_app_keys);
+                        match next_tx_keys.valid {
+                            true -> {
+                                match s.is_server == 0u8 {
+                                    true -> {
+                                        s.client_app_secret = next_tx;
+                                    },
+                                    false -> {
+                                        s.server_app_secret = next_tx;
+                                    }
+                                };
+                                s.tx_app_keys = next_tx_keys;
+                                s.key_phase = pkt_phase;
+                                s.key_update_count = s.key_update_count +| 1;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        feed_transport(s, ures.packet_number, plain, wire_len, now)
     }
 
     machine feed_transport(
@@ -3015,6 +3754,7 @@ public machine receive_1rtt_packet(
         now: u64
     ) -> StepOutcome
         requires s.state == STATE_ESTABLISHED && pn <= |qprot|::MAX_PACKET_NUMBER
+        ensures result.error != ERR_BAD_AEAD
     {
         |qtr|::on_datagram_received(@mutable s.transport, 1, wire_len);
         let po: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable s.transport, |qtr|::SPACE_APPLICATION, pn, plain, now);

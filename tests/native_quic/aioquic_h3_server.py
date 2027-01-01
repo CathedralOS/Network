@@ -17,10 +17,11 @@ RESPONSE_BODY = b"hello-from-aioquic-to-pure-omega-quic\n"
 
 
 class H3InteropProtocol(QuicConnectionProtocol):
-    def __init__(self, *args, done_event: asyncio.Event, **kwargs):
+    def __init__(self, *args, done_event: asyncio.Event, do_key_update: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self._http = None
         self._done_event = done_event
+        self._do_key_update = do_key_update
 
     def quic_event_received(self, event: QuicEvent) -> None:
         if isinstance(event, ConnectionTerminated):
@@ -42,6 +43,9 @@ class H3InteropProtocol(QuicConnectionProtocol):
                             (b"content-length", str(len(RESPONSE_BODY)).encode()),
                         ],
                     )
+                    if self._do_key_update:
+                        self.transmit()
+                        self._quic.request_key_update()
                     self._http.send_data(
                         stream_id=h3_event.stream_id,
                         data=RESPONSE_BODY,
@@ -56,7 +60,7 @@ class H3InteropProtocol(QuicConnectionProtocol):
                 self.transmit()
 
 
-async def run_server(cert_path: str, key_path: str, port_file: str) -> None:
+async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool, key_update: bool) -> None:
     cfg = QuicConfiguration(
         is_client=False,
         alpn_protocols=H3_ALPN,
@@ -65,13 +69,14 @@ async def run_server(cert_path: str, key_path: str, port_file: str) -> None:
     done_event = asyncio.Event()
 
     def create_protocol(*args, **kwargs):
-        return H3InteropProtocol(*args, done_event=done_event, **kwargs)
+        return H3InteropProtocol(*args, done_event=done_event, do_key_update=key_update, **kwargs)
 
     server = await serve(
         "127.0.0.1",
         0,
         configuration=cfg,
         create_protocol=create_protocol,
+        retry=retry,
     )
     sock = server._transport.get_extra_info("socket")
     bound_port = sock.getsockname()[1]
@@ -89,10 +94,11 @@ async def run_server(cert_path: str, key_path: str, port_file: str) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 4:
-        sys.stderr.write("usage: aioquic_h3_server.py CERT_PEM KEY_PEM PORT_FILE\n")
+    if len(sys.argv) < 4:
+        sys.stderr.write("usage: aioquic_h3_server.py CERT_PEM KEY_PEM PORT_FILE [--retry] [--key-update]\n")
         sys.exit(2)
-    asyncio.run(run_server(sys.argv[1], sys.argv[2], sys.argv[3]))
+    flags = set(sys.argv[4:])
+    asyncio.run(run_server(sys.argv[1], sys.argv[2], sys.argv[3], "--retry" in flags, "--key-update" in flags))
 
 
 if __name__ == "__main__":
