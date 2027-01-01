@@ -4,7 +4,7 @@ Network proves protocol security, conservation, exclusivity, and framing
 invariants directly in pure Omega (`reaches none`) with
 `omega --check --verify`. Every theorem listed below runs on the pinned
 compiler baseline
-[Omega d3136856](https://github.com/CathedralOS/Omega/commit/d313685688405b600c43936259b9811905fe0c43).
+[Omega 2965ac6a](https://github.com/CathedralOS/Omega/commit/2965ac6a1a0197449391b33f8889a96f5e6326a8).
 Recheck the boundary examples when advancing the compiler pin.
 
 ## Machine-proved protocol invariants
@@ -33,7 +33,7 @@ to re-verify every contract below.
 
 ## Where the functional proofs stop
 
-These boundaries were observed directly on Omega `3e610ba3`–`d3136856`. Each
+These boundaries were observed on Omega `3e610ba3`–`2965ac6a`. Each
 section records the exact construct that stopped verification and the design
 used to keep the contract sound without weakening any obligation.
 
@@ -90,20 +90,12 @@ is avoided in favor of additive form (`embed(b0) * 256 + embed(b1) == embed(v) +
 and prefix-tag bounds stay in `u8` (`b0 >= 128 && b0 < 192`) rather than
 strict inequalities over `embed(b0)`.
 
-### `old(...)` on `bool8`, sum case membership, and recursive tail calls
+### `old(...)` across mutually recursive tail calls (and resolved `#30816`)
 
-Three snapshot limits affect stateful protocol machines:
-
-1. **`old(bool8)` and `old(place) in Enum::Case`:** On Omega `d3136856`,
-   `old(bool8)` fails with `unsupported call expression in contract proposition`.
-   [Omega e6a9f59e](https://github.com/CathedralOS/Omega/commit/e6a9f59e) fixed
-   `old(bool8)` and simultaneously made `old(...)` on `StructuralCaseMembership`
-   fail closed, which blocks `CathedralOS/Cryptography`'s `sha512.omg` and
-   `sha3.omg` (`old(stream.variant) in Variant::...`) until
-   [Omega #30816](https://github.com/CathedralOS/Omega/issues/30816) adds
-   entry-state `ContentPlaceVersion` support to `StructuralCaseSubject`. Network
-   therefore pins `d3136856` alongside `Cryptography c3bd4a54` until `#30816`
-   lands.
+1. **Resolved on Omega `2965ac6a` (`#30816`):** Earlier Omega pins (`d3136856`)
+   rejected `old(bool8)` and `old(place) in Enum::Case` (`StructuralCaseSubject`).
+   Both are now fixed upstream ([Omega #30816](https://github.com/CathedralOS/Omega/issues/30816)),
+   unblocking `Cryptography 7409b88` alongside Omega `2965ac6a`.
 2. **`old(...)` across mutually recursive tail calls:** Loops expressed as
    mutually recursive tail-calling machines (such as `evict_loop`/`step_evict`,
    `compact_step`/`compact_one`, and `feed_loop`/`step_instruction` in
@@ -130,7 +122,7 @@ Saturating operators (`+|`, `-|`) are opaque to exact equality goals in
 conservation is required, code proves the upper bound first and uses exact
 `+` / `-` or `embed(...)` sums.
 
-Finally, Omega contracts on `d3136856` do not provide a general `forall`
+Finally, Omega contracts on `2965ac6a` do not provide a general `forall`
 quantifier over arbitrary-length dynamic slices `@[u8]`. Byte-for-byte
 content properties (such as ring-buffer payload fidelity across wrap-around,
 full reassembled payload byte identity, and decrypted HTTP/2 / HTTP/3 record
@@ -145,17 +137,12 @@ streams) are therefore verified through a layered combination of:
   ngtcp2, Unbound, dnsmasq, Mosquitto, coturn, and the Linux kernel TCP/IP
   stack ([docs/verification.md](verification.md)).
 
-### Psi interpretation of `FieldAccess::External` secret wiping
+### Psi interpretation of `FieldAccess::External` secret wiping (resolved `#30881`)
 
-On Omega `d3136856`, `omega --check --verify` and native `omega build` succeed
-on `reaches none` packages that call `Cryptography/native/wipe.omg`
-(`FieldAccess::External` observable writes), but `omega build --compare-tests`
-aborts on the Psi engine with `native physical evidence requires a selected
-provider plan` ([Omega #30881](https://github.com/CathedralOS/Omega/issues/30881)).
-[clients/tls13](../clients/tls13/README.md) therefore keeps the RFC 8446 /
-RFC 10024 state machine and 64-byte hybrid key schedule free of `wipe.omg` so
-all `clients/tls13` tests stay Native+Psi verified, while child package
-[clients/tls13_hybrid](../clients/tls13_hybrid/README.md) layers linear
-`X25519MLKEM768` `DecapsulationKey` + observable `wipe::wipe` secret erasure
-on top and is verified across all six targets (`omega --check --verify`) and
-exercised natively in [tests/native_tls13](../tests/native_tls13/Makefile).
+On Omega `d3136856`, `omega build --compare-tests` aborted on the Psi engine
+when interpreting `Cryptography/native/wipe.omg` (`FieldAccess::External`
+observable writes; [Omega #30881](https://github.com/CathedralOS/Omega/issues/30881)).
+On Omega `2965ac6a`, `#30881` is resolved: [clients/tls13_hybrid](../clients/tls13_hybrid/README.md)
+now runs inside `make verify` with full Native and Psi `--compare-tests`
+agreement (1/1 Native+Psi) alongside its six-target `omega --check --verify`
+and native [tests/native_tls13](../tests/native_tls13/Makefile) checks.
