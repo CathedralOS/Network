@@ -2,7 +2,13 @@
 
 Choose the narrowest entry that fits the application.
 
-- **First-party libsoup-free HTTPS:** Start with [unified HTTPS](unified/)
+- **Pure-Omega static HTTPS (zero OpenSSL, zero `libsoup`, zero `libc`):** Start
+  with [native HTTPS](native_https/) (full-method streaming HTTP/1.1 + HTTP/2
+  directly over pure-Omega [clients/tls13](../clients/tls13/) and
+  [racing](racing/) with zero `ForeignCodeExecution` and zero
+  `FilesystemContentRead`, verified as a static ELF against live `nginx` over a
+  2-cert ECDSA P-256 chain in [tests/native_https](../tests/native_https/)).
+- **First-party libsoup-free HTTPS (OpenSSL 3 TLS):** Use [unified HTTPS](unified/)
   (full-method streaming HTTP/1.1 + HTTP/2 directly over [tls_flow](tls_flow/)
   with zero `libsoup-3.0`/`libglib-2.0` linkage, verified in
   [tests/native_https](../tests/native_https/)).
@@ -12,7 +18,8 @@ Choose the narrowest entry that fits the application.
 
 | Caller needs | Entry |
 | --- | --- |
-| Full-method streaming HTTPS without `libsoup` | [Unified HTTPS](unified/) over [TLS flow](tls_flow/) and [racing](racing/) |
+| Full-method streaming HTTPS with zero OpenSSL and zero `libsoup` | [Native HTTPS](native_https/) over [clients/tls13](../clients/tls13/) and [racing](racing/) |
+| Full-method streaming HTTPS without `libsoup` (OpenSSL 3 TLS) | [Unified HTTPS](unified/) over [TLS flow](tls_flow/) and [racing](racing/) |
 | Resolve through a trusted peer | [DNS over TLS](dot/), [HTTPS](doh/) or [QUIC](doq/) |
 | Verify names locally | [DNSSEC](dnssec/), [validated HTTPS](validated_https/) and [validated navigation](validated_navigation/) |
 | Restrict the destination or TLS policy | [TLS guard](tls_guard/), [routed HTTPS](routed_https/) or [routed browser](routed_browser/) |

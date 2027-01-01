@@ -9,7 +9,8 @@ decoder. Neither depends on the other.
 | Start with a task | Entry | Example |
 | --- | --- | --- |
 | Fetch a page (browser policy) | [Browser session](hosted/navigation/) | [Concurrent resources](tests/resources/main.omg) |
-| Call HTTPS without `libsoup` | [Unified HTTPS](hosted/unified/) | [Live nginx + `ldd` check](tests/native_https/) |
+| Call HTTPS with zero OpenSSL and zero `libsoup` | [Native HTTPS](hosted/native_https/) | [Static ELF + live nginx check](tests/native_https/) |
+| Call HTTPS without `libsoup` (OpenSSL 3 TLS) | [Unified HTTPS](hosted/unified/) | [Live nginx + `ldd` check](tests/native_https/) |
 | Run pure-Omega TLS 1.3 | [Native TLS 1.3](clients/tls13/) | [Static ELF OpenSSL 3 interop](tests/native_tls13/) |
 | Resolve a name | [DNS client and server](clients/dns/) | [Local exchange](examples/loopback/lookup.omg) |
 | Inspect or stream a recording | [Offline & live inspector](tools/inspect/) | [Reference comparisons](tests/differential/) |

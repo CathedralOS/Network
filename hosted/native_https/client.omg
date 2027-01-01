@@ -1,0 +1,843 @@
+// 100% Pure-Omega hosted HTTPS/1.1 + HTTPS/2 client:
+// Built directly over hosted/racing + hosted/native_https/tls13_channel (clients/tls13) +
+// pure clients/http & clients/http/http2.
+// ZERO ForeignCodeExecution, ZERO OpenSSL (libssl/libcrypto), ZERO libsoup/GLib, ZERO libc.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+use {network_url}/target.omg as url;
+use {network_http_client}/server.omg as http_wire;
+use {network_http_client}/streaming.omg as http_stream;
+use {network_http2_client}/session.omg as h2_session;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_tls13}/handshake.omg as tls;
+use tls13_channel.omg as channel;
+
+public const OK: u8 = 0;
+public const REFUSED: u8 = 1;
+public const CONNECT_FAILED: u8 = 2;
+public const TLS_FAILED: u8 = 3;
+public const IO_FAILED: u8 = 4;
+public const HTTP_FAILED: u8 = 5;
+public const LIMIT: u8 = 6;
+public const TIMEOUT: u8 = 7;
+
+public const PROTO_HTTP11: u8 = 1;
+public const PROTO_HTTP2: u8 = 2;
+
+public const KEY_KIND_ED25519: u8 = |tls|::KEY_KIND_ED25519;
+public const KEY_KIND_P256: u8 = |tls|::KEY_KIND_P256;
+
+public const CIPHER_AES_128_GCM_SHA256: u16 = |tls|::CIPHER_AES_128_GCM_SHA256;
+public const CIPHER_AES_256_GCM_SHA384: u16 = |tls|::CIPHER_AES_256_GCM_SHA384;
+public const CIPHER_CHACHA20_POLY1305_SHA256: u16 = |tls|::CIPHER_CHACHA20_POLY1305_SHA256;
+public const GROUP_X25519: u16 = |tls|::GROUP_X25519;
+public const GROUP_SECP256R1: u16 = |tls|::GROUP_SECP256R1;
+
+public const TLS_ERR_CERT_MISMATCH: u8 = |tls|::ERR_CERT_MISMATCH;
+public const TLS_ERR_CERT_EXPIRED: u8 = |tls|::ERR_CERT_EXPIRED;
+
+public const MAX_UPLOAD_BYTES: u64 = 65536;
+public const MAX_RESPONSE_BYTES: u64 = 65536;
+const MAX_WIRE_RX: u64 = 81920;
+const UPLOAD_CHUNK: u64 = 8192;
+
+public data Options [copy] {
+    preferred: u8;
+    delay_ms: u32;
+    total_ms: u32;
+}
+
+public data Window [copy] {
+    preferred: u8;
+    delay_ms: u32;
+    deadline: u64;
+}
+
+public data TrustAnchor = |channel|::TrustAnchor;
+public data Entropy = |channel|::Entropy;
+public data SecurityPolicy = |channel|::SecurityPolicy;
+
+public data Response [copy] {
+    outcome: u8;
+    protocol: u8;
+    status: u64;
+    length: u64;
+    cipher_suite: u16;
+    negotiated_group: u16;
+    tls_error: u8;
+    attempts: u64;
+    selected: |race|::Candidate;
+}
+
+machine now_ms(
+) -> u64
+    reaches |clock|::TimeHost
+{
+    |channel|::now()
+}
+
+public machine window(
+    options: Options
+) -> Window
+    reaches |clock|::TimeHost
+{
+    let start: u64 = now_ms();
+    let deadline: u64 = match options.total_ms > 0 && options.total_ms <= 300000 {
+        true -> start +| (options.total_ms as u64),
+        false -> 0
+    };
+    Window {
+        preferred: options.preferred,
+        delay_ms: options.delay_ms,
+        deadline: deadline
+    }
+}
+
+machine valid_method(
+    method: @[u8]
+) -> bool8 {
+    transition method.length == 0 || method.length > 16 {
+        true -> false,
+        false -> walk(method, 0)
+    }
+
+    machine walk(
+        bytes: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= bytes.length
+        terminates by bytes.length - offset
+    {
+        let bad: bool8 = offset < bytes.length && !(bytes[offset] >= 65u8 && bytes[offset] <= 90u8);
+        transition {
+            offset == bytes.length -> true,
+            bad -> false,
+            _ -> walk(bytes, offset + 1)
+        }
+    }
+}
+
+machine valid_extra_headers(
+    headers: @[u8]
+) -> bool8 {
+    let ok_len: bool8 = headers.length == 0 || (headers.length <= 2048 && headers.length >= 4 && headers[headers.length - 2] == 13u8 && headers[headers.length - 1] == 10u8);
+    transition !ok_len {
+        true -> false,
+        false -> |obs|::no_nul(headers)
+    }
+}
+
+machine map_tls_status(
+    tls_status: u8
+) -> u8 {
+    transition {
+        tls_status == |channel|::OK -> OK,
+        tls_status == |channel|::TIMEOUT -> TIMEOUT,
+        tls_status == |channel|::TLS_FAILED -> TLS_FAILED,
+        tls_status == |channel|::IO_FAILED -> IO_FAILED,
+        tls_status == |channel|::LIMIT -> LIMIT,
+        tls_status == |channel|::REFUSED -> REFUSED,
+        _ -> HTTP_FAILED
+    }
+}
+
+data TransferState {
+    upload: [u8; 65536];
+    upload_length: u64;
+    upload_offset: u64;
+    body: [u8; 65536];
+    body_length: u64;
+    body_limit: u64;
+}
+
+data StreamContext {
+    rx: [u8; 81920];
+    rx_used: u64;
+    head_done: bool8;
+    is_head_request: bool8;
+    body_mode: u8;
+    content_length: u64;
+    body_offset: u64;
+    chunk_cursor: u64;
+    status_code: u64;
+}
+
+data H2Context {
+    client: |h2_session|::Session;
+    bytes: [u8; 16384];
+    offset: u64;
+    size: u64;
+    status_code: u64;
+}
+
+data H2Kind = |h2_session|::Kind;
+
+machine parse_rx_chunks(
+    state: @mutable TransferState,
+    ctx: @mutable StreamContext,
+    budget: u64
+) -> u8
+    terminates by budget
+{
+    let cursor: u64 = ctx.chunk_cursor;
+    let used: u64 = ctx.rx_used;
+    let step: |http_wire|::ChunkStep = match cursor <= used && used <= MAX_WIRE_RX {
+        true -> |http_wire|::decode_chunk(@ctx.rx[cursor..used]),
+        false -> |http_wire|::ChunkStep { status: |http_wire|::INVALID, .. }
+    };
+    let res: u8 = match {
+        step.status == |http_wire|::MORE -> |channel|::MORE,
+        step.status != |http_wire|::OK -> |channel|::INVALID,
+        step.done -> {
+            ctx.chunk_cursor = cursor +| step.consumed;
+            |channel|::OK
+        },
+        _ -> {
+            let src_start: u64 = cursor +| step.data_offset;
+            let data_len: u64 = step.data_length;
+            let out_pos: u64 = state.body_length;
+            let fits: bool8 = data_len <= state.body_limit -| out_pos && out_pos <= MAX_RESPONSE_BYTES && data_len <= MAX_RESPONSE_BYTES - out_pos
+                && src_start <= used && data_len <= used - src_start;
+            match !fits {
+                true -> |channel|::LIMIT,
+                false -> {
+                    let copied: bool8 = |slice|::copy_bytes_range(@ctx.rx[..], @mutable state.body[..], src_start, out_pos, data_len);
+                    match !copied {
+                        true -> |channel|::LIMIT,
+                        false -> {
+                            state.body_length = out_pos + data_len;
+                            ctx.chunk_cursor = cursor +| step.consumed;
+                            |channel|::MORE
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let keep_going: bool8 = res == |channel|::MORE && step.status == |http_wire|::OK && !step.done && budget > 0;
+    transition keep_going {
+        true -> parse_rx_chunks(state, ctx, budget - 1),
+        false -> res
+    }
+}
+
+machine parse_rx_head(
+    ctx: @mutable StreamContext,
+    budget: u64
+) -> u8
+    terminates by budget
+{
+    let off: u64 = ctx.body_offset;
+    let used: u64 = ctx.rx_used;
+    let parsed: |http_stream|::ResponseHead = match off <= used && used <= MAX_WIRE_RX {
+        true -> |http_stream|::parse_response_head(@ctx.rx[off..used], ctx.is_head_request),
+        false -> |http_stream|::ResponseHead { status: |http_stream|::INVALID, .. }
+    };
+    let step_res: u8 = match {
+        parsed.status == |http_stream|::MORE -> |channel|::MORE,
+        parsed.status == |http_stream|::LIMIT -> |channel|::LIMIT,
+        parsed.status == |http_stream|::INTERIM -> {
+            ctx.body_offset = off +| parsed.header_bytes;
+            |channel|::MORE
+        },
+        parsed.status == |http_stream|::OK -> {
+            ctx.head_done = true;
+            ctx.status_code = parsed.status_code as u64;
+            ctx.body_mode = parsed.body_mode;
+            ctx.content_length = parsed.content_length;
+            ctx.body_offset = off +| parsed.header_bytes;
+            ctx.chunk_cursor = ctx.body_offset;
+            |channel|::OK
+        },
+        _ -> |channel|::INVALID
+    };
+    let loop_interim: bool8 = parsed.status == |http_stream|::INTERIM && budget > 0;
+    transition loop_interim {
+        true -> parse_rx_head(ctx, budget - 1),
+        false -> step_res
+    }
+}
+
+machine http11_turn(
+    state: @mutable TransferState,
+    ctx: @mutable StreamContext,
+    cipher_suite: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    let timed_out: bool8 = now_ms() >= deadline;
+    let is_write_ack: bool8 = !eof && bytes.length == 0;
+    let has_upload: bool8 = is_write_ack && state.upload_offset < state.upload_length && state.upload_length <= MAX_UPLOAD_BYTES;
+    transition {
+        timed_out -> |channel|::Step { status: |channel|::TIMEOUT, write: 0 },
+        has_upload -> next_upload_chunk(state, output),
+        is_write_ack -> |channel|::Step { status: |channel|::MORE, write: 0 },
+        _ -> consume_response(state, ctx, bytes, eof)
+    }
+
+    machine next_upload_chunk(
+        st: @mutable TransferState,
+        out: @mutable [u8]
+    ) -> |channel|::Step {
+        let off: u64 = st.upload_offset;
+        let len: u64 = st.upload_length;
+        let rem: u64 = len -| off;
+        let cap: u64 = match out.length < UPLOAD_CHUNK {
+            true -> out.length,
+            false -> UPLOAD_CHUNK
+        };
+        let chunk: u64 = match rem < cap {
+            true -> rem,
+            false -> cap
+        };
+        let copied: bool8 = chunk > 0 && off <= MAX_UPLOAD_BYTES && chunk <= MAX_UPLOAD_BYTES - off && |slice|::copy_bytes_range(
+            @st.upload[..],
+            out,
+            off,
+            0,
+            chunk
+        );
+        match copied {
+            true -> {
+                st.upload_offset = off + chunk;
+            },
+            false -> {}
+        };
+        transition copied {
+            true -> |channel|::Step { status: |channel|::MORE, write: chunk },
+            false -> |channel|::Step { status: |channel|::INVALID, write: 0 }
+        }
+    }
+
+    machine consume_response(
+        st: @mutable TransferState,
+        c: @mutable StreamContext,
+        incoming: @[u8],
+        at_eof: bool8
+    ) -> |channel|::Step {
+        let add: u64 = incoming.length;
+        let cur: u64 = c.rx_used;
+        let fits_rx: bool8 = cur <= MAX_WIRE_RX && add <= MAX_WIRE_RX - cur;
+        let copied: bool8 = match add == 0 {
+            true -> true,
+            false -> fits_rx && |slice|::copy_bytes_range(incoming, @mutable c.rx[..], 0, cur, add)
+        };
+        match copied {
+            true -> {
+                c.rx_used = cur +| add;
+            },
+            false -> {}
+        };
+        let head_res: u8 = match {
+            !copied -> |channel|::LIMIT,
+            c.head_done -> |channel|::OK,
+            _ -> parse_rx_head(c, 8)
+        };
+        let final_st: u8 = match {
+            head_res != |channel|::OK -> head_res,
+            c.body_mode == |http_wire|::BODY_NONE -> |channel|::OK,
+            c.body_mode == |http_wire|::BODY_CHUNKED -> parse_rx_chunks(st, c, 256),
+            c.body_mode == |http_wire|::BODY_LENGTH -> finish_fixed_body(st, c),
+            at_eof -> finish_eof_body(st, c),
+            _ -> |channel|::MORE
+        };
+        let checked: u8 = match at_eof && final_st == |channel|::MORE {
+            true -> |channel|::INVALID,
+            false -> final_st
+        };
+        |channel|::Step { status: checked, write: 0 }
+    }
+
+    machine finish_fixed_body(
+        st: @mutable TransferState,
+        c: @mutable StreamContext
+    ) -> u8 {
+        let avail: u64 = c.rx_used -| c.body_offset;
+        let need: u64 = c.content_length;
+        let can_copy: bool8 = need <= st.body_limit && need <= MAX_RESPONSE_BYTES && avail >= need && c.body_offset <= MAX_WIRE_RX && need <= MAX_WIRE_RX - c.body_offset;
+        let copied: bool8 = match can_copy {
+            true -> |slice|::copy_bytes_range(@c.rx[..], @mutable st.body[..], c.body_offset, 0, need),
+            false -> false
+        };
+        match copied {
+            true -> {
+                st.body_length = need;
+            },
+            false -> {}
+        };
+        transition {
+            need > st.body_limit || need > MAX_RESPONSE_BYTES -> |channel|::LIMIT,
+            avail < need -> |channel|::MORE,
+            c.body_offset > MAX_WIRE_RX || need > MAX_WIRE_RX - c.body_offset -> |channel|::INVALID,
+            copied -> |channel|::OK,
+            _ -> |channel|::LIMIT
+        }
+    }
+
+    machine finish_eof_body(
+        st: @mutable TransferState,
+        c: @mutable StreamContext
+    ) -> u8 {
+        let avail: u64 = c.rx_used -| c.body_offset;
+        let can_copy: bool8 = avail <= st.body_limit && avail <= MAX_RESPONSE_BYTES && c.body_offset <= MAX_WIRE_RX && avail <= MAX_WIRE_RX - c.body_offset;
+        let copied: bool8 = match can_copy {
+            true -> |slice|::copy_bytes_range(@c.rx[..], @mutable st.body[..], c.body_offset, 0, avail),
+            false -> false
+        };
+        match copied {
+            true -> {
+                st.body_length = avail;
+            },
+            false -> {}
+        };
+        transition {
+            avail > st.body_limit || avail > MAX_RESPONSE_BYTES -> |channel|::LIMIT,
+            c.body_offset > MAX_WIRE_RX || avail > MAX_WIRE_RX - c.body_offset -> |channel|::INVALID,
+            copied -> |channel|::OK,
+            _ -> |channel|::LIMIT
+        }
+    }
+}
+
+machine h2_publish(
+    state: @mutable TransferState,
+    ctx: @mutable H2Context,
+    event: |h2_session|::Event
+) -> u8 {
+    let start: u64 = ctx.client.input.position;
+    let stop: u64 = ctx.client.input.stop;
+    let res: u8 = match {
+        event.kind == H2Kind::Limit -> |channel|::LIMIT,
+        event.kind == H2Kind::Invalid || event.kind == H2Kind::Reset || event.kind == H2Kind::Refused -> |channel|::INVALID,
+        event.kind == H2Kind::Head -> {
+            ctx.status_code = ctx.client.response.fields.status as u64;
+            |channel|::MORE
+        },
+        event.kind == H2Kind::Body -> {
+            let chunk_len: u64 = stop -| start;
+            let out_pos: u64 = state.body_length;
+            let ok_bounds: bool8 = start < stop && stop <= 16393 && chunk_len <= state.body_limit -| out_pos && out_pos <= MAX_RESPONSE_BYTES
+                && chunk_len <= MAX_RESPONSE_BYTES - out_pos;
+            match !ok_bounds {
+                true -> |channel|::LIMIT,
+                false -> {
+                    let copied: bool8 = |slice|::copy_bytes_range(@ctx.client.input.bytes[start..stop], @mutable state.body[..], 0, out_pos, chunk_len);
+                    match copied {
+                        true -> {
+                            state.body_length = out_pos + chunk_len;
+                            |channel|::MORE
+                        },
+                        false -> |channel|::LIMIT
+                    }
+                }
+            }
+        },
+        _ -> |channel|::MORE
+    };
+    transition res == |channel|::MORE && event.complete {
+        true -> |channel|::OK,
+        false -> res
+    }
+}
+
+machine h2_emit_upload(
+    state: @mutable TransferState,
+    ctx: @mutable H2Context,
+    output: @mutable [u8]
+) -> |channel|::Step {
+    let can_try: bool8 = ctx.client.peer.submitted && ctx.client.request.has_body && !ctx.client.peer.body_done && state.upload_offset <= state.upload_length
+        && state.upload_length <= MAX_UPLOAD_BYTES && output.length >= 9;
+    let written: u64 = match can_try {
+        true -> {
+            let off: u64 = state.upload_offset;
+            let len: u64 = state.upload_length;
+            let w: u64 = |h2_session|::write_data(@mutable ctx.client, @state.upload[off..len], true, output);
+            match w >= 9 {
+                true -> {
+                    state.upload_offset = off + (w - 9);
+                    w
+                },
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    |channel|::Step { status: |channel|::MORE, write: written }
+}
+
+machine h2_drain(
+    state: @mutable TransferState,
+    ctx: @mutable H2Context,
+    deadline: u64,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    let start: u64 = ctx.offset;
+    let end: u64 = ctx.size;
+    let step: |channel|::Step = match {
+        now_ms() >= deadline -> |channel|::Step { status: |channel|::TIMEOUT, write: 0 },
+        start == end -> h2_emit_upload(state, ctx, output),
+        start > end || end > 16384 -> |channel|::Step { status: |channel|::INVALID, write: 0 },
+        _ -> {
+            let event: |h2_session|::Event = |h2_session|::receive(@mutable ctx.client, @ctx.bytes[start..end], output);
+            ctx.offset = start +| event.consumed;
+            let res: u8 = match event.consumed == 0 || event.consumed > end - start {
+                true -> |channel|::INVALID,
+                false -> h2_publish(state, ctx, event)
+            };
+            let st: u8 = match now_ms() >= deadline {
+                true -> |channel|::TIMEOUT,
+                false -> res
+            };
+            let w: u64 = match st == |channel|::MORE {
+                true -> event.write,
+                false -> 0
+            };
+            |channel|::Step { status: st, write: w }
+        }
+    };
+    let done: bool8 = step.status != |channel|::MORE || step.write > 0 || start == end;
+    transition {
+        done -> step,
+        _ -> h2_drain(state, ctx, deadline, output)
+    }
+}
+
+machine h2_turn(
+    state: @mutable TransferState,
+    ctx: @mutable H2Context,
+    cipher_suite: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    let valid: bool8 = match {
+        eof -> false,
+        bytes.length == 0 -> true,
+        ctx.offset != ctx.size || bytes.length > 16384 -> false,
+        _ -> {
+            ctx.offset = 0;
+            ctx.size = bytes.length;
+            |slice|::copy_bytes_range(bytes, @mutable ctx.bytes[..], 0, 0, bytes.length)
+        }
+    };
+    transition valid {
+        true -> h2_drain(state, ctx, deadline, output),
+        false -> |channel|::Step { status: |channel|::INVALID, write: 0 }
+    }
+}
+
+machine connect_and_run(
+    protocol: u8,
+    race_state: @mutable |race|::Race,
+    sockets: |dial|::Live,
+    target: @|url|::Target,
+    policy: @SecurityPolicy,
+    method: @[u8],
+    extra_headers: @[u8],
+    req_head: @[u8],
+    is_head: bool8,
+    state: @mutable TransferState,
+    resp: @mutable Response
+) -> u8
+    blocks?
+    terminates?
+{
+    let progress: |dial|::Progress = blocks? |dial|::step(race_state, sockets, 250);
+    resp.attempts = race_state.launched;
+    let fail_code: u8 = match race_state.status == |race|::TIMEOUT || now_ms() >= race_state.deadline {
+        true -> TIMEOUT,
+        false -> CONNECT_FAILED
+    };
+    transition progress {
+        |dial|::Progress::Failed -> fail_code,
+        |dial|::Progress::More { sockets as pending } ->
+            blocks? connect_and_run(protocol, race_state, pending, target, policy, method, extra_headers, req_head, is_head, state, resp),
+        |dial|::Progress::Open { flow } ->
+            blocks? run_on_flow(protocol, race_state, flow, target, policy, method, extra_headers, req_head, is_head, state, resp)
+    }
+}
+
+machine run_on_flow(
+    protocol: u8,
+    race_state: @|race|::Race,
+    flow: |net|::ConnectedFlow,
+    target: @|url|::Target,
+    policy: @SecurityPolicy,
+    method: @[u8],
+    extra_headers: @[u8],
+    req_head: @[u8],
+    is_head: bool8,
+    state: @mutable TransferState,
+    resp: @mutable Response
+) -> u8
+    blocks?
+    terminates?
+{
+    let winner: u64 = race_state.winner;
+    let host_len: u64 = target.host_length;
+    let outcome: u8 = match winner < 16 && winner < race_state.count && host_len > 0 && host_len <= 253 {
+        false -> CONNECT_FAILED,
+        true -> {
+            resp.selected = race_state.entries[winner];
+            match protocol == PROTO_HTTP2 {
+                true -> {
+                    mutable h2_ctx: H2Context;
+                    mutable opening: [u8; 39];
+                    let has_body: bool8 = state.upload_length > 0;
+                    let open_sz: u64 = |h2_session|::begin_request(
+                        @mutable h2_ctx.client,
+                        target,
+                        method,
+                        extra_headers,
+                        has_body,
+                        state.upload_length,
+                        state.body_limit,
+                        @mutable opening[..]
+                    );
+                    match open_sz == 39 {
+                        true -> {
+                            let sr: |channel|::SessionResult = blocks? |channel|::run_conversation::<TransferState, H2Context, h2_turn>(
+                                @flow,
+                                @target.host [..host_len],
+                                "h2",
+                                true,
+                                policy,
+                                @opening[..],
+                                race_state.deadline,
+                                state,
+                                @mutable h2_ctx
+                            );
+                            resp.status = h2_ctx.status_code;
+                            resp.cipher_suite = sr.cipher_suite;
+                            resp.negotiated_group = sr.negotiated_group;
+                            resp.tls_error = sr.tls_error;
+                            map_tls_status(sr.status)
+                        },
+                        false -> REFUSED
+                    }
+                },
+                false -> {
+                    mutable ctx: StreamContext;
+                    ctx.is_head_request = is_head;
+                    let sr: |channel|::SessionResult = blocks? |channel|::run_conversation::<TransferState, StreamContext, http11_turn>(
+                        @flow,
+                        @target.host [..host_len],
+                        "http/1.1",
+                        false,
+                        policy,
+                        req_head,
+                        race_state.deadline,
+                        state,
+                        @mutable ctx
+                    );
+                    resp.status = ctx.status_code;
+                    resp.cipher_suite = sr.cipher_suite;
+                    resp.negotiated_group = sr.negotiated_group;
+                    resp.tls_error = sr.tls_error;
+                    map_tls_status(sr.status)
+                }
+            }
+        }
+    };
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    outcome
+}
+
+public machine request_http11(
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    policy: @SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: Window,
+    response_body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    blocks? run_request(PROTO_HTTP11, grant, method, address, policy, extra_headers, request_body, endpoints, budget, response_body)
+}
+
+public machine request_http2(
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    policy: @SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: Window,
+    response_body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    blocks? run_request(PROTO_HTTP2, grant, method, address, policy, extra_headers, request_body, endpoints, budget, response_body)
+}
+
+public machine execute(
+    protocol: u8,
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    policy: @SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: Window,
+    response_body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    blocks? run_request(protocol, grant, method, address, policy, extra_headers, request_body, endpoints, budget, response_body)
+}
+
+machine run_request(
+    protocol: u8,
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    policy: @SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: Window,
+    response_body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    mutable resp: Response;
+    resp.protocol = protocol;
+    let target: |url|::Target = |url|::prepare(address);
+    let start: u64 = now_ms();
+    let deadline: u64 = budget.deadline;
+    mutable grants: |race|::Race = |race|::begin(endpoints, budget.preferred, budget.delay_ms as u64, start, deadline);
+    let origin_len: u64 = target.origin_length;
+    let host_len: u64 = target.host_length;
+    let path_len: u64 = target.path_length;
+    let auth_len: u64 = target.authority_length;
+    let proto_ok: bool8 = protocol == PROTO_HTTP11 || protocol == PROTO_HTTP2;
+    let anchor_ok: bool8 = policy.anchor.kind == KEY_KIND_ED25519 || policy.anchor.kind == KEY_KIND_P256;
+    let req_ok: bool8 = proto_ok && anchor_ok && target.status == |url|::OK && target.host_kind == |url|::DOMAIN && target.tls && origin_len <= 267
+        && |slice|::bytes_equal(@target.origin[..origin_len], grant) && host_len > 0 && host_len <= 253 && path_len > 0 && path_len <= 4096 && auth_len > 0
+        && auth_len <= 259 && valid_method(method) && valid_extra_headers(extra_headers) && request_body.length <= MAX_UPLOAD_BYTES && grants.status == |race|::RUNNING
+        && grants.count > 0 && grants.entries[0].port == target.port;
+    let is_head: bool8 = |slice|::bytes_equal(method, "HEAD");
+    mutable head_buf: [u8; 8704];
+    let has_body: bool8 = request_body.length > 0;
+    let head_len: u64 = match req_ok && protocol == PROTO_HTTP11 {
+        true ->
+            |http_stream|::write_request_head(
+                @mutable head_buf[..],
+                method,
+                @target.path[..path_len],
+                @target.authority[..auth_len],
+                false,
+                has_body,
+                request_body.length,
+                false,
+                false,
+                extra_headers
+            ),
+        false -> 0
+    };
+    let head_ok: bool8 = match {
+        !req_ok -> false,
+        protocol == PROTO_HTTP11 -> head_len > 0 && head_len <= 8704,
+        _ -> {
+            mutable preflight: |h2_session|::Session;
+            mutable pre_out: [u8; 39];
+            |h2_session|::begin_request(
+                @mutable preflight,
+                @target,
+                method,
+                extra_headers,
+                has_body,
+                request_body.length,
+                response_body.length,
+                @mutable pre_out[..]
+            ) == 39
+        }
+    };
+    let pre_err: u8 = match {
+        deadline == 0 || deadline -| start > 300000 || !req_ok || !head_ok -> REFUSED,
+        start >= deadline -> TIMEOUT,
+        _ -> OK
+    };
+    match pre_err != OK {
+        true -> {
+            resp.outcome = pre_err;
+        },
+        false -> {
+            mutable st: TransferState;
+            st.upload_length = request_body.length;
+            st.body_limit = response_body.length;
+            let up_ok: bool8 = request_body.length == 0 || |slice|::copy_bytes_range(request_body, @mutable st.upload[..], 0, 0, request_body.length);
+            match !up_ok {
+                true -> {
+                    resp.outcome = LIMIT;
+                },
+                false -> {
+                    let rc: u8 = blocks? connect_and_run(
+                        protocol,
+                        @mutable grants,
+                        |dial|::Live::Idle {},
+                        @target,
+                        policy,
+                        method,
+                        extra_headers,
+                        @head_buf[..head_len],
+                        is_head,
+                        @mutable st,
+                        @mutable resp
+                    );
+                    resp.outcome = rc;
+                    match rc == OK {
+                        true -> {
+                            let blen: u64 = st.body_length;
+                            let copied: bool8 = blen <= MAX_RESPONSE_BYTES && blen <= response_body.length && (blen == 0 || |slice|::copy_bytes_range(
+                                @st.body[..],
+                                response_body,
+                                0,
+                                0,
+                                blen
+                            ));
+                            match copied {
+                                true -> {
+                                    resp.length = blen;
+                                },
+                                false -> {
+                                    resp.outcome = LIMIT;
+                                    resp.length = 0;
+                                }
+                            };
+                        },
+                        false -> {
+                            resp.length = 0;
+                        }
+                    };
+                }
+            };
+        }
+    };
+    resp
+}

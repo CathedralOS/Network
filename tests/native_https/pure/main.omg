@@ -1,0 +1,493 @@
+// Live peer verification of hosted/native_https:
+// 100% static pure-Omega HTTPS/1.1 + HTTPS/2 client against non-root nginx serving a
+// 2-cert ECDSA P-256 chain (root -> intermediate CA:TRUE -> leaf).
+// ZERO ForeignCodeExecution, ZERO OpenSSL (libssl/libcrypto), ZERO libsoup/GLib, ZERO libc.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {network_racing}/race.omg;
+use {network_native_https}/client.omg as http;
+
+const ORIGIN_H1: [u8; 29] = "https://app.native.test:30760";
+const ORIGIN_H2: [u8; 29] = "https://app.native.test:30761";
+const ORIGIN_BAD: [u8; 29] = "https://app.native.test:30762";
+
+machine make_peer(
+    port: u16,
+    grant: u64
+) -> |race|::Candidate {
+    |race|::Candidate {
+        family: 4,
+        octets: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        port: port,
+        scope: 0,
+        grant: grant
+    }
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    ensures result <= 15u8 || result == 255u8
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_p256_hex(
+    hex: @[u8],
+    out: @mutable [u8; 65]
+) -> bool8 {
+    transition hex.length != 130 {
+        true -> false,
+        false -> walk(hex, out, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        dst: @mutable [u8; 65],
+        i: u64
+    ) -> bool8
+        requires src.length == 130 && i <= 65
+        terminates by 65 - i
+    {
+        let hi: u8 = match i < 65 {
+            true -> hex_nibble(src[i * 2]),
+            false -> 0u8
+        };
+        let lo: u8 = match i < 65 {
+            true -> hex_nibble(src[i * 2 + 1]),
+            false -> 0u8
+        };
+        let ok: bool8 = hi <= 15u8 && lo <= 15u8;
+        match i < 65 && ok {
+            true -> {
+                dst[i] = (hi << 4) | lo;
+            },
+            false -> {}
+        };
+        transition {
+            i == 65 -> true,
+            !ok -> false,
+            _ -> walk(src, dst, i + 1)
+        }
+    }
+}
+
+machine parse_i64(
+    text: @[u8]
+) -> i64 {
+    transition text.length == 0 || text.length > 18 {
+        true -> 0i64,
+        false -> walk(text, 0, 0u64)
+    }
+
+    machine walk(
+        src: @[u8],
+        i: u64,
+        acc: u64
+    ) -> i64
+        requires i <= src.length && src.length <= 18
+        terminates by src.length - i
+    {
+        let b: u8 = match i < src.length {
+            true -> src[i],
+            false -> 48u8
+        };
+        let bad: bool8 = i < src.length && (b < 48u8 || b > 57u8);
+        let done_val: i64 = match acc <= 999999999999999999u64 {
+            true -> acc as i64,
+            false -> 0i64
+        };
+        transition {
+            i == src.length -> done_val,
+            bad -> 0i64,
+            _ -> walk(src, i + 1, acc *| 10u64 +| ((b - 48u8) as u64))
+        }
+    }
+}
+
+machine make_entropy(
+    seed: u8
+) -> |http|::Entropy {
+    mutable ent: |http|::Entropy;
+    fill(@mutable ent.client_random, seed, 0);
+    fill(@mutable ent.x25519_scalar, seed +| 17u8, 0);
+    fill(@mutable ent.p256_scalar, seed +| 41u8, 0);
+    // Keep scalars non-zero and valid for both X25519 and secp256r1.
+    ent.p256_scalar[0] = 0x2au8;
+    ent.p256_scalar[31] = (seed | 1u8);
+    ent
+
+    machine fill(
+        dst: @mutable [u8; 32],
+        base: u8,
+        i: u64
+    )
+        requires i <= 32
+        terminates by 32 - i
+    {
+        match i < 32 {
+            true -> {
+                dst[i] = ((i as u8) *| 37u8) ^ base ^ 0x5au8;
+            },
+            false -> {}
+        };
+        transition i < 32 {
+            true -> fill(dst, base, i + 1),
+            false -> {}
+        }
+    }
+}
+
+machine make_policy(
+    ca_p256: @[u8; 65],
+    utc_now_unix: i64,
+    preferred_cipher: u16,
+    seed: u8
+) -> |http|::SecurityPolicy {
+    mutable pol: |http|::SecurityPolicy;
+    pol.anchor.kind = |http|::KEY_KIND_P256;
+    _ = |slice|::copy_bytes_range(@ca_p256[..], @mutable pol.anchor.p256[..], 0, 0, 65);
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc_now_unix;
+    pol.preferred_cipher = preferred_cipher;
+    pol.entropy = make_entropy(seed);
+    pol
+}
+
+machine run_tests(
+    ca_p256: @[u8; 65],
+    wrong_ca_p256: @[u8; 65],
+    now_unix: i64
+) -> i32
+    requires now_unix > 0i64 && now_unix < 4000000000i64
+    blocks?
+    terminates?
+{
+    let budget: |http|::Window = |http|::window(|http|::Options { preferred: 4, delay_ms: 50, total_ms: 15000 });
+    let h1_peers: [|race|::Candidate; 1] = [make_peer(30760, 11)];
+    let h2_peers: [|race|::Candidate; 1] = [make_peer(30761, 12)];
+    let bad_peers: [|race|::Candidate; 1] = [make_peer(30762, 13)];
+    let ungranted_peers: [|race|::Candidate; 1] = [make_peer(30760, 0)];
+
+    mutable body: [u8; 256];
+
+    // 1. HTTP/1.1 GET -> 200 "native-https-ok" (auto cipher, 2-cert ECDSA P-256 chain)
+    let p1: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 1u8);
+    let r_get: |http|::Response = blocks? |http|::execute(
+        |http|::PROTO_HTTP11,
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        @p1,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_get: bool8 = r_get.outcome == |http|::OK && r_get.status == 200 && r_get.length == 15 && |slice|::bytes_equal(@body[..15], "native-https-ok")
+        && (r_get.negotiated_group == |http|::GROUP_X25519 || r_get.negotiated_group == |http|::GROUP_SECP256R1);
+
+    // 2. HTTP/1.1 HEAD -> 200 with 0 body bytes (RFC 9112 bodyless enforcement, pinned AES-128-GCM)
+    let p2: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, |http|::CIPHER_AES_128_GCM_SHA256, 2u8);
+    let r_head: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "HEAD",
+        "https://app.native.test:30760/hello",
+        @p2,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_head: bool8 = r_head.outcome == |http|::OK && r_head.status == 200 && r_head.length == 0 && r_head.cipher_suite == |http|::CIPHER_AES_128_GCM_SHA256;
+
+    // 3. HTTP/1.1 POST with 24,576-byte body (streamed across multiple TLS 1.3 records) + custom header (pinned AES-256-GCM-SHA384)
+    mutable big_post: [u8; 24576];
+    big_post[0] = 65u8;
+    big_post[24575] = 90u8;
+    let p3: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, |http|::CIPHER_AES_256_GCM_SHA384, 3u8);
+    let r_post: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "POST",
+        "https://app.native.test:30760/upload",
+        @p3,
+        "Content-Type: application/octet-stream\r\nX-Client-Token: omega-token\r\n",
+        @big_post[..],
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_post: bool8 = r_post.outcome == |http|::OK && r_post.status == 200 && r_post.length == 10 && |slice|::bytes_equal(@body[..10], "post:24576")
+        && r_post.cipher_suite == |http|::CIPHER_AES_256_GCM_SHA384;
+
+    // 4. HTTP/1.1 PUT with 1,024-byte body (pinned ChaCha20-Poly1305)
+    mutable put_data: [u8; 1024];
+    put_data[0] = 80u8;
+    let p4: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, |http|::CIPHER_CHACHA20_POLY1305_SHA256, 4u8);
+    let r_put: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "PUT",
+        "https://app.native.test:30760/put",
+        @p4,
+        "Content-Type: application/octet-stream\r\n",
+        @put_data[..],
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_put: bool8 = r_put.outcome == |http|::OK && r_put.status == 200 && r_put.length == 8 && |slice|::bytes_equal(@body[..8], "put:1024")
+        && r_put.cipher_suite == |http|::CIPHER_CHACHA20_POLY1305_SHA256;
+
+    // 5. HTTP/1.1 DELETE -> 204 No Content
+    let p5: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 5u8);
+    let r_del: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "DELETE",
+        "https://app.native.test:30760/item",
+        @p5,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_del: bool8 = r_del.outcome == |http|::OK && r_del.status == 204 && r_del.length == 0;
+
+    // 6. HTTP/2 (ALPN h2, pure-Omega TLS 1.3) GET -> 200 "native-http2-ok"
+    let p6: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 6u8);
+    let r_h2: |http|::Response = blocks? |http|::execute(
+        |http|::PROTO_HTTP2,
+        @ORIGIN_H2[..],
+        "GET",
+        "https://app.native.test:30761/h2",
+        @p6,
+        "",
+        "",
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_h2: bool8 = r_h2.outcome == |http|::OK && r_h2.status == 200 && r_h2.length == 15 && |slice|::bytes_equal(@body[..15], "native-http2-ok");
+
+    // 7. HTTP/2 HEAD -> 200 with 0 body bytes (RFC 9113 bodyless HEAD enforcement)
+    let p7: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 7u8);
+    let r_h2_head: |http|::Response = blocks? |http|::request_http2(
+        @ORIGIN_H2[..],
+        "HEAD",
+        "https://app.native.test:30761/h2",
+        @p7,
+        "",
+        "",
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_h2_head: bool8 = r_h2_head.outcome == |http|::OK && r_h2_head.status == 200 && r_h2_head.length == 0;
+
+    // 8. HTTP/2 POST with 24,576-byte body (streamed across flow-controlled DATA frames & TLS 1.3 records)
+    let p8: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 8u8);
+    let r_h2_post: |http|::Response = blocks? |http|::request_http2(
+        @ORIGIN_H2[..],
+        "POST",
+        "https://app.native.test:30761/upload",
+        @p8,
+        "Content-Type: application/octet-stream\r\nX-Client-Token: omega-token\r\n",
+        @big_post[..],
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_h2_post: bool8 = r_h2_post.outcome == |http|::OK && r_h2_post.status == 200 && r_h2_post.length == 13 && |slice|::bytes_equal(
+        @body[..13],
+        "h2-post:24576"
+    );
+
+    // 9. HTTP/2 PUT with 1,024-byte body
+    let p9: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 9u8);
+    let r_h2_put: |http|::Response = blocks? |http|::request_http2(
+        @ORIGIN_H2[..],
+        "PUT",
+        "https://app.native.test:30761/put",
+        @p9,
+        "Content-Type: application/octet-stream\r\n",
+        @put_data[..],
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_h2_put: bool8 = r_h2_put.outcome == |http|::OK && r_h2_put.status == 200 && r_h2_put.length == 11 && |slice|::bytes_equal(@body[..11], "h2-put:1024");
+
+    // 10. HTTP/2 DELETE -> 204 No Content
+    let p10: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 10u8);
+    let r_h2_del: |http|::Response = blocks? |http|::request_http2(
+        @ORIGIN_H2[..],
+        "DELETE",
+        "https://app.native.test:30761/item",
+        @p10,
+        "",
+        "",
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_h2_del: bool8 = r_h2_del.outcome == |http|::OK && r_h2_del.status == 204 && r_h2_del.length == 0;
+
+    // 11-18. Refusals: origin mismatch, port mismatch, missing grant, wrong SAN, wrong P-256 CA, expired clock, tiny buffer LIMIT, RFC 9113 forbidden H2 header
+    let r_bad_origin: |http|::Response = blocks? |http|::request_http11(
+        "https://other.native.test:30760",
+        "GET",
+        "https://app.native.test:30760/hello",
+        @p1,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let r_bad_port: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        @p1,
+        "",
+        "",
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let r_ungranted: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        @p1,
+        "",
+        "",
+        @ungranted_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let p_bad_san: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 11u8);
+    let r_bad_san: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_BAD[..],
+        "GET",
+        "https://app.native.test:30762/hello",
+        @p_bad_san,
+        "",
+        "",
+        @bad_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let p_wrong_ca: |http|::SecurityPolicy = make_policy(wrong_ca_p256, now_unix, 0u16, 12u8);
+    let r_wrong_ca: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        @p_wrong_ca,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let p_expired: |http|::SecurityPolicy = make_policy(ca_p256, now_unix + 864000i64, 0u16, 13u8);
+    let r_expired: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        @p_expired,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    mutable tiny: [u8; 4];
+    let p_lim: |http|::SecurityPolicy = make_policy(ca_p256, now_unix, 0u16, 14u8);
+    let r_limit: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        @p_lim,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable tiny[..]
+    );
+    let r_h2_bad_hdr: |http|::Response = blocks? |http|::request_http2(
+        @ORIGIN_H2[..],
+        "POST",
+        "https://app.native.test:30761/upload",
+        @p1,
+        "Connection: keep-alive\r\n",
+        @put_data[..],
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+
+    transition {
+        !ok_get -> 10,
+        !ok_head -> 11,
+        !ok_post -> 12,
+        !ok_put -> 13,
+        !ok_del -> 14,
+        !ok_h2 -> 20,
+        !ok_h2_head -> 21,
+        !ok_h2_post -> 22,
+        !ok_h2_put -> 23,
+        !ok_h2_del -> 24,
+        r_bad_origin.outcome != |http|::REFUSED -> 30,
+        r_bad_port.outcome != |http|::REFUSED -> 31,
+        r_ungranted.outcome != |http|::REFUSED -> 32,
+        r_bad_san.outcome != |http|::TLS_FAILED || r_bad_san.tls_error != |http|::TLS_ERR_CERT_MISMATCH -> 33,
+        r_wrong_ca.outcome != |http|::TLS_FAILED || r_wrong_ca.tls_error != |http|::TLS_ERR_CERT_MISMATCH -> 34,
+        r_expired.outcome != |http|::TLS_FAILED || r_expired.tls_error != |http|::TLS_ERR_CERT_EXPIRED -> 35,
+        r_limit.outcome != |http|::LIMIT -> 36,
+        r_h2_bad_hdr.outcome != |http|::REFUSED -> 37,
+        _ -> 0
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+{
+    mutable a1: [u8; 256];
+    mutable a2: [u8; 256];
+    mutable a3: [u8; 64];
+    let n1: u64 = match |args|::ProcessArgumentReader::read_argument(1, @mutable a1[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let n2: u64 = match |args|::ProcessArgumentReader::read_argument(2, @mutable a2[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let n3: u64 = match |args|::ProcessArgumentReader::read_argument(3, @mutable a3[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    mutable ca_p256: [u8; 65];
+    mutable wrong_p256: [u8; 65];
+    let ok1: bool8 = n1 == 130 && decode_p256_hex(@a1[..130], @mutable ca_p256);
+    let ok2: bool8 = n2 == 130 && decode_p256_hex(@a2[..130], @mutable wrong_p256);
+    let now_unix: i64 = match n3 > 0 && n3 <= 64 {
+        true -> parse_i64(@a3[..n3]),
+        false -> 0i64
+    };
+    let code: i32 = match ok1 && ok2 && now_unix > 1000000000i64 && now_unix < 4000000000i64 {
+        true -> blocks? run_tests(@ca_p256, @wrong_p256, now_unix),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
