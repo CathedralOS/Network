@@ -59,6 +59,11 @@ const SPACE_INITIAL: u64 = 0;
 const SPACE_HANDSHAKE: u64 = 1;
 const SPACE_APP: u64 = 2;
 
+const PKT_INITIAL: u8 = 0;
+const PKT_HANDSHAKE: u8 = 1;
+const PKT_1RTT: u8 = 2;
+const PKT_0RTT: u8 = 3;
+
 data H3ReqMethod [copy] {
     # 1 active: bool8;
     # 2 connection: u64;
@@ -124,6 +129,7 @@ data QuicConn [copy] {
     # 39 sh_reported: bool8;
     # 40 ee_reported: bool8;
     # 41 retry_pending: bool8;
+    # 42 early_c: |decryption|::QuicKeys;
 }
 
 data Summary [copy] {
@@ -136,6 +142,8 @@ data Summary [copy] {
     # 7 crypto_bytes: u64;
     # 8 stream_bytes: u64;
     # 9 http3_events: u64;
+    # 10 zero_rtt_decrypted: u64;
+    # 11 retry_packets: u64;
 }
 
 data Work {
@@ -876,7 +884,7 @@ machine walk_datagram(
             false -> captured_rem
         };
         let step_res: ShortOrLong = match {
-            is_long -> handle_long_packet(work, slot, packet_number, is_client, require_secrets, offset, udp_stop, decl_rem),
+            is_long -> handle_long_packet(work, slot, packet_number, is_client, require_secrets, offset, udp_stop, decl_rem, coded_out),
             is_short ->
                 ShortOrLong {
                     code: handle_short_packet(work, slot, packet_number, is_client, require_secrets, offset, udp_stop, coded_out),
@@ -913,7 +921,8 @@ machine handle_long_packet(
     require_secrets: bool8,
     offset: u64,
     udp_stop: u64,
-    declared_rem: u64
+    declared_rem: u64,
+    coded_out: @mutable [u8]
 ) -> ShortOrLong
     requires slot < MAX_CONNS && offset < udp_stop && udp_stop <= |input|::CAPACITY
     reaches |decryption|::Decryption + |io|::StandardOutput
@@ -935,13 +944,28 @@ machine handle_long_packet(
                             let code: i32 = decrypt_initial_packet(work, slot, packet_number, is_client, offset, pkt_end, pn_offset, version, hdr);
                             ShortOrLong { code: code, advance: hdr.extent }
                         },
+                        hdr.kind == |quic_wire|::EARLY -> {
+                            let code: i32 = decrypt_zero_rtt_packet(
+                                work,
+                                slot,
+                                packet_number,
+                                is_client,
+                                require_secrets,
+                                offset,
+                                pkt_end,
+                                pn_offset,
+                                version,
+                                coded_out
+                            );
+                            ShortOrLong { code: code, advance: hdr.extent }
+                        },
                         hdr.kind == |quic_wire|::HANDSHAKE -> {
                             let code: i32 = decrypt_handshake_packet(work, slot, packet_number, is_client, require_secrets, offset, pkt_end, pn_offset, version);
                             ShortOrLong { code: code, advance: hdr.extent }
                         },
                         hdr.kind == |quic_wire|::RETRY -> {
-                            work.conns[slot].retry_pending = true;
-                            ShortOrLong { code: 0, advance: hdr.extent }
+                            let code: i32 = handle_retry_packet(work, slot, packet_number, is_client, offset, pkt_end, version, hdr);
+                            ShortOrLong { code: code, advance: hdr.extent }
                         },
                         _ -> ShortOrLong { code: 0, advance: hdr.extent }
                     }
@@ -1039,6 +1063,298 @@ machine ensure_initial_keys(
     result
 }
 
+machine handle_retry_packet(
+    work: @mutable Work,
+    slot: u64,
+    packet_number: u64,
+    is_client: bool8,
+    pkt_start: u64,
+    pkt_end: u64,
+    version: u32,
+    hdr: |quic_wire|::Packet
+) -> i32
+    requires slot < MAX_CONNS && pkt_start <= pkt_end && pkt_end <= |input|::CAPACITY
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let pkt_len: u64 = pkt_end - pkt_start;
+    let orig_len: u64 = work.conns[slot].orig_dcid_len;
+    let can_verify: bool8 = !is_client && work.conns[slot].init_c.ready && orig_len <= 20 && pkt_len > 16;
+    let body_len: u64 = match pkt_len > 16 {
+        true -> pkt_len - 16,
+        false -> 0
+    };
+    let pseudo_len: u64 = match can_verify {
+        true -> 1 + orig_len + body_len,
+        false -> 0
+    };
+    let code: i32 = match {
+        !can_verify -> 19,
+        pseudo_len > |decryption|::MAX_AAD -> 4,
+        _ -> {
+            work.aad[0] = orig_len as u8;
+            _ = |slice|::copy_bytes_range(@work.conns[slot].orig_dcid[..], @mutable work.aad[..], 0, 1, orig_len);
+            _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable work.aad[..], pkt_start, 1 + orig_len, body_len);
+            mutable tag: [u8; 16];
+            _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable tag[..], pkt_start + body_len, 0, 16);
+            let retry_key: [u8; 16] = match version == |quic_wire|::VERSION2 {
+                true -> [
+                        0x8fu8, 0xb4u8, 0xb0u8, 0x1bu8, 0x56u8, 0xacu8, 0x48u8, 0xe2u8, 0x60u8, 0xfbu8, 0xcbu8, 0xceu8, 0xadu8, 0x7cu8, 0xccu8, 0x92u8
+                    ],
+                false -> [
+                        0xbeu8, 0x0cu8, 0x69u8, 0x0bu8, 0x9fu8, 0x66u8, 0x57u8, 0x5au8, 0x1du8, 0x76u8, 0x6bu8, 0x54u8, 0xe3u8, 0x68u8, 0xc8u8, 0x4eu8
+                    ]
+            };
+            let retry_nonce: [u8; 12] = match version == |quic_wire|::VERSION2 {
+                true -> [
+                        0xd8u8, 0x69u8, 0x69u8, 0xbcu8, 0x2du8, 0x7cu8, 0x6du8, 0x99u8, 0x90u8, 0xefu8, 0xb0u8, 0x4au8
+                    ],
+                false -> [
+                        0x46u8, 0x15u8, 0x99u8, 0xd3u8, 0x5du8, 0x63u8, 0x2bu8, 0xf2u8, 0x23u8, 0x98u8, 0x25u8, 0xbbu8
+                    ]
+            };
+            mutable empty_ct: [u8; 0];
+            mutable empty_pt: [u8; 0];
+            let open_status: i32 = |decryption|::Engine::aead_open(
+                |tls_prot|::AEAD_AES128_GCM,
+                @retry_key[..],
+                @retry_nonce,
+                @work.aad[..pseudo_len],
+                @empty_ct[..],
+                @tag,
+                @mutable empty_pt[..]
+            );
+            match open_status != |decryption|::OPEN_OK {
+                true -> 19,
+                false -> {
+                    work.conns[slot].retry_pending = true;
+                    work.conns[slot].c_init_len = 0;
+                    work.conns[slot].ch_reported = false;
+                    work.summary.retry_packets = work.summary.retry_packets +| 1;
+                    let token_len: u64 = match hdr.extent >= hdr.ids_end && hdr.extent - hdr.ids_end >= 16 {
+                        true -> hdr.extent - hdr.ids_end - 16,
+                        false -> 0
+                    };
+                    match work.output_mode == MODE_EVENTS && !work.stream_pass {
+                        true -> {
+                            |out|::begin(@mutable work.line, "quic_retry");
+                            |out|::attribute(@mutable work.line, "packet", packet_number);
+                            |out|::attribute(@mutable work.line, "connection", work.conns[slot].id);
+                            json_string(@mutable work.line, "direction", "server");
+                            |out|::attribute(@mutable work.line, "quic_version", version as u64);
+                            |out|::attribute(@mutable work.line, "token_length", token_len);
+                            json_bool(@mutable work.line, "integrity_verified", true);
+                            json_end(@mutable work.line);
+                        },
+                        false -> {}
+                    };
+                    0
+                }
+            }
+        }
+    };
+    code
+}
+
+machine decrypt_zero_rtt_packet(
+    work: @mutable Work,
+    slot: u64,
+    packet_number: u64,
+    is_client: bool8,
+    require_secrets: bool8,
+    pkt_start: u64,
+    pkt_end: u64,
+    pn_offset: u64,
+    version: u32,
+    coded_out: @mutable [u8]
+) -> i32
+    requires slot < MAX_CONNS && pkt_start <= pkt_end && pkt_end <= |input|::CAPACITY
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let code: i32 = match {
+        !is_client ->
+            match require_secrets {
+                true -> 19,
+                false -> {
+                    work.summary.encrypted_skipped = work.summary.encrypted_skipped +| 1;
+                    0
+                }
+            },
+        work.conns[slot].early_c.ready -> {
+            let keys: |decryption|::QuicKeys = work.conns[slot].early_c;
+            decrypt_and_walk(work, slot, packet_number, true, version, SPACE_APP, PKT_0RTT, pn_offset, pkt_start, pkt_end, @keys, coded_out)
+        },
+        !work.conns[slot].have_client_random || work.table.count > |keylog|::MAX_ENTRIES ->
+            match require_secrets {
+                true -> 19,
+                false -> {
+                    work.summary.encrypted_skipped = work.summary.encrypted_skipped +| 1;
+                    0
+                }
+            },
+        _ -> {
+            let cr: [u8; 32] = work.conns[slot].client_random;
+            let h: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientEarlyTrafficSecret, @cr[..]);
+            match !h.found || h.entry_index >= |keylog|::MAX_ENTRIES {
+                true ->
+                    match require_secrets {
+                        true -> 19,
+                        false -> {
+                            work.summary.encrypted_skipped = work.summary.encrypted_skipped +| 1;
+                            0
+                        }
+                    },
+                false ->
+                    try_open_zero_rtt_with_secret(work, slot, packet_number, pkt_start, pkt_end, pn_offset, version, h.entry_index, h.secret_length, coded_out)
+            }
+        }
+    };
+    code
+
+    machine try_open_zero_rtt_with_secret(
+        work: @mutable Work,
+        slot: u64,
+        packet_number: u64,
+        pkt_start: u64,
+        pkt_end: u64,
+        pn_offset: u64,
+        version: u32,
+        entry_index: u64,
+        secret_length: u64,
+        coded_out: @mutable [u8]
+    ) -> i32
+        requires slot < MAX_CONNS && entry_index < |keylog|::MAX_ENTRIES && pkt_start <= pkt_end && pkt_end <= |input|::CAPACITY
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let c: QuicConn = work.conns[slot];
+        let known_ok: bool8 = c.have_cipher && c.key_length >= 16 && c.key_length <= 32 && c.hash_length >= 32 && c.hash_length <= 48 && secret_length == c.hash_length;
+        let code: i32 = match {
+            known_ok -> {
+                mutable k: |decryption|::QuicKeys;
+                match |decryption|::quic_derive_keys(
+                        version,
+                        c.aead,
+                        c.hash,
+                        c.key_length,
+                        c.hash_length,
+                        @work.table.entries[entry_index].secret[..c.hash_length],
+                        @mutable k
+                    ) {
+                    true -> {
+                        let rc: i32 = decrypt_and_walk(
+                            work,
+                            slot,
+                            packet_number,
+                            true,
+                            version,
+                            SPACE_APP,
+                            PKT_0RTT,
+                            pn_offset,
+                            pkt_start,
+                            pkt_end,
+                            @k,
+                            coded_out
+                        );
+                        match rc == 0 {
+                            true -> {
+                                work.conns[slot].early_c = k;
+                            },
+                            false -> {}
+                        };
+                        rc
+                    },
+                    false -> 19
+                }
+            },
+            secret_length == 48 -> {
+                // 48-byte SHA-384 early traffic secret -> TLS_AES_256_GCM_SHA384.
+                mutable k256: |decryption|::QuicKeys;
+                match |decryption|::quic_derive_keys(
+                        version,
+                        |tls_prot|::AEAD_AES256_GCM,
+                        |tls_prot|::HASH_SHA384,
+                        32,
+                        48,
+                        @work.table.entries[entry_index].secret[..48],
+                        @mutable k256
+                    ) {
+                    true -> {
+                        let rc: i32 = decrypt_and_walk(
+                            work,
+                            slot,
+                            packet_number,
+                            true,
+                            version,
+                            SPACE_APP,
+                            PKT_0RTT,
+                            pn_offset,
+                            pkt_start,
+                            pkt_end,
+                            @k256,
+                            coded_out
+                        );
+                        match rc == 0 {
+                            true -> {
+                                work.conns[slot].early_c = k256;
+                            },
+                            false -> {}
+                        };
+                        rc
+                    },
+                    false -> 19
+                }
+            },
+            secret_length == 32 -> {
+                // 32-byte SHA-256 early traffic secret arriving before ServerHello:
+                // authenticate against AES-128-GCM first, then ChaCha20-Poly1305.
+                mutable k128: |decryption|::QuicKeys;
+                let rc128: i32 = match |decryption|::quic_derive_keys(
+                        version,
+                        |tls_prot|::AEAD_AES128_GCM,
+                        |tls_prot|::HASH_SHA256,
+                        16,
+                        32,
+                        @work.table.entries[entry_index].secret[..32],
+                        @mutable k128
+                    ) {
+                    true -> decrypt_and_walk(work, slot, packet_number, true, version, SPACE_APP, PKT_0RTT, pn_offset, pkt_start, pkt_end, @k128, coded_out),
+                    false -> 19
+                };
+                match rc128 == 0 {
+                    true -> {
+                        work.conns[slot].early_c = k128;
+                        0
+                    },
+                    false -> {
+                        mutable kcc: |decryption|::QuicKeys;
+                        let rccc: i32 = match |decryption|::quic_derive_keys(
+                                version,
+                                |tls_prot|::AEAD_CHACHA20_POLY1305,
+                                |tls_prot|::HASH_SHA256,
+                                32,
+                                32,
+                                @work.table.entries[entry_index].secret[..32],
+                                @mutable kcc
+                            ) {
+                            true ->
+                                decrypt_and_walk(work, slot, packet_number, true, version, SPACE_APP, PKT_0RTT, pn_offset, pkt_start, pkt_end, @kcc, coded_out),
+                            false -> 19
+                        };
+                        match rccc == 0 {
+                            true -> {
+                                work.conns[slot].early_c = kcc;
+                                0
+                            },
+                            false -> rccc
+                        }
+                    }
+                }
+            },
+            _ -> 19
+        };
+        code
+    }
+}
+
 machine decrypt_initial_packet(
     work: @mutable Work,
     slot: u64,
@@ -1072,11 +1388,11 @@ machine decrypt_initial_packet(
                 is_client,
                 version,
                 SPACE_INITIAL,
+                PKT_INITIAL,
                 pn_offset,
                 pkt_start,
                 pkt_end,
                 @keys,
-                false,
                 @mutable unused_coded[..]
             )
         }
@@ -1231,11 +1547,11 @@ machine decrypt_handshake_packet(
                 is_client,
                 version,
                 SPACE_HANDSHAKE,
+                PKT_HANDSHAKE,
                 pn_offset,
                 pkt_start,
                 pkt_end,
                 @keys,
-                false,
                 @mutable unused_coded[..]
             )
         }
@@ -1286,11 +1602,11 @@ machine handle_short_packet(
                         is_client,
                         work.conns[slot].version,
                         SPACE_APP,
+                        PKT_1RTT,
                         sh.pn_offset,
                         pkt_start,
                         pkt_end,
                         @keys0,
-                        true,
                         coded_out
                     )
             }
@@ -1306,16 +1622,17 @@ machine decrypt_and_walk(
     is_client: bool8,
     version: u32,
     space: u64,
+    pkt_kind: u8,
     pn_offset: u64,
     pkt_start: u64,
     pkt_end: u64,
     base_keys: @|decryption|::QuicKeys,
-    is_short: bool8,
     coded_out: @mutable [u8]
 ) -> i32
     requires slot < MAX_CONNS && space <= SPACE_APP && pkt_start <= pkt_end && pkt_end <= |input|::CAPACITY
     reaches |decryption|::Decryption + |io|::StandardOutput
 {
+    let is_short: bool8 = pkt_kind == PKT_1RTT;
     let code: i32 = match !base_keys.ready || base_keys.key_length < 16 || base_keys.key_length > 32 {
         true -> 19,
         false -> {
@@ -1400,11 +1717,14 @@ machine decrypt_and_walk(
                                                 }
                                             };
                                             match {
-                                                space == SPACE_INITIAL -> {
+                                                pkt_kind == PKT_INITIAL -> {
                                                     work.summary.initial_decrypted = work.summary.initial_decrypted +| 1;
                                                 },
-                                                space == SPACE_HANDSHAKE -> {
+                                                pkt_kind == PKT_HANDSHAKE -> {
                                                     work.summary.handshake_decrypted = work.summary.handshake_decrypted +| 1;
+                                                },
+                                                pkt_kind == PKT_0RTT -> {
+                                                    work.summary.zero_rtt_decrypted = work.summary.zero_rtt_decrypted +| 1;
                                                 },
                                                 _ -> {
                                                     work.summary.app_decrypted = work.summary.app_decrypted +| 1;
@@ -1418,6 +1738,7 @@ machine decrypt_and_walk(
                                                 packet_number,
                                                 is_client,
                                                 space,
+                                                pkt_kind,
                                                 full_pn,
                                                 ct_len,
                                                 0,
@@ -1432,7 +1753,7 @@ machine decrypt_and_walk(
                                                         conn_id,
                                                         is_client,
                                                         version,
-                                                        space,
+                                                        pkt_kind,
                                                         full_pn,
                                                         unmasked.key_phase,
                                                         ct_len,
@@ -1461,6 +1782,7 @@ machine walk_frames(
     packet_number: u64,
     is_client: bool8,
     space: u64,
+    pkt_kind: u8,
     quic_pn: u64,
     plain_len: u64,
     offset: u64,
@@ -1473,7 +1795,7 @@ machine walk_frames(
 {
     transition {
         offset >= plain_len || count >= MAX_FRAMES_PER_PACKET -> count,
-        _ -> step_frame(work, slot, conn_id, packet_number, is_client, space, quic_pn, plain_len, offset, count, coded_out)
+        _ -> step_frame(work, slot, conn_id, packet_number, is_client, space, pkt_kind, quic_pn, plain_len, offset, count, coded_out)
     }
 
     machine step_frame(
@@ -1483,6 +1805,7 @@ machine walk_frames(
         packet_number: u64,
         is_client: bool8,
         space: u64,
+        pkt_kind: u8,
         quic_pn: u64,
         plain_len: u64,
         offset: u64,
@@ -1507,12 +1830,24 @@ machine walk_frames(
                 match {
                     frame.frame_type == |quic_frames|::FRAME_CRYPTO -> {
                         work.summary.crypto_bytes = work.summary.crypto_bytes +| data_len;
-                        ingest_crypto_frame(work, slot, conn_id, packet_number, is_client, space, quic_pn, frame.offset, frame.data_offset, frame.data_end);
+                        ingest_crypto_frame(
+                            work,
+                            slot,
+                            conn_id,
+                            packet_number,
+                            is_client,
+                            space,
+                            pkt_kind,
+                            quic_pn,
+                            frame.offset,
+                            frame.data_offset,
+                            frame.data_end
+                        );
                     },
                     frame.frame_type >= |quic_frames|::FRAME_STREAM_BASE && frame.frame_type <= |quic_frames|::FRAME_STREAM_LAST -> {
                         work.summary.stream_bytes = work.summary.stream_bytes +| data_len;
                         match work.output_mode == MODE_EVENTS && !work.stream_pass {
-                            true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
+                            true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, pkt_kind, quic_pn, frame),
                             false -> {}
                         };
                         match work.decode_http3 && space == SPACE_APP && slot < MAX_H3_CONNS && frame.data_offset <= frame.data_end && frame.data_end <= plain_len {
@@ -1535,7 +1870,7 @@ machine walk_frames(
                     },
                     _ ->
                         match work.output_mode == MODE_EVENTS && !work.stream_pass {
-                            true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
+                            true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, pkt_kind, quic_pn, frame),
                             false -> {}
                         }
                 };
@@ -1547,7 +1882,7 @@ machine walk_frames(
         };
         transition !ok {
             true -> count,
-            false -> walk_frames(work, slot, conn_id, packet_number, is_client, space, quic_pn, plain_len, next_off, count + 1, coded_out)
+            false -> walk_frames(work, slot, conn_id, packet_number, is_client, space, pkt_kind, quic_pn, plain_len, next_off, count + 1, coded_out)
         }
     }
 }
@@ -1559,6 +1894,7 @@ machine ingest_crypto_frame(
     packet_number: u64,
     is_client: bool8,
     space: u64,
+    pkt_kind: u8,
     quic_pn: u64,
     crypto_offset: u64,
     data_start: u64,
@@ -1577,7 +1913,7 @@ machine ingest_crypto_frame(
         ..
     };
     match work.output_mode == MODE_EVENTS {
-        true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
+        true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, pkt_kind, quic_pn, frame),
         false -> {}
     };
 
@@ -1809,7 +2145,7 @@ machine try_parse_encrypted_extensions(
                 false -> {},
                 true -> {
                     work.conns[slot].ee_reported = true;
-                    let alpn: u8 = |tls_prot|::encrypted_extensions_alpn(@work.conns[slot].s_hs_crypto[..4 + body_len]);
+                    let alpn: u8 = |tls_prot|::encrypted_extensions_alpn(@work.conns[slot].s_hs_crypto[4..4 + body_len]);
                     match work.output_mode == MODE_EVENTS {
                         true -> {
                             |out|::begin(@mutable work.line, "quic_tls_handshake");
@@ -1818,6 +2154,7 @@ machine try_parse_encrypted_extensions(
                             |out|::attribute(@mutable work.line, "packet_number", quic_pn);
                             json_string(@mutable work.line, "handshake_type", "encrypted_extensions");
                             match {
+                                alpn == |tls_prot|::ALPN_H3 -> json_string(@mutable work.line, "alpn", "h3"),
                                 alpn == |tls_prot|::ALPN_H2 -> json_string(@mutable work.line, "alpn", "h2"),
                                 alpn == |tls_prot|::ALPN_HTTP11 -> json_string(@mutable work.line, "alpn", "http/1.1"),
                                 _ -> {}
@@ -1869,12 +2206,13 @@ machine json_end(
     _ = |out|::write_line(line);
 }
 
-machine space_name(
-    space: u64
+machine packet_type_name(
+    pkt_kind: u8
 ) -> @[u8] {
     transition {
-        space == SPACE_INITIAL -> "initial",
-        space == SPACE_HANDSHAKE -> "handshake",
+        pkt_kind == PKT_INITIAL -> "initial",
+        pkt_kind == PKT_HANDSHAKE -> "handshake",
+        pkt_kind == PKT_0RTT -> "0rtt",
         _ -> "1rtt"
     }
 }
@@ -1885,7 +2223,7 @@ machine emit_packet_row(
     conn_id: u64,
     is_client: bool8,
     version: u32,
-    space: u64,
+    pkt_kind: u8,
     quic_pn: u64,
     key_phase: bool8,
     plain_bytes: u64,
@@ -1905,9 +2243,9 @@ machine emit_packet_row(
         }
     );
     |out|::attribute(line, "quic_version", version as u64);
-    json_string(line, "packet_type", space_name(space));
+    json_string(line, "packet_type", packet_type_name(pkt_kind));
     |out|::attribute(line, "packet_number", quic_pn);
-    match space == SPACE_APP {
+    match pkt_kind == PKT_1RTT {
         true ->
             |out|::attribute(
                 line,
@@ -1929,7 +2267,7 @@ machine emit_frame_row(
     packet_number: u64,
     conn_id: u64,
     is_client: bool8,
-    space: u64,
+    pkt_kind: u8,
     quic_pn: u64,
     frame: |quic_frames|::Frame
 )
@@ -1950,7 +2288,7 @@ machine emit_frame_row(
             false -> "server"
         }
     );
-    json_string(line, "packet_type", space_name(space));
+    json_string(line, "packet_type", packet_type_name(pkt_kind));
     |out|::attribute(line, "packet_number", quic_pn);
     |out|::attribute(line, "frame_type", frame.frame_type);
     json_string(line, "frame_name", |quic_frames|::frame_name(frame.frame_type));
@@ -1991,8 +2329,10 @@ machine emit_summary(
     |out|::begin(line, "quic_decrypted_summary");
     |out|::attribute(line, "connections", summary.connections);
     |out|::attribute(line, "initial_decrypted", summary.initial_decrypted);
+    |out|::attribute(line, "zero_rtt_decrypted", summary.zero_rtt_decrypted);
     |out|::attribute(line, "handshake_decrypted", summary.handshake_decrypted);
     |out|::attribute(line, "app_decrypted", summary.app_decrypted);
+    |out|::attribute(line, "retry_packets", summary.retry_packets);
     |out|::attribute(line, "encrypted_skipped", summary.encrypted_skipped);
     |out|::attribute(line, "frames", summary.frames);
     |out|::attribute(line, "crypto_bytes", summary.crypto_bytes);

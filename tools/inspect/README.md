@@ -192,8 +192,12 @@ and refuses decryption requests with exit code 15. The optional
 never reads environment variables implicitly: keys come only from an explicit
 `--keylog` file or PCAPNG Decryption Secrets Blocks (`0x544c534b`) under
 `--dsb` (QUIC Initial packets decrypt directly from the Client Initial DCID
-without a keylog, and Handshake/1-RTT packets including Key Phase 0/1 rotate
-when secrets are supplied). With `--http3` (or `--decode http3`), decrypted
+without a keylog, Retry packets verify the RFC 9001 §5.8 / RFC 9369 §3.3.3
+Retry Integrity Tag and rotate Initial keys to the Retry SCID, 0-RTT early-data
+packets decrypt via `CLIENT_EARLY_TRAFFIC_SECRET` across AES-128-GCM,
+AES-256-GCM, and ChaCha20-Poly1305 even when coalesced before `ServerHello`,
+and Handshake/1-RTT packets including Key Phase 0/1 rotate when secrets are
+supplied). With `--http3` (or `--decode http3`), decrypted
 1-RTT QUIC STREAM frames feed the pure [HTTP/3 connection observer](../../analysis/quic/http3.omg)
 with full RFC 9204 [Dynamic QPACK](../../protocols/http3/qpack_dynamic.omg)
 (emitting `http3_settings`, `http3_qpack_encoder`, `http3_blocked`,

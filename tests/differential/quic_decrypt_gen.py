@@ -159,9 +159,34 @@ def xor_nonce(iv: bytes, pn: int) -> bytes:
     return bytes(a ^ b for a, b in zip(iv, pn_bytes))
 
 
+V1_RETRY_KEY = bytes.fromhex("be0c690b9f66575a1d766b54e368c84e")
+V1_RETRY_NONCE = bytes.fromhex("461599d35d632bf2239825bb")
+V2_RETRY_KEY = bytes.fromhex("8fb4b01b56ac48e260fbcbcead7ccc92")
+V2_RETRY_NONCE = bytes.fromhex("d86969bc2d7c6d9990efb04a")
+
+
+def build_retry_packet(version: int, orig_dcid: bytes, dcid: bytes, scid: bytes, token: bytes) -> bytes:
+    type_bits = 3 if version == V1 else 0
+    first_byte = 0xC0 | (type_bits << 4)
+    body = bytearray()
+    body.append(first_byte)
+    body.extend(struct.pack("!I", version))
+    body.append(len(dcid))
+    body.extend(dcid)
+    body.append(len(scid))
+    body.extend(scid)
+    body.extend(token)
+    pseudo = bytes([len(orig_dcid)]) + orig_dcid + bytes(body)
+    key = V1_RETRY_KEY if version == V1 else V2_RETRY_KEY
+    nonce = V1_RETRY_NONCE if version == V1 else V2_RETRY_NONCE
+    tag = aead_seal("aes128", key, nonce, pseudo, b"")
+    assert len(tag) == 16
+    return bytes(body) + tag
+
+
 def protect_long_packet(
     version: int,
-    kind: str,  # "initial" or "handshake"
+    kind: str,  # "initial", "0rtt", or "handshake"
     dcid: bytes,
     scid: bytes,
     pn: int,
@@ -175,9 +200,9 @@ def protect_long_packet(
 ) -> bytes:
     # RFC 9000 §17.2 vs RFC 9369 §3.2 long packet type bits
     if version == V1:
-        type_bits = 0 if kind == "initial" else 2
+        type_bits = {"initial": 0, "0rtt": 1, "handshake": 2}[kind]
     else:
-        type_bits = 1 if kind == "initial" else 3
+        type_bits = {"initial": 1, "0rtt": 2, "handshake": 3}[kind]
     first_byte = 0xC0 | (type_bits << 4) | (pn_len - 1)
     header = bytearray()
     header.append(first_byte)
@@ -499,6 +524,200 @@ def generate_case(out_dir: str, name: str) -> None:
             handle.write(wrong_kl)
 
 
+def generate_zero_rtt_retry_case(out_dir: str, name: str) -> None:
+    version, suite, aead_name, hash_name, key_len, hash_len = SUITES[name]
+    tag = f"{name}_0rtt_retry"
+    seed = hashlib.sha256(tag.encode()).digest()
+    orig_dcid = seed[0:8]
+    retry_scid = seed[8:16]
+    client_cid = seed[16:24]
+    server_cid = seed[24:32]
+    retry_token = b"cathedral-retry-token-v1"
+    client_random = hashlib.sha256(b"cr:" + tag.encode()).digest()
+    server_random = hashlib.sha256(b"sr:" + tag.encode()).digest()
+
+    salt = V1_SALT if version == V1 else V2_SALT
+    # Pre-Retry Initial keys (from orig_dcid)
+    init0_sec = hkdf_extract("sha256", salt, orig_dcid)
+    ci0_key, ci0_iv, ci0_hp = derive_quic_keys(
+        version, "aes128", "sha256", 16, hkdf_expand_label("sha256", init0_sec, b"client in", 32)
+    )
+    # Post-Retry Initial keys (from retry_scid per RFC 9001 §5.2)
+    init1_sec = hkdf_extract("sha256", salt, retry_scid)
+    ci1_key, ci1_iv, ci1_hp = derive_quic_keys(
+        version, "aes128", "sha256", 16, hkdf_expand_label("sha256", init1_sec, b"client in", 32)
+    )
+    si1_key, si1_iv, si1_hp = derive_quic_keys(
+        version, "aes128", "sha256", 16, hkdf_expand_label("sha256", init1_sec, b"server in", 32)
+    )
+
+    # Early (0-RTT), Handshake, and 1-RTT secrets
+    c_early_sec = hashlib.sha512(b"cearly:" + tag.encode()).digest()[:hash_len]
+    c_hs_sec = hashlib.sha512(b"chs:" + tag.encode()).digest()[:hash_len]
+    s_hs_sec = hashlib.sha512(b"shs:" + tag.encode()).digest()[:hash_len]
+    c_app_sec = hashlib.sha512(b"capp:" + tag.encode()).digest()[:hash_len]
+    s_app_sec = hashlib.sha512(b"sapp:" + tag.encode()).digest()[:hash_len]
+
+    ce_key, ce_iv, ce_hp = derive_quic_keys(version, aead_name, hash_name, key_len, c_early_sec)
+    ch_key, ch_iv, ch_hp = derive_quic_keys(version, aead_name, hash_name, key_len, c_hs_sec)
+    sh_key, sh_iv, sh_hp = derive_quic_keys(version, aead_name, hash_name, key_len, s_hs_sec)
+    ca0_key, ca0_iv, ca_hp = derive_quic_keys(version, aead_name, hash_name, key_len, c_app_sec)
+    sa0_key, sa0_iv, sa_hp = derive_quic_keys(version, aead_name, hash_name, key_len, s_app_sec)
+
+    ch_msg = build_client_hello(client_random, suite, b"early.example.test", b"h3")
+
+    # Packet 1: Client Initial #0 (orig_dcid, no token) COALESCED with 0-RTT #0 (before ServerHello!)
+    p1_init = protect_long_packet(
+        version, "initial", orig_dcid, client_cid, 0, 2, crypto_frame(0, ch_msg), "aes128", ci0_key, ci0_iv, ci0_hp
+    )
+    p1_0rtt = protect_long_packet(
+        version,
+        "0rtt",
+        orig_dcid,
+        client_cid,
+        0,
+        2,
+        stream_frame(0, 0, b"EARLY-0RTT-GET", fin=True),
+        aead_name,
+        ce_key,
+        ce_iv,
+        ce_hp,
+    )
+    pkt1 = p1_init + p1_0rtt + (b"\x00" * max(0, 1200 - len(p1_init) - len(p1_0rtt)))
+    # Pad inside Initial instead of trailing garbage after 0-RTT so TShark parses both coalesced packets cleanly:
+    pad_len = max(0, 1100 - len(ch_msg))
+    p1_init = protect_long_packet(
+        version,
+        "initial",
+        orig_dcid,
+        client_cid,
+        0,
+        2,
+        crypto_frame(0, ch_msg) + (b"\x00" * pad_len),
+        "aes128",
+        ci0_key,
+        ci0_iv,
+        ci0_hp,
+    )
+    pkt1 = p1_init + p1_0rtt
+
+    # Packet 2: Server Retry (with RFC 9001 §5.8 / RFC 9369 §3.3.3 Retry Integrity Tag)
+    pkt2 = build_retry_packet(version, orig_dcid, client_cid, retry_scid, retry_token)
+
+    # Packet 3: Post-Retry Client Initial #1 (DCID=retry_scid, carrying retry_token) COALESCED with 0-RTT #1
+    p3_init = protect_long_packet(
+        version,
+        "initial",
+        retry_scid,
+        client_cid,
+        1,
+        2,
+        crypto_frame(0, ch_msg) + (b"\x00" * pad_len),
+        "aes128",
+        ci1_key,
+        ci1_iv,
+        ci1_hp,
+        token=retry_token,
+    )
+    p3_0rtt = protect_long_packet(
+        version,
+        "0rtt",
+        retry_scid,
+        client_cid,
+        1,
+        2,
+        stream_frame(4, 0, b"EARLY-AFTER-RETRY", fin=True),
+        aead_name,
+        ce_key,
+        ce_iv,
+        ce_hp,
+    )
+    pkt3 = p3_init + p3_0rtt
+
+    # Packet 4: Coalesced Server Initial (post-Retry keys!) + Server Handshake
+    sh_msg = build_server_hello(server_random, suite)
+    p4_init = protect_long_packet(
+        version, "initial", client_cid, server_cid, 0, 2, ack_frame(1) + crypto_frame(0, sh_msg), "aes128", si1_key, si1_iv, si1_hp
+    )
+    p4_hs = protect_long_packet(
+        version,
+        "handshake",
+        client_cid,
+        server_cid,
+        0,
+        2,
+        crypto_frame(0, build_encrypted_extensions(b"h3") + build_finished(hash_len)),
+        aead_name,
+        sh_key,
+        sh_iv,
+        sh_hp,
+    )
+    pkt4 = p4_init + p4_hs
+
+    # Packet 5: Client Handshake + Client 1-RTT #2 (shares SPACE_APP PN space with 0-RTT #0, #1!)
+    p5_hs = protect_long_packet(
+        version, "handshake", server_cid, client_cid, 0, 2, ack_frame(0) + crypto_frame(0, build_finished(hash_len)), aead_name, ch_key, ch_iv, ch_hp
+    )
+    p5_1rtt = protect_short_packet(
+        server_cid, 2, 2, 0, stream_frame(8, 0, b"1RTT-AFTER-0RTT", fin=True), aead_name, ca0_key, ca0_iv, ca_hp
+    )
+    pkt5 = p5_hs + p5_1rtt
+
+    # Packet 6: Server 1-RTT #0 (HANDSHAKE_DONE + STREAM)
+    pkt6 = protect_short_packet(
+        client_cid, 0, 2, 0, b"\x1e" + stream_frame(0, 0, b"200 EARLY-OK", fin=True), aead_name, sa0_key, sa0_iv, sa_hp
+    )
+
+    c_ip = bytes([127, 0, 0, 1])
+    s_ip = bytes([127, 0, 0, 2])
+    c_port, s_port = 52000, 4433
+    frames = [
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt1),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt2),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt3),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt4),
+        wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, pkt5),
+        wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, pkt6),
+    ]
+    write_pcap(os.path.join(out_dir, f"{tag}.pcap"), frames)
+
+    cr_hex = client_random.hex()
+    keylog_text = (
+        f"CLIENT_EARLY_TRAFFIC_SECRET {cr_hex} {c_early_sec.hex()}\n"
+        f"CLIENT_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {c_hs_sec.hex()}\n"
+        f"SERVER_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {s_hs_sec.hex()}\n"
+        f"CLIENT_TRAFFIC_SECRET_0 {cr_hex} {c_app_sec.hex()}\n"
+        f"SERVER_TRAFFIC_SECRET_0 {cr_hex} {s_app_sec.hex()}\n"
+    )
+    with open(os.path.join(out_dir, f"{tag}.keylog"), "w", encoding="ascii") as handle:
+        handle.write(keylog_text)
+
+    if name == "v1_aes128":
+        # Tampered 0-RTT ciphertext (1 bit flipped in p1_0rtt)
+        bad_0rtt = bytearray(p1_0rtt)
+        bad_0rtt[-5] ^= 0x01
+        bad_0rtt_frames = list(frames)
+        bad_0rtt_frames[0] = wrap_eth_ip_udp(c_ip, s_ip, c_port, s_port, p1_init + bytes(bad_0rtt))
+        write_pcap(os.path.join(out_dir, "tampered_0rtt.pcap"), bad_0rtt_frames)
+
+        # Tampered Retry Integrity Tag (1 bit flipped in last byte of Retry)
+        bad_retry = bytearray(pkt2)
+        bad_retry[-1] ^= 0x01
+        bad_retry_frames = list(frames)
+        bad_retry_frames[1] = wrap_eth_ip_udp(s_ip, c_ip, s_port, c_port, bytes(bad_retry))
+        write_pcap(os.path.join(out_dir, "tampered_retry.pcap"), bad_retry_frames)
+
+        # Keylog missing CLIENT_EARLY_TRAFFIC_SECRET
+        no_early_kl = (
+            f"CLIENT_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {c_hs_sec.hex()}\n"
+            f"SERVER_HANDSHAKE_TRAFFIC_SECRET {cr_hex} {s_hs_sec.hex()}\n"
+            f"CLIENT_TRAFFIC_SECRET_0 {cr_hex} {c_app_sec.hex()}\n"
+            f"SERVER_TRAFFIC_SECRET_0 {cr_hex} {s_app_sec.hex()}\n"
+        )
+        with open(os.path.join(out_dir, "no_early_secret.keylog"), "w", encoding="ascii") as handle:
+            handle.write(no_early_kl)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: quic_decrypt_gen.py OUT_DIR", file=sys.stderr)
@@ -507,6 +726,7 @@ def main() -> int:
     os.makedirs(out_dir, exist_ok=True)
     for name in SUITES:
         generate_case(out_dir, name)
+        generate_zero_rtt_retry_case(out_dir, name)
     return 0
 
 

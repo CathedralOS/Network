@@ -31,7 +31,7 @@ check: $(INSPECT_PURE) $(INSPECT_DECODED)
 	@$(JQ) -e 'select(.kind=="quic_decrypted_summary" and .connections==2 and .initial_decrypted==6 and .encrypted_skipped==10)' $(OUT)/real.jsonl >/dev/null
 	@# 2. Generated QUIC v1 (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305) + QUIC v2 (AES-128-GCM):
 	@#    Initial + Handshake + 1-RTT (Key Phase 0 & 1) via BOTH --keylog and PCAPNG --dsb vs TShark.
-	@for suite in v1_aes128 v1_aes256 v1_chacha v2_aes128; do \
+	@set -e; for suite in v1_aes128 v1_aes256 v1_chacha v2_aes128; do \
 		$(EDITCAP) --inject-secrets tls,$(OUT)/$$suite.keylog $(OUT)/$$suite.pcap $(OUT)/$$suite.pcapng; \
 		(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/$$suite.pcap --decode quic 4433 --decrypt --keylog $(OUT)/$$suite.keylog </dev/null > $(OUT)/$$suite.kl.jsonl); \
 		(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/$$suite.pcapng --decode quic 4433 --decrypt --dsb </dev/null > $(OUT)/$$suite.dsb.jsonl); \
@@ -51,13 +51,50 @@ check: $(INSPECT_PURE) $(INSPECT_DECODED)
 			awk -F'\t' '$$2 != "" { print $$1 "\t" $$2 "\t" $$3 "\t" tolower($$4) }' > $(OUT)/$$suite.streams.tshark; \
 		diff -u $(OUT)/$$suite.streams.tshark $(OUT)/$$suite.streams.ours; \
 	done
-	@# 3. Adversarial & refusal paths (fail-closed, zero plaintext released on failure).
+	@# 3. QUIC v1/v2 0-RTT + Retry keylog & DSB decryption across all 4 AEAD/version suites vs TShark.
+	@set -e; for suite in v1_aes128 v1_aes256 v1_chacha v2_aes128; do \
+		case="$${suite}_0rtt_retry"; \
+		$(EDITCAP) --inject-secrets tls,$(OUT)/$$case.keylog $(OUT)/$$case.pcap $(OUT)/$$case.pcapng; \
+		(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/$$case.pcap --decode quic 4433 --decrypt --keylog $(OUT)/$$case.keylog </dev/null > $(OUT)/$$case.kl.jsonl); \
+		(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/$$case.pcapng --decode quic 4433 --decrypt --dsb </dev/null > $(OUT)/$$case.dsb.jsonl); \
+		diff -u $(OUT)/$$case.kl.jsonl $(OUT)/$$case.dsb.jsonl; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_summary" and .connections==1 and .initial_decrypted==3 and .zero_rtt_decrypted==2 and .handshake_decrypted==2 and .app_decrypted==2 and .retry_packets==1 and .encrypted_skipped==0 and .stream_bytes==58)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_retry" and .packet==2 and .token_length==24 and .integrity_verified==true)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .packet==1 and .packet_type=="0rtt" and .packet_number==0)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .packet==3 and .packet_type=="0rtt" and .packet_number==1)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_decrypted_packet" and .packet==5 and .packet_type=="1rtt" and .packet_number==2)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -e 'select(.kind=="quic_tls_handshake" and .handshake_type=="encrypted_extensions" and .alpn=="h3")' $(OUT)/$$case.kl.jsonl >/dev/null; \
+		$(JQ) -r 'select(.kind=="quic_decrypted_packet") | "\(.packet)\t\(.packet_number)"' $(OUT)/$$case.kl.jsonl > $(OUT)/$$case.pns.ours; \
+		$(JQ) -r 'select(.kind=="quic_decrypted_frame" and .frame_name=="STREAM") | "\(.packet)\t\(.stream_id)\t\(.length)\t\(.fin)"' $(OUT)/$$case.kl.jsonl > $(OUT)/$$case.streams.ours; \
+		if [ "$$suite" != "v1_chacha" ]; then \
+			$(TSHARK) -r $(OUT)/$$case.pcapng -T fields -e frame.number -e quic.packet_number </dev/null | \
+				awk -F'\t' '{ n=split($$2, a, ","); for (i=1; i<=n; i++) if (a[i] != "") print $$1 "\t" a[i] }' > $(OUT)/$$case.pns.tshark; \
+			diff -u $(OUT)/$$case.pns.tshark $(OUT)/$$case.pns.ours; \
+			$(TSHARK) -r $(OUT)/$$case.pcap -o tls.keylog_file:$(OUT)/$$case.keylog -T fields -e frame.number -e quic.stream.stream_id -e quic.stream.length -e quic.stream.fin </dev/null | \
+				awk -F'\t' '$$2 != "" { print $$1 "\t" $$2 "\t" $$3 "\t" tolower($$4) }' > $(OUT)/$$case.streams.tshark; \
+			diff -u $(OUT)/$$case.streams.tshark $(OUT)/$$case.streams.ours; \
+		else \
+			$(JQ) -e 'select(.kind=="quic_decrypted_frame" and .packet==1 and .packet_type=="0rtt" and .frame_name=="STREAM" and .stream_id==0 and .length==14 and .fin==true)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+			$(JQ) -e 'select(.kind=="quic_decrypted_frame" and .packet==3 and .packet_type=="0rtt" and .frame_name=="STREAM" and .stream_id==4 and .length==17 and .fin==true)' $(OUT)/$$case.kl.jsonl >/dev/null; \
+			$(TSHARK) -2 -r $(OUT)/$$case.pcap -o tls.keylog_file:$(OUT)/$$case.keylog -T fields -e frame.number -e quic.stream.stream_id -e quic.stream.length -e quic.stream.fin </dev/null | \
+				awk -F'\t' '$$1 >= 5 && $$2 != "" { print $$1 "\t" $$2 "\t" $$3 "\t" tolower($$4) }' > $(OUT)/$$case.streams.tshark; \
+			awk -F'\t' '$$1 >= 5' $(OUT)/$$case.streams.ours > $(OUT)/$$case.streams.ours.1rtt; \
+			diff -u $(OUT)/$$case.streams.tshark $(OUT)/$$case.streams.ours.1rtt; \
+		fi; \
+	done
+	@# 4. Adversarial & refusal paths (fail-closed, zero plaintext released on failure).
 	@rc=0; $(INSPECT_PURE) tests/differential/quic.pcap --decode quic 443 --decrypt </dev/null > $(OUT)/pure.out 2> $(OUT)/pure.err || rc=$$?; \
 		test "$$rc" -eq 15 && test ! -s $(OUT)/pure.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/tampered_initial.pcap --decode quic 4433 --decrypt </dev/null > $(OUT)/tinit.out 2> $(OUT)/tinit.err || rc=$$?; \
 		test "$$rc" -eq 19 && test ! -s $(OUT)/tinit.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/tampered_1rtt.pcap --decode quic 4433 --decrypt --keylog $(OUT)/v1_aes128.keylog </dev/null > $(OUT)/t1rtt.out 2> $(OUT)/t1rtt.err || rc=$$?; \
 		test "$$rc" -eq 19 && ! grep -q "GET /quic-ok" $(OUT)/t1rtt.out && ! grep -q "quic_decrypted_summary" $(OUT)/t1rtt.out
+	@rc=0; $(INSPECT_DECODED) $(OUT)/tampered_0rtt.pcap --decode quic 4433 --decrypt --keylog $(OUT)/v1_aes128_0rtt_retry.keylog </dev/null > $(OUT)/t0rtt.out 2> $(OUT)/t0rtt.err || rc=$$?; \
+		test "$$rc" -eq 19 && ! grep -q "EARLY-0RTT-GET" $(OUT)/t0rtt.out && ! grep -q "quic_decrypted_summary" $(OUT)/t0rtt.out
+	@rc=0; $(INSPECT_DECODED) $(OUT)/tampered_retry.pcap --decode quic 4433 --decrypt --keylog $(OUT)/v1_aes128_0rtt_retry.keylog </dev/null > $(OUT)/tretry.out 2> $(OUT)/tretry.err || rc=$$?; \
+		test "$$rc" -eq 19 && ! grep -q "quic_retry" $(OUT)/tretry.out && ! grep -q "quic_decrypted_summary" $(OUT)/tretry.out
+	@rc=0; $(INSPECT_DECODED) $(OUT)/v1_aes128_0rtt_retry.pcap --decode quic 4433 --decrypt --keylog $(OUT)/no_early_secret.keylog </dev/null > $(OUT)/noearly.out 2> $(OUT)/noearly.err || rc=$$?; \
+		test "$$rc" -eq 19 && ! grep -q "quic_decrypted_summary" $(OUT)/noearly.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/v1_aes128.pcap --decode quic 4433 --decrypt --keylog $(OUT)/wrong.keylog </dev/null > $(OUT)/wrong.out 2> $(OUT)/wrong.err || rc=$$?; \
 		test "$$rc" -eq 19 && ! grep -q "quic_decrypted_summary" $(OUT)/wrong.out
 	@$(EDITCAP) -F pcapng $(OUT)/v1_aes128.pcap $(OUT)/nodsb.pcapng
@@ -67,7 +104,7 @@ check: $(INSPECT_PURE) $(INSPECT_DECODED)
 		test "$$rc" -eq 3 && test ! -s $(OUT)/nofile.out
 	@rc=0; $(INSPECT_DECODED) $(OUT)/v1_aes128.pcap --decode quic 4433 --decrypt --bogus </dev/null > $(OUT)/badarg.out 2> $(OUT)/badarg.err || rc=$$?; \
 		test "$$rc" -eq 2 && test ! -s $(OUT)/badarg.out
-	@echo "QUIC v1/v2 decryption differential suite passed (real quic.pcap + 4 AEAD/version suites keylog+DSB + 7 refusals)."
+	@echo "QUIC v1/v2 decryption differential suite passed (real quic.pcap + 4 standard + 4 0-RTT/Retry suites keylog+DSB + 10 refusals)."
 
 clean:
 	rm -rf $(OUT)
