@@ -15,12 +15,12 @@ list:
 	done
 
 # A missing transitive member works locally but breaks Git consumers.
-# These seven packages need a sibling Cryptography checkout.
+# These eight packages need a sibling Cryptography checkout.
 catalog:
 	@expected() {
 	    git ls-files -- 'core/*build.omg' 'protocols/*build.omg' 'clients/*build.omg' 'hosted/*build.omg' 'analysis/*build.omg' 'stack/*build.omg' 'integrations/omega/build.omg' |
 	    sed 's:/build.omg$$::' |
-	    grep -Ev '^clients/(ice_lite|quic_native|stun_auth|tls13|tls13_hybrid|turn|websocket)$$' | LC_ALL=C sort
+	    grep -Ev '^(clients/(ice_lite|quic_native|stun_auth|tls13|tls13_hybrid|turn|websocket)|hosted/native_https)$$' | LC_ALL=C sort
 	}
 	members=$$($(MAKE) --no-print-directory -f tests/packages/Makefile list)
 	diff -u <(expected) <(cut -f2 <<<"$$members" | LC_ALL=C sort)
