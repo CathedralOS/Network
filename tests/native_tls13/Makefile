@@ -1,6 +1,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
+NGINX_BIN ?= nginx
 
 .PHONY: check
 check:
@@ -24,6 +25,22 @@ check:
 	  openssl genpkey -algorithm ED25519 -out wrong_ca.key 2>/dev/null; \
 	  wrong_hex=$$(openssl pkey -in wrong_ca.key -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'); \
 	  test "$${#wrong_hex}" -eq 64 && test "$$ca_hex" != "$$wrong_hex"; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out p256_ca.key 2>/dev/null; \
+	  openssl req -x509 -new -key p256_ca.key -days 2 -subj /CN=cathedral-p256-root -addext 'basicConstraints=critical,CA:TRUE' -out p256_ca.pem 2>/dev/null; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out p256_inter.key 2>/dev/null; \
+	  openssl req -new -key p256_inter.key -subj /CN=cathedral-p256-inter -out p256_inter.csr 2>/dev/null; \
+	  printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n' >inter.cnf; \
+	  openssl x509 -req -in p256_inter.csr -CA p256_ca.pem -CAkey p256_ca.key -CAcreateserial -days 2 -extfile inter.cnf -out p256_inter.pem 2>/dev/null; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out p256_srv.key 2>/dev/null; \
+	  openssl req -new -key p256_srv.key -subj /CN=tls13.fixture.test -out p256_srv.csr 2>/dev/null; \
+	  openssl x509 -req -in p256_srv.csr -CA p256_inter.pem -CAkey p256_inter.key -CAcreateserial -days 1 -extfile ext.cnf -out p256_srv.pem 2>/dev/null; \
+	  cat p256_srv.pem p256_inter.pem >p256_chain.pem; \
+	  p256_ca_hex=$$(openssl pkey -in p256_ca.key -pubout -outform DER | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
+	  test "$${#p256_ca_hex}" -eq 130 && [[ "$$p256_ca_hex" == 04* ]]; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out p256_wrong_ca.key 2>/dev/null; \
+	  p256_wrong_hex=$$(openssl pkey -in p256_wrong_ca.key -pubout -outform DER | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
+	  test "$${#p256_wrong_hex}" -eq 130 && test "$$p256_ca_hex" != "$$p256_wrong_hex"; \
+	  printf 'daemon off;\nmaster_process off;\npid nginx.pid;\nerror_log nginx-err.log;\nevents {}\nhttp {\n  client_body_temp_path body;\n  proxy_temp_path proxy;\n  fastcgi_temp_path fastcgi;\n  uwsgi_temp_path uwsgi;\n  scgi_temp_path scgi;\n  access_log nginx-access.log;\n  server {\n    listen 127.0.0.1:30777 ssl;\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519:prime256v1;\n    ssl_certificate p256_chain.pem;\n    ssl_certificate_key p256_srv.key;\n    location = /hello { return 200 "pure-omega-p256-nginx-ok"; }\n  }\n}\n' >nginx.conf; \
 	  now_utc=$$(( $$(date -u +%s) + 10 )); \
 	  past_utc=$$(( now_utc - 86400 )); \
 	  expired_utc=$$(( now_utc + 172800 )); \
@@ -31,7 +48,11 @@ check:
 	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -alpn http/1.1 -www -accept 127.0.0.1:30771 -cert long.pem -key srv.key >long.log 2>&1 & peers+=($$!); \
 	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 -alpn http/1.1 -www -accept 127.0.0.1:30772 -cert srv.pem -key srv.key >aes128.log 2>&1 & peers+=($$!); \
 	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 -alpn http/1.1 -www -accept 127.0.0.1:30773 -cert srv.pem -key srv.key >aes256.log 2>&1 & peers+=($$!); \
-	  sleep 0.4; kill -0 "$${peers[0]}" "$${peers[1]}" "$${peers[2]}" "$${peers[3]}"; \
+	  openssl s_server -quiet -tls1_3 -alpn http/1.1 -www -accept 127.0.0.1:30774 -cert p256_srv.pem -cert_chain p256_inter.pem -key p256_srv.key >p256.log 2>&1 & peers+=($$!); \
+	  openssl s_server -quiet -tls1_3 -groups P-256 -alpn http/1.1 -www -accept 127.0.0.1:30775 -cert p256_srv.pem -cert_chain p256_inter.pem -key p256_srv.key >p256g.log 2>&1 & peers+=($$!); \
+	  openssl s_server -quiet -tls1_3 -groups P-256 -ciphersuites TLS_AES_256_GCM_SHA384 -alpn http/1.1 -www -accept 127.0.0.1:30776 -cert p256_srv.pem -cert_chain p256_inter.pem -key p256_srv.key >p256a256.log 2>&1 & peers+=($$!); \
+	  $(NGINX_BIN) -p "$$PWD/" -c nginx.conf -e stderr & peers+=($$!); \
+	  sleep 0.5; for pid in "$${peers[@]}"; do kill -0 "$$pid"; done; \
 	  code=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30770 </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat srv.log; exit "$$code"; fi; \
 	  a128_auto=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30772 </dev/null || a128_auto=$$?; \
@@ -56,4 +77,26 @@ check:
 	  if [[ $$gen_exp != 59 ]]; then echo "expected expired GeneralizedTime (2065) refusal 59 (ERR_CERT_EXPIRED), got $$gen_exp"; cat long.log; exit 1; fi; \
 	  hyb_ok=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30770 hybrid </dev/null || hyb_ok=$$?; \
 	  if [[ $$hyb_ok != 0 ]]; then echo "expected hybrid dual-keyshare ClientHello live OpenSSL 3 fallback 0, got $$hyb_ok"; cat srv.log; exit 1; fi; \
-	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 (ALL 3 RFC 8446 SUITES 0x1301/0x1302/0x1303 + X25519MLKEM768 HYBRID + ED25519 CA + RFC 5280 VALIDITY + CERT_VERIFY + ZERO OPENSSL LINKED) PASSED!"
+	  p256_x=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30774 </dev/null || p256_x=$$?; \
+	  if [[ $$p256_x != 0 ]]; then echo "expected live ECDSA P-256 2-cert chain (X25519) 0, got $$p256_x"; cat p256.log; exit 1; fi; \
+	  p256_a128=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30774 aes128 </dev/null || p256_a128=$$?; \
+	  if [[ $$p256_a128 != 0 ]]; then echo "expected live ECDSA P-256 AES-128-GCM 0, got $$p256_a128"; cat p256.log; exit 1; fi; \
+	  p256_a256=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30774 aes256 </dev/null || p256_a256=$$?; \
+	  if [[ $$p256_a256 != 0 ]]; then echo "expected live ECDSA P-256 AES-256-GCM-SHA384 0, got $$p256_a256"; cat p256.log; exit 1; fi; \
+	  p256_ecdh=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30775 p256 </dev/null || p256_ecdh=$$?; \
+	  if [[ $$p256_ecdh != 0 ]]; then echo "expected live secp256r1 ECDHE + ECDSA P-256 0, got $$p256_ecdh"; cat p256g.log; exit 1; fi; \
+	  p256_dual=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30775 dual </dev/null || p256_dual=$$?; \
+	  if [[ $$p256_dual != 0 ]]; then echo "expected live 1-RTT dual-ECDH vs -groups P-256 0, got $$p256_dual"; cat p256g.log; exit 1; fi; \
+	  p256_s384=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30776 p256-aes256 </dev/null || p256_s384=$$?; \
+	  if [[ $$p256_s384 != 0 ]]; then echo "expected live secp256r1 + AES-256-GCM-SHA384 + ECDSA P-256 0, got $$p256_s384"; cat p256a256.log; exit 1; fi; \
+	  p256_hyb=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30774 hybrid </dev/null || p256_hyb=$$?; \
+	  if [[ $$p256_hyb != 0 ]]; then echo "expected live X25519MLKEM768 hybrid + ECDSA P-256 2-cert chain 0, got $$p256_hyb"; cat p256.log; exit 1; fi; \
+	  p256_bad=0; timeout 20 ../native_tls13 "$$p256_wrong_hex" "$$now_utc" 30774 </dev/null || p256_bad=$$?; \
+	  if [[ $$p256_bad != 55 ]]; then echo "expected untrusted P-256 CA refusal 55 (ERR_CERT_MISMATCH), got $$p256_bad"; cat p256.log; exit 1; fi; \
+	  p256_exp=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$expired_utc" 30774 </dev/null || p256_exp=$$?; \
+	  if [[ $$p256_exp != 59 ]]; then echo "expected expired P-256 cert refusal 59 (ERR_CERT_EXPIRED), got $$p256_exp"; cat p256.log; exit 1; fi; \
+	  ngx_x=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30777 nginx </dev/null || ngx_x=$$?; \
+	  if [[ $$ngx_x != 0 ]]; then echo "expected live nginx HTTPS (X25519 + ECDSA P-256 2-cert chain) 0, got $$ngx_x"; cat nginx-err.log nginx-access.log; exit 1; fi; \
+	  ngx_p=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30777 nginx-p256 </dev/null || ngx_p=$$?; \
+	  if [[ $$ngx_p != 0 ]]; then echo "expected live nginx HTTPS (secp256r1 + ECDSA P-256 2-cert chain) 0, got $$ngx_p"; cat nginx-err.log nginx-access.log; exit 1; fi; \
+	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 + NGINX (ALL 3 SUITES 0x1301/0x1302/0x1303 + X25519/SECP256R1/X25519MLKEM768 + ED25519 & ECDSA P-256 2-CERT CHAIN + ZERO OPENSSL LINKED) PASSED!"
