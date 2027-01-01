@@ -378,3 +378,81 @@ machine http3_dynamic_qpack_exchange()
     check(e_fin4.kind == |h3|::EVENT_STREAM_FIN && !e_fin4.is_client && e_fin4.stream_id == 4 && e_fin4.fin);
     check(|h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]).kind == |h3|::EVENT_NONE);
 }
+
+machine http3_streaming_large_data_and_truncation()
+    satisfies ObserverTests::run
+{
+    mutable conn: |h3|::Http3Conn;
+    mutable block: |qpack|::Block;
+    mutable data_buf: [u8; 4096];
+    // 1. Single 20,480-byte HTTP/3 DATA frame (exceeds 8,192-byte per-stream buffer) fed in 20 x 1,024-byte chunks.
+    // HEADERS (0x01, len=3: :status 200) + DATA header (0x00, 4-byte varint 20480 = 0x80005000).
+    let open: [u8; 10] = [0x01, 0x03, 0x00, 0x00, 0xd9, 0x00, 0x80, 0x00, 0x50, 0x00];
+    check(|h3|::ingest_stream(@mutable conn, false, 0, 0, @open[..], false));
+    let eh: |h3|::Event = |h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]);
+    check(eh.kind == |h3|::EVENT_HEADERS && !eh.is_client && eh.stream_id == 0 && !eh.fin);
+    check(|h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]).kind == |h3|::EVENT_NONE);
+
+    mutable chunk: [u8; 1024];
+    let totals: [u64; 3] = feed_large_chunks(@mutable conn, @mutable block, @mutable chunk, @mutable data_buf, 0, 10, 0, 0, 1);
+    check(totals[0] == 20480 && totals[1] == 1 && totals[2] == 1);
+    check(|h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]).kind == |h3|::EVENT_NONE);
+
+    // 2. Truncated large DATA frame: declares 20,480 bytes but ends with FIN after 1,024 bytes -> EVENT_ERROR.
+    check(|h3|::ingest_stream(@mutable conn, false, 4, 0, @open[..], false));
+    let eh2: |h3|::Event = |h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]);
+    check(eh2.kind == |h3|::EVENT_HEADERS && eh2.stream_id == 4);
+    check(|h3|::ingest_stream(@mutable conn, false, 4, 10, @chunk[..], true));
+    let ed2: |h3|::Event = |h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]);
+    check(ed2.kind == |h3|::EVENT_DATA && ed2.value == 1024 && ed2.aux1 == 1024 && !ed2.fin);
+    let err2: |h3|::Event = |h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]);
+    check(err2.kind == |h3|::EVENT_ERROR && err2.stream_id == 4);
+
+    // 3. Large DATA frame before HEADERS must still be rejected by RFC 9114 state check.
+    let bad_open: [u8; 5] = [0x00, 0x80, 0x00, 0x50, 0x00];
+    check(|h3|::ingest_stream(@mutable conn, false, 8, 0, @bad_open[..], false));
+    let err3: |h3|::Event = |h3|::next_event_with_data(@mutable conn, @mutable block, @mutable data_buf[..]);
+    check(err3.kind == |h3|::EVENT_ERROR && err3.stream_id == 8);
+
+    machine feed_large_chunks(
+        conn: @mutable |h3|::Http3Conn,
+        block: @mutable |qpack|::Block,
+        chunk: @mutable [u8; 1024],
+        data_buf: @mutable [u8; 4096],
+        chunk_index: u64,
+        offset: u64,
+        received: u64,
+        saw_fin: u64,
+        all_ok: u64
+    ) -> [u64; 3]
+        requires chunk_index <= 20
+        terminates by 20u64 - chunk_index
+    {
+        let next_vals: [u64; 3] = match chunk_index < 20 {
+            false -> [received, saw_fin, all_ok],
+            true -> {
+                let tag: u8 = ((chunk_index & 255) + 1) as u8;
+                chunk[0] = tag;
+                chunk[1023] = tag;
+                let is_last: bool8 = chunk_index == 19;
+                let ing_ok: bool8 = |h3|::ingest_stream(conn, false, 0, offset, @chunk[..], is_last);
+                let ev: |h3|::Event = |h3|::next_event_with_data(conn, block, @mutable data_buf[..]);
+                let step_ok: bool8 = ing_ok && ev.kind == |h3|::EVENT_DATA && ev.value == 1024 && ev.aux1 == 1024 && data_buf[0] == tag && data_buf[1023] == tag
+                    && ev.fin == is_last;
+                let next_ok: u64 = match all_ok == 1 && step_ok {
+                    true -> 1,
+                    false -> 0
+                };
+                let next_fin: u64 = match ev.fin {
+                    true -> saw_fin +| 1,
+                    false -> saw_fin
+                };
+                [received +| ev.aux1, next_fin, next_ok]
+            }
+        };
+        transition chunk_index == 20 {
+            true -> next_vals,
+            false -> feed_large_chunks(conn, block, chunk, data_buf, chunk_index + 1, offset +| 1024, next_vals[0], next_vals[1], next_vals[2])
+        }
+    }
+}

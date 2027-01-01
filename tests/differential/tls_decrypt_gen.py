@@ -88,8 +88,10 @@ def write_pcap(path: str, frames):
     with open(path, "wb") as handle:
         handle.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
         for idx, frame in enumerate(frames):
+            sec = 1700000000 + (idx * 1000) // 1000000
+            usec = (idx * 1000) % 1000000
             handle.write(
-                struct.pack("<IIII", 1700000000, idx * 1000, len(frame), len(frame))
+                struct.pack("<IIII", sec, usec, len(frame), len(frame))
             )
             handle.write(frame)
 
@@ -229,6 +231,8 @@ def run_openssl_case(out_dir, cert, key, name, server_args, client_args, req):
 
 
 def run_nginx_cases(out_dir, cert, key):
+    import hashlib
+
     nginx_port = free_port()
     conf = os.path.join(out_dir, "nginx.conf")
     root = os.path.join(out_dir, "www")
@@ -238,6 +242,22 @@ def run_nginx_cases(out_dir, cert, key):
     compressed_body = (b"omega-tls-decrypted-gzip-object-verification-payload-" * 12) + b"\n"
     with open(os.path.join(root, "compressed.txt"), "wb") as f:
         f.write(compressed_body)
+    # >1 MiB (1,310,720 B = 1.25 MiB) deterministic non-repeating payload
+    large_bin = bytearray()
+    blk = 0
+    while len(large_bin) < 1310720:
+        large_bin.extend(hashlib.sha256(f"tls-large-{blk}".encode()).digest())
+        blk += 1
+    with open(os.path.join(root, "large.bin"), "wb") as f:
+        f.write(bytes(large_bin[:1310720]))
+    # Mixed incompressible + compressible payload whose gzip output exceeds 256 KiB
+    # and decoded output exceeds 420 KiB (total server stream > 1.6 MiB).
+    large_gz_src = bytearray()
+    for blk in range(9200):
+        large_gz_src.extend(hashlib.sha256(f"tls-gz-{blk}".encode()).digest())
+    large_gz_src.extend(b"omega-tls-streaming-gzip-verified-tail-" * 3500)
+    with open(os.path.join(root, "large_gzip.txt"), "wb") as f:
+        f.write(bytes(large_gz_src))
     with open(conf, "w") as f:
         f.write(
             f"""pid {out_dir}/nginx.pid;
@@ -245,7 +265,7 @@ error_log {out_dir}/nginx-err.log;
 events {{ worker_connections 32; }}
 http {{
     access_log off;
-    types {{ text/plain txt; }}
+    types {{ text/plain txt; application/octet-stream bin; }}
     default_type text/plain;
     client_body_temp_path {out_dir}/tmp_body;
     proxy_temp_path {out_dir}/tmp_proxy;
@@ -261,7 +281,17 @@ http {{
             gzip off;
             root {root};
         }}
+        location /large.bin {{
+            gzip off;
+            root {root};
+        }}
         location /compressed.txt {{
+            gzip on;
+            gzip_min_length 1;
+            gzip_types text/plain;
+            root {root};
+        }}
+        location /large_gzip.txt {{
             gzip on;
             gzip_min_length 1;
             gzip_types text/plain;
@@ -310,6 +340,16 @@ http {{
                 ["--http2", "--tlsv1.3", "--tls-max", "1.3", "-H", "Accept-Encoding: gzip"],
                 ["/hello.txt", "/compressed.txt"],
             ),
+            (
+                "nginx_h1_tls13_large",
+                ["--http1.1", "--tlsv1.3", "--tls-max", "1.3", "-H", "Accept-Encoding: gzip"],
+                ["/large.bin", "/large_gzip.txt"],
+            ),
+            (
+                "nginx_h2_tls13_large",
+                ["--http2", "--tlsv1.3", "--tls-max", "1.3", "-H", "Accept-Encoding: gzip"],
+                ["/large.bin", "/large_gzip.txt"],
+            ),
         ]:
             keylog = os.path.join(out_dir, f"{name}.keys")
             pcap = os.path.join(out_dir, f"{name}.pcap")
@@ -332,7 +372,7 @@ http {{
                     env=env,
                     stdout=subprocess.DEVNULL,
                     check=True,
-                    timeout=10,
+                    timeout=15,
                 )
 
             record_proxied_connection(nginx_port, pcap, run_curl)
@@ -341,12 +381,12 @@ http {{
         nginx.wait(timeout=5)
 
 
-def tamper_tls_app_data(src_pcap: str, dst_pcap: str):
-    """Flip one ciphertext byte inside the first TLS ApplicationData record (0x17 0x03 0x03)
+def tamper_tls_app_data(src_pcap: str, dst_pcap: str, from_end: bool = False):
+    """Flip one ciphertext byte inside a TLS ApplicationData record (0x17 0x03 0x03)
     and recompute its TCP checksum so TCP reassembly succeeds and AEAD auth must fail."""
     data = bytearray(open(src_pcap, "rb").read())
     off = 24
-    flipped = False
+    candidates = []
     while off + 16 <= len(data):
         _, _, incl_len, _ = struct.unpack_from("<IIII", data, off)
         pkt_start = off + 16
@@ -358,22 +398,20 @@ def tamper_tls_app_data(src_pcap: str, dst_pcap: str):
             payload = data[pkt_start + 54 : pkt_end]
             idx = payload.find(b"\x17\x03\x03")
             if idx != -1 and idx + 12 < len(payload):
-                # Flip a ciphertext byte inside the record payload
-                data[pkt_start + 54 + idx + 10] ^= 0x01
-                # Recompute TCP checksum so transport layer stays valid
-                src_ip = bytes(data[pkt_start + 26 : pkt_start + 30])
-                dst_ip = bytes(data[pkt_start + 30 : pkt_start + 34])
-                tcp_seg = bytearray(data[pkt_start + 34 : pkt_end])
-                tcp_seg[16] = 0
-                tcp_seg[17] = 0
-                pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 6, len(tcp_seg))
-                csum = checksum16(pseudo + bytes(tcp_seg))
-                struct.pack_into("!H", data, pkt_start + 34 + 16, csum)
-                flipped = True
-                break
+                candidates.append((pkt_start, pkt_end, idx))
         off = pkt_end
-    if not flipped:
+    if not candidates:
         raise RuntimeError("No TLS ApplicationData record found to tamper")
+    pkt_start, pkt_end, idx = candidates[-1] if from_end else candidates[0]
+    data[pkt_start + 54 + idx + 10] ^= 0x01
+    src_ip = bytes(data[pkt_start + 26 : pkt_start + 30])
+    dst_ip = bytes(data[pkt_start + 30 : pkt_start + 34])
+    tcp_seg = bytearray(data[pkt_start + 34 : pkt_end])
+    tcp_seg[16] = 0
+    tcp_seg[17] = 0
+    pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 6, len(tcp_seg))
+    csum = checksum16(pseudo + bytes(tcp_seg))
+    struct.pack_into("!H", data, pkt_start + 34 + 16, csum)
     with open(dst_pcap, "wb") as handle:
         handle.write(data)
 
@@ -423,6 +461,11 @@ def main():
     tamper_tls_app_data(
         os.path.join(out_dir, "nginx_h1_tls12.pcap"),
         os.path.join(out_dir, "tampered_tls12.pcap"),
+    )
+    tamper_tls_app_data(
+        os.path.join(out_dir, "nginx_h1_tls13_large.pcap"),
+        os.path.join(out_dir, "tampered_tls13_large.pcap"),
+        from_end=True,
     )
 
 

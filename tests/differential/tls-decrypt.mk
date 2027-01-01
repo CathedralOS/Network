@@ -76,6 +76,34 @@ check:
 	    python3 -c 'import gzip, sys; want=open(sys.argv[1],"rb").read(); raw=bytes.fromhex(sys.argv[2].replace(":","")); got=gzip.decompress(raw) if raw[:2]==b"\x1f\x8b" else raw; assert got==want, (len(got), len(want))' "$$dir/www/compressed.txt" "$$tshark_h2_dec"; \
 	  fi; \
 	done; \
+	for pair in \
+	    nginx_h1_tls13_large:http_object:--http \
+	    nginx_h2_tls13_large:http2_object:--http2; do \
+	  IFS=: read -r name want_kind proto_flag <<<"$$pair"; \
+	  $(EDITCAP) --inject-secrets tls,"$$dir/$$name.keys" "$$dir/$$name.pcap" "$$dir/$$name.dsb.pcapng"; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.dsb.pcapng" --follow 1 --tls --dsb) >"$$dir/$$name.rec.jsonl"; \
+	  jq -es 'last | .kind=="tls_decrypted_summary" and .tls_version==772 and .server_bytes>1500000 and .status=="ok"' "$$dir/$$name.rec.jsonl"; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.dsb.pcapng" --follow 1 --tls --dsb --raw-b) >"$$dir/$$name.rawb"; \
+	  test $$(wc -c < "$$dir/$$name.rawb") -gt 1500000; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.dsb.pcapng" --follow 1 --tls --dsb --objects) >"$$dir/$$name.objs.jsonl"; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.pcap" --follow 1 --tls --keylog "$$dir/$$name.keys" "$$proto_flag" --objects) >"$$dir/$$name.objs.kl.jsonl"; \
+	  cmp "$$dir/$$name.objs.jsonl" "$$dir/$$name.objs.kl.jsonl"; \
+	  jq -es "length==2 and .[0].kind==\"$$want_kind\" and .[0].number==1 and .[0].status==200 and .[0].length==1310720 and .[1].kind==\"$$want_kind\" and .[1].number==2 and .[1].status==200 and .[1].content_encoding==\"gzip\" and .[1].length>262144" "$$dir/$$name.objs.jsonl"; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.dsb.pcapng" --follow 1 --tls --dsb --object 1) >"$$dir/$$name.obj1.bin"; \
+	  cmp "$$dir/www/large.bin" "$$dir/$$name.obj1.bin"; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.dsb.pcapng" --follow 1 --tls --dsb --object 2) >"$$dir/$$name.obj2.gz"; \
+	  gzip -dc "$$dir/$$name.obj2.gz" | cmp - "$$dir/www/large_gzip.txt"; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.dsb.pcapng" --follow 1 --tls --dsb --decoded 2) >"$$dir/$$name.obj2.dec"; \
+	  cmp "$$dir/www/large_gzip.txt" "$$dir/$$name.obj2.dec"; \
+	  (ulimit -s 3072; timeout 20 $(DECODED) "$$dir/$$name.pcap" --follow 1 --tls --keylog "$$dir/$$name.keys" "$$proto_flag" --decoded 2) | cmp - "$$dir/www/large_gzip.txt"; \
+	  if [ "$$want_kind" = "http_object" ]; then \
+	    tshark_codes=$$(timeout 20 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'http.response.code' -T fields -e http.response.code | paste -sd, -); \
+	    test "$$tshark_codes" = "200,200"; \
+	  else \
+	    tshark_codes=$$(timeout 20 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'http2.headers.status' -T fields -e http2.headers.status | paste -sd, -); \
+	    test "$$tshark_codes" = "200,200"; \
+	  fi; \
+	done; \
 	reject() { local want="$$1"; shift; local status=0; "$$@" >"$$dir/out" 2>"$$dir/err" || status=$$?; test "$$status" = "$$want"; test ! -s "$$dir/out"; }; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13.keys"; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13.dsb.pcapng" --follow 1 --tls --dsb; \
@@ -83,12 +111,18 @@ check:
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --decoded 2; \
 	reject 11 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --object 99; \
 	reject 11 timeout 10 $(DECODED) "$$dir/nginx_h2_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --decoded 99; \
+	reject 11 timeout 20 $(DECODED) "$$dir/nginx_h1_tls13_large.dsb.pcapng" --follow 1 --tls --dsb --object 99; \
+	reject 11 timeout 20 $(DECODED) "$$dir/nginx_h2_tls13_large.dsb.pcapng" --follow 1 --tls --dsb --decoded 99; \
 	reject 19 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls12.keys" --raw-b; \
 	reject 19 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --dsb --raw-b; \
 	reject 19 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.pcap" --follow 1 --tls --dsb --objects; \
 	reject 19 timeout 10 $(DECODED) "$$dir/tampered_tls13.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13.keys" --raw-b; \
 	reject 19 timeout 10 $(DECODED) "$$dir/tampered_tls13.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13.keys" --decoded 1; \
 	reject 19 timeout 10 $(DECODED) "$$dir/tampered_tls12.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls12.keys" --raw-b; \
+	reject 19 timeout 20 $(DECODED) "$$dir/tampered_tls13_large.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13_large.keys" --raw-b; \
+	reject 19 timeout 20 $(DECODED) "$$dir/tampered_tls13_large.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13_large.keys" --objects; \
+	reject 19 timeout 20 $(DECODED) "$$dir/tampered_tls13_large.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13_large.keys" --object 1; \
+	reject 19 timeout 20 $(DECODED) "$$dir/tampered_tls13_large.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13_large.keys" --decoded 2; \
 	reject 3 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog "$$dir/missing.keys"; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --dsb --unknown; \

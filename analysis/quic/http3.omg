@@ -46,6 +46,7 @@ public data H3Stream {
     # 12 buffered: u64;
     # 13 buf: [u8; 8192];
     # 14 fin_emitted: bool8;
+    # 15 data_remaining: u64;
 }
 
 public data Http3Conn {
@@ -355,7 +356,9 @@ machine step_stream(
         false -> prefix_done
     };
     let kind: u8 = conn.streams[slot].kind;
-    let trailing_fin: bool8 = prefix_ok && conn.streams[slot].buffered == 0 && conn.streams[slot].fin_seen && !conn.streams[slot].fin_emitted
+    let data_rem: u64 = conn.streams[slot].data_remaining;
+    let truncated_data: bool8 = prefix_ok && data_rem > 0 && conn.streams[slot].buffered == 0 && conn.streams[slot].fin_seen;
+    let trailing_fin: bool8 = prefix_ok && data_rem == 0 && conn.streams[slot].buffered == 0 && conn.streams[slot].fin_seen && !conn.streams[slot].fin_emitted
         && (kind == STREAM_KIND_REQUEST || kind == STREAM_KIND_RESPONSE);
     let result: Event = match {
         conn.streams[slot].failed -> Event {
@@ -365,6 +368,16 @@ machine step_stream(
                 value: 1,
                 ..
             },
+        truncated_data -> {
+            conn.streams[slot].failed = true;
+            Event {
+                kind: EVENT_ERROR,
+                stream_id: conn.streams[slot].stream_id,
+                is_client: conn.streams[slot].is_client,
+                value: 7,
+                ..
+            }
+        },
         trailing_fin -> {
             conn.streams[slot].fin_emitted = true;
             Event {
@@ -376,6 +389,7 @@ machine step_stream(
             }
         },
         !prefix_ok || conn.streams[slot].buffered == 0 -> Event { .. },
+        data_rem > 0 -> drain_streaming_data(conn, slot, data_out),
         kind == STREAM_KIND_ENCODER -> step_encoder_stream(conn, slot),
         kind == STREAM_KIND_DECODER || kind == STREAM_KIND_EXTENSION -> {
             // Consume opaque decoder/extension bytes without failing.
@@ -386,6 +400,58 @@ machine step_stream(
         _ -> step_framed_stream(conn, slot, block, data_out)
     };
     result
+}
+
+machine drain_streaming_data(
+    conn: @mutable Http3Conn,
+    slot: u64,
+    data_out: @mutable [u8]
+) -> Event
+    requires slot < MAX_STREAMS
+    ensures result.kind != EVENT_DATA || (result.aux1 <= data_out.length && result.aux1 <= result.value)
+    reaches none
+{
+    let buffered: u64 = conn.streams[slot].buffered;
+    let rem: u64 = conn.streams[slot].data_remaining;
+    let avail: u64 = match buffered <= rem {
+        true -> buffered,
+        false -> rem
+    };
+    let take: u64 = match data_out.length > 0 && data_out.length < avail {
+        true -> data_out.length,
+        false -> avail
+    };
+    let ev: Event = match take == 0 || buffered > STREAM_BUF_CAP || take > buffered {
+        true -> Event { .. },
+        false -> {
+            let copied: u64 = match data_out.length > 0 && take <= data_out.length {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(@conn.streams[slot].buf[0..take], data_out, 0, 0, take);
+                    take
+                },
+                false -> 0
+            };
+            consume_stream(@mutable conn.streams[slot], take);
+            conn.streams[slot].data_remaining = rem - take;
+            let is_fin: bool8 = conn.streams[slot].fin_seen && conn.streams[slot].buffered == 0 && conn.streams[slot].data_remaining == 0;
+            match is_fin {
+                true -> {
+                    conn.streams[slot].fin_emitted = true;
+                },
+                false -> {}
+            };
+            Event {
+                kind: EVENT_DATA,
+                stream_id: conn.streams[slot].stream_id,
+                is_client: conn.streams[slot].is_client,
+                value: take,
+                aux1: copied,
+                fin: is_fin,
+                ..
+            }
+        }
+    };
+    ev
 }
 
 machine step_encoder_stream(
@@ -623,7 +689,46 @@ machine step_framed_stream(
             let dir: |h3_frame|::Direction = direction_for(conn.streams[slot].kind, is_client);
             // Peek frame envelope first so a Blocked HEADERS does not advance frame_state yet.
             let peek: |h3_frame|::Frame = |h3_frame|::read(@conn.streams[slot].buf[..buffered], STREAM_BUF_CAP);
+            let large_data: bool8 = peek.kind == |h3_frame|::DATA && peek.prefix >= 2 && peek.prefix <= buffered && peek.length > 0 && (peek.status in |h3_frame|::Status::Limit
+                || (peek.status in |h3_frame|::Status::Short && peek.extent > STREAM_BUF_CAP));
             match {
+                large_data -> {
+                    let probe: [u8; 2] = [0, 0];
+                    let check_fr: |h3_frame|::Frame = |h3_frame|::next(@mutable conn.streams[slot].frame_state, dir, @probe[..], 2);
+                    match check_fr.status in |h3_frame|::Status::Complete {
+                        false -> {
+                            conn.streams[slot].failed = true;
+                            Event {
+                                kind: EVENT_ERROR,
+                                stream_id: stream_id,
+                                is_client: is_client,
+                                value: 6,
+                                ..
+                            }
+                        },
+                        true -> {
+                            consume_stream(@mutable conn.streams[slot], peek.prefix);
+                            conn.streams[slot].data_remaining = peek.length;
+                            match conn.streams[slot].buffered > 0 {
+                                true -> drain_streaming_data(conn, slot, data_out),
+                                false ->
+                                    match conn.streams[slot].fin_seen {
+                                        true -> {
+                                            conn.streams[slot].failed = true;
+                                            Event {
+                                                kind: EVENT_ERROR,
+                                                stream_id: stream_id,
+                                                is_client: is_client,
+                                                value: 7,
+                                                ..
+                                            }
+                                        },
+                                        false -> Event { .. }
+                                    }
+                            }
+                        }
+                    }
+                },
                 peek.status in |h3_frame|::Status::Short -> Event { .. },
                 !(peek.status in |h3_frame|::Status::Complete) -> {
                     conn.streams[slot].failed = true;

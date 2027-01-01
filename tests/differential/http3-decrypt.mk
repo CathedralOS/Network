@@ -101,22 +101,35 @@ check: $(INSPECT_PURE) $(INSPECT_DECODED)
 		if [ -n "$$aio_py" ]; then \
 			"$$aio_py" tests/differential/http3_live_peer.py $(OUT)/live; \
 			$(EDITCAP) --inject-secrets tls,$(OUT)/live/http3_live.keylog $(OUT)/live/http3_live.pcap $(OUT)/live/http3_live.pcapng; \
+			$(EDITCAP) --inject-secrets tls,$(OUT)/live/http3_live.keylog $(OUT)/live/http3_live_tampered.pcap $(OUT)/live/http3_live_tampered.pcapng; \
 			live_port=$$(cat $(OUT)/live/live_port.txt); \
 			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live.pcapng --decode http3 "$$live_port" --decrypt --dsb --objects </dev/null > $(OUT)/live/objs.jsonl); \
 			$(JQ) -e 'select(.kind=="http3_object" and .number==1 and .stream==0 and .status==200 and .complete==true and .method=="GET" and .content_type=="text/plain")' $(OUT)/live/objs.jsonl >/dev/null; \
 			$(JQ) -e 'select(.kind=="http3_object" and .number==2 and .stream==4 and .status==200 and .complete==true and .method=="GET" and .content_encoding=="gzip" and .content_type=="application/json")' $(OUT)/live/objs.jsonl >/dev/null; \
+			$(JQ) -e 'select(.kind=="http3_object" and .number==3 and .stream==8 and .status==200 and .length==393216 and .parts>64 and .complete==true and .method=="GET" and .content_type=="application/octet-stream")' $(OUT)/live/objs.jsonl >/dev/null; \
+			$(JQ) -e 'select(.kind=="http3_object" and .number==4 and .stream==12 and .status==200 and .length>262144 and .parts>64 and .complete==true and .method=="GET" and .content_encoding=="gzip" and .content_type=="application/octet-stream")' $(OUT)/live/objs.jsonl >/dev/null; \
 			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live.pcapng --decode http3 "$$live_port" --decrypt --dsb --object 1 </dev/null > $(OUT)/live/obj1.bin); \
 			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live.pcapng --decode http3 "$$live_port" --decrypt --dsb --object 2 </dev/null > $(OUT)/live/obj2.raw.bin); \
 			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live.pcapng --decode http3 "$$live_port" --decrypt --dsb --decoded 2 </dev/null > $(OUT)/live/obj2.dec.bin); \
+			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live.pcapng --decode http3 "$$live_port" --decrypt --dsb --object 3 </dev/null > $(OUT)/live/obj3.bin); \
+			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live.pcapng --decode http3 "$$live_port" --decrypt --dsb --object 4 </dev/null > $(OUT)/live/obj4.raw.bin); \
+			(ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live.pcapng --decode http3 "$$live_port" --decrypt --dsb --decoded 4 </dev/null > $(OUT)/live/obj4.dec.bin); \
 			cmp $(OUT)/live/obj1.bin $(OUT)/live/live_plain.expected; \
 			cmp $(OUT)/live/obj2.raw.bin $(OUT)/live/live_gzip.expected; \
 			cmp $(OUT)/live/obj2.dec.bin $(OUT)/live/live_json.expected; \
+			cmp $(OUT)/live/obj3.bin $(OUT)/live/live_large_plain.expected; \
+			cmp $(OUT)/live/obj4.raw.bin $(OUT)/live/live_large_gzip.expected; \
+			cmp $(OUT)/live/obj4.dec.bin $(OUT)/live/live_large_decoded.expected; \
+			rc=0; (ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live_tampered.pcapng --decode http3 "$$live_port" --decrypt --dsb --object 3 </dev/null > $(OUT)/live/tamp.out 2> $(OUT)/live/tamp.err) || rc=$$?; \
+				test "$$rc" -eq 19 && test ! -s $(OUT)/live/tamp.out; \
+			rc=0; (ulimit -s 3072; timeout 20 $(INSPECT_DECODED) $(OUT)/live/http3_live_tampered.pcapng --decode http3 "$$live_port" --decrypt --dsb --decoded 4 </dev/null > $(OUT)/live/tamp4.out 2> $(OUT)/live/tamp4.err) || rc=$$?; \
+				test "$$rc" -eq 19 && test ! -s $(OUT)/live/tamp4.out; \
 			$(TSHARK) -r $(OUT)/live/http3_live.pcapng -T fields -e http3.data </dev/null | \
-				$(PYTHON) -c 'import sys; chunks = [c.replace(":", "").lower() for line in sys.stdin for c in line.strip().split(",") if c]; print("".join(chunks))' > $(OUT)/live/tshark.hex; \
-			$(PYTHON) -c 'import sys; print((open(sys.argv[1],"rb").read() + open(sys.argv[2],"rb").read()).hex())' \
-				$(OUT)/live/obj1.bin $(OUT)/live/obj2.raw.bin > $(OUT)/live/ours.hex; \
-			diff -u $(OUT)/live/tshark.hex $(OUT)/live/ours.hex; \
-			echo "Live aioquic HTTP/3 PCAPNG DSB object extraction passed vs TShark (port $$live_port)."; \
+				$(PYTHON) -c 'import hashlib, sys; h = hashlib.sha256(); [h.update(bytes.fromhex(c.replace(":", ""))) for line in sys.stdin for c in line.strip().split(",") if c]; print(h.hexdigest())' > $(OUT)/live/tshark.sha256; \
+			$(PYTHON) -c 'import hashlib, sys; h = hashlib.sha256(); [h.update(open(p,"rb").read()) for p in sys.argv[1:]]; print(h.hexdigest())' \
+				$(OUT)/live/obj1.bin $(OUT)/live/obj2.raw.bin $(OUT)/live/obj3.bin $(OUT)/live/obj4.raw.bin > $(OUT)/live/ours.sha256; \
+			diff -u $(OUT)/live/tshark.sha256 $(OUT)/live/ours.sha256; \
+			echo "Live aioquic HTTP/3 PCAPNG DSB streaming object extraction (>256 KiB raw + gzip) passed vs TShark (port $$live_port)."; \
 		else \
 			echo "Skipping live aioquic HTTP/3 DSB peer test (python3-aioquic not installed)."; \
 		fi
