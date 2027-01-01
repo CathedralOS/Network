@@ -184,7 +184,7 @@ with `--flows`. The value counter can also request OS pages for an explicit `--c
 
 Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --mqtt | --mqtt5 | --dns]`),
 QUIC v1/v2 (`--decode quic PORT --decrypt [--keylog FILE | --dsb] [--http3]`),
-and HTTP/3 (`--decode http3 PORT --decrypt [--keylog FILE | --dsb]`)
+and HTTP/3 (`--decode http3 PORT --decrypt [--keylog FILE | --dsb] [--objects | --object N | --decoded N]`)
 decryption lives behind the isolated [decryption boundary](decryption.omg).
 The default `inspect` build selects `Unavailable` with zero OpenSSL bindings
 and refuses decryption requests with exit code 15. The optional
@@ -198,7 +198,9 @@ when secrets are supplied). With `--http3` (or `--decode http3`), decrypted
 with full RFC 9204 [Dynamic QPACK](../../protocols/http3/qpack_dynamic.omg)
 (emitting `http3_settings`, `http3_qpack_encoder`, `http3_blocked`,
 automatically unblocked `http3_headers`, `http3_data`, and `http3_goaway` JSONL
-records). No unauthenticated plaintext is released on AEAD verification failure (exit 19).
+records, or cataloging/exporting response bodies via `--objects`, `--object N`,
+and `--decoded N` as described in [HTTP/3 response objects](guides/objects.md#http3-response-objects)).
+No unauthenticated plaintext is released on AEAD verification failure (exit 19).
 
 From the repository root run `make check-tools/inspect inspect` for
 native and Psi checks and command examples. Use the

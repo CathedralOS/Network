@@ -29,6 +29,7 @@ public const EVENT_DATA: u8 = 4;
 public const EVENT_GOAWAY: u8 = 5;
 public const EVENT_BLOCKED: u8 = 6;
 public const EVENT_ERROR: u8 = 7;
+public const EVENT_STREAM_FIN: u8 = 8;
 
 public data H3Stream {
     # 1 active: bool8;
@@ -44,6 +45,7 @@ public data H3Stream {
     # 11 base_offset: u64;
     # 12 buffered: u64;
     # 13 buf: [u8; 8192];
+    # 14 fin_emitted: bool8;
 }
 
 public data Http3Conn {
@@ -255,16 +257,31 @@ public machine next_event(
 ) -> Event
     reaches none
 {
+    mutable empty_data: [u8; 1];
+    next_event_with_data(conn, block, @mutable empty_data[0..0])
+}
+
+// Drain one ready HTTP/3 event and, when `result.kind == EVENT_DATA`, copy up to
+// `data_out.length` payload bytes into `data_out[0..result.aux1]` before consuming
+// the frame from the per-stream buffer.
+public machine next_event_with_data(
+    conn: @mutable Http3Conn,
+    block: @mutable |qpack|::Block,
+    data_out: @mutable [u8]
+) -> Event
+    ensures result.kind != EVENT_DATA || (result.aux1 <= data_out.length && result.aux1 <= result.value)
+    reaches none
+{
     let count: u64 = match conn.stream_count <= MAX_STREAMS {
         true -> conn.stream_count,
         false -> MAX_STREAMS
     };
     // Pass 0: unidirectional streams (control + QPACK encoder/decoder).
-    let ev0: Event = scan_pass(conn, block, count, 0, true);
+    let ev0: Event = scan_pass(conn, block, data_out, count, 0, true);
     let result: Event = match ev0.kind != EVENT_NONE {
         true -> ev0,
         // Pass 1: bidirectional request/response streams.
-        false -> scan_pass(conn, block, count, 0, false)
+        false -> scan_pass(conn, block, data_out, count, 0, false)
     };
     result
 }
@@ -272,11 +289,13 @@ public machine next_event(
 machine scan_pass(
     conn: @mutable Http3Conn,
     block: @mutable |qpack|::Block,
+    data_out: @mutable [u8],
     count: u64,
     index: u64,
     uni_only: bool8
 ) -> Event
     requires count <= MAX_STREAMS && index <= count
+    ensures result.kind != EVENT_DATA || (result.aux1 <= data_out.length && result.aux1 <= result.value)
     terminates by count -| index
 {
     let done: bool8 = index >= count;
@@ -285,7 +304,7 @@ machine scan_pass(
         false -> {
             let s_uni: bool8 = is_unidirectional(conn.streams[index].stream_id);
             match conn.streams[index].active && !conn.streams[index].failed && s_uni == uni_only {
-                true -> step_stream(conn, index, block),
+                true -> step_stream(conn, index, block, data_out),
                 false -> Event { .. }
             }
         }
@@ -293,16 +312,18 @@ machine scan_pass(
     transition {
         done -> Event { .. },
         ev.kind != EVENT_NONE -> ev,
-        _ -> scan_pass(conn, block, count, index + 1, uni_only)
+        _ -> scan_pass(conn, block, data_out, count, index + 1, uni_only)
     }
 }
 
 machine step_stream(
     conn: @mutable Http3Conn,
     slot: u64,
-    block: @mutable |qpack|::Block
+    block: @mutable |qpack|::Block,
+    data_out: @mutable [u8]
 ) -> Event
     requires slot < MAX_STREAMS
+    ensures result.kind != EVENT_DATA || (result.aux1 <= data_out.length && result.aux1 <= result.value)
     reaches none
 {
     let buffered: u64 = conn.streams[slot].buffered;
@@ -334,6 +355,8 @@ machine step_stream(
         false -> prefix_done
     };
     let kind: u8 = conn.streams[slot].kind;
+    let trailing_fin: bool8 = prefix_ok && conn.streams[slot].buffered == 0 && conn.streams[slot].fin_seen && !conn.streams[slot].fin_emitted
+        && (kind == STREAM_KIND_REQUEST || kind == STREAM_KIND_RESPONSE);
     let result: Event = match {
         conn.streams[slot].failed -> Event {
                 kind: EVENT_ERROR,
@@ -342,6 +365,16 @@ machine step_stream(
                 value: 1,
                 ..
             },
+        trailing_fin -> {
+            conn.streams[slot].fin_emitted = true;
+            Event {
+                kind: EVENT_STREAM_FIN,
+                stream_id: conn.streams[slot].stream_id,
+                is_client: conn.streams[slot].is_client,
+                fin: true,
+                ..
+            }
+        },
         !prefix_ok || conn.streams[slot].buffered == 0 -> Event { .. },
         kind == STREAM_KIND_ENCODER -> step_encoder_stream(conn, slot),
         kind == STREAM_KIND_DECODER || kind == STREAM_KIND_EXTENSION -> {
@@ -350,7 +383,7 @@ machine step_stream(
             consume_stream(@mutable conn.streams[slot], n);
             Event { .. }
         },
-        _ -> step_framed_stream(conn, slot, block)
+        _ -> step_framed_stream(conn, slot, block, data_out)
     };
     result
 }
@@ -360,6 +393,7 @@ machine step_encoder_stream(
     slot: u64
 ) -> Event
     requires slot < MAX_STREAMS
+    ensures result.kind != EVENT_DATA
     reaches none
 {
     let buffered: u64 = conn.streams[slot].buffered;
@@ -423,6 +457,7 @@ machine apply_settings_to_peer_qpack(
     from_client: bool8
 ) -> Event
     requires slot < MAX_STREAMS
+    ensures result.kind == EVENT_SETTINGS
     reaches none
 {
     let raw_count: u64 = conn.streams[slot].frame_state.settings.count;
@@ -534,12 +569,44 @@ machine advance_stream_frame(
     |h3_frame|::next(@mutable stream.frame_state, dir, @stream.buf[..buffered], STREAM_BUF_CAP)
 }
 
+machine copy_data_payload(
+    src: @[u8],
+    d_start: u64,
+    d_end: u64,
+    fr_len: u64,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length && result <= fr_len
+    reaches none
+{
+    let valid_span: bool8 = d_start <= d_end && d_end <= src.length;
+    let avail: u64 = match valid_span {
+        true -> d_end - d_start,
+        false -> 0
+    };
+    let take_len: u64 = match {
+        avail <= dst.length && avail <= fr_len -> avail,
+        dst.length <= fr_len -> dst.length,
+        _ -> fr_len
+    };
+    let copied: u64 = match valid_span && take_len > 0 && take_len <= avail && take_len <= dst.length && take_len <= fr_len {
+        true -> {
+            _ = |slice|::copy_range::<u8>(@src[d_start..d_end], dst, 0, 0, take_len);
+            take_len
+        },
+        false -> 0
+    };
+    copied
+}
+
 machine step_framed_stream(
     conn: @mutable Http3Conn,
     slot: u64,
-    block: @mutable |qpack|::Block
+    block: @mutable |qpack|::Block,
+    data_out: @mutable [u8]
 ) -> Event
     requires slot < MAX_STREAMS
+    ensures result.kind != EVENT_DATA || (result.aux1 <= data_out.length && result.aux1 <= result.value)
     reaches none
 {
     let is_client: bool8 = conn.streams[slot].is_client;
@@ -598,6 +665,13 @@ machine step_framed_stream(
                             match fr.status in |h3_frame|::Status::Complete {
                                 true -> {
                                     consume_stream(@mutable conn.streams[slot], fr.extent);
+                                    let is_fin: bool8 = conn.streams[slot].fin_seen && conn.streams[slot].buffered == 0;
+                                    match is_fin {
+                                        true -> {
+                                            conn.streams[slot].fin_emitted = true;
+                                        },
+                                        false -> {}
+                                    };
                                     Event {
                                         kind: EVENT_HEADERS,
                                         stream_id: stream_id,
@@ -605,7 +679,7 @@ machine step_framed_stream(
                                         value: qres.required_insert_count,
                                         aux1: qres.base,
                                         aux2: block.count,
-                                        fin: conn.streams[slot].fin_seen && conn.streams[slot].buffered == 0,
+                                        fin: is_fin,
                                         ..
                                     }
                                 },
@@ -638,18 +712,31 @@ machine step_framed_stream(
                     match fr.status {
                         |h3_frame|::Status::Short -> Event { .. },
                         |h3_frame|::Status::Complete -> {
+                            let copied_data: u64 = match fr.kind == |h3_frame|::DATA {
+                                true -> copy_data_payload(@conn.streams[slot].buf[..buffered], fr.prefix, fr.extent, fr.length, data_out),
+                                false -> 0
+                            };
                             consume_stream(@mutable conn.streams[slot], fr.extent);
                             match {
                                 fr.kind == |h3_frame|::SETTINGS -> apply_settings_to_peer_qpack(conn, slot, is_client),
-                                fr.kind == |h3_frame|::DATA ->
+                                fr.kind == |h3_frame|::DATA -> {
+                                    let is_fin: bool8 = conn.streams[slot].fin_seen && conn.streams[slot].buffered == 0;
+                                    match is_fin {
+                                        true -> {
+                                            conn.streams[slot].fin_emitted = true;
+                                        },
+                                        false -> {}
+                                    };
                                     Event {
                                         kind: EVENT_DATA,
                                         stream_id: stream_id,
                                         is_client: is_client,
                                         value: fr.length,
-                                        fin: conn.streams[slot].fin_seen && conn.streams[slot].buffered == 0,
+                                        aux1: copied_data,
+                                        fin: is_fin,
                                         ..
-                                    },
+                                    }
+                                },
                                 fr.kind == |h3_frame|::GOAWAY -> Event {
                                         kind: EVENT_GOAWAY,
                                         stream_id: stream_id,

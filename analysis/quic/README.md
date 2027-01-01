@@ -95,3 +95,13 @@ with the **same** remaining bytes and header passed to `observe`. Call
 a packet based on the tuple alone. Also dispute linked datagrams clipped
 by capture. Check `flight.status` after processing the full input. Only
 `Complete` and `Retry` can be saved by the [capture adapter](../../tools/inspect/guides/quic.md#save-the-first-flight).
+
+## Observe HTTP/3 over decrypted streams
+
+[http3.omg](http3.omg) runs a pure (`reaches none`) RFC 9114 / RFC 9204
+multi-stream HTTP/3 connection observer with Dynamic QPACK over caller-fed
+QUIC `STREAM` frames. Call `ingest_stream` per decrypted `STREAM` frame and
+drain events with `next_event` (metadata only) or `next_event_with_data`
+(which copies `DATA` frame payloads into a caller-supplied slice with a
+machine-checked `aux1 <= data_out.length && aux1 <= value` bound and emits
+`EVENT_STREAM_FIN` when `FIN` arrives on a trailing empty `STREAM` frame).

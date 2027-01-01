@@ -266,3 +266,28 @@ one maximum-sized HTTP/2 frame buffer and stores selected DATA offsets.
 It re-reads the selected payloads only after validating every stream.
 `--object` preserves stored content coding. `--decoded` joins the selected
 DATA bytes in stream order before decoding the complete representation.
+
+## HTTP/3 response objects
+
+Use the optional `inspect_decoded` build with caller-supplied QUIC/TLS 1.3
+secrets (`--keylog FILE` or PCAPNG `--dsb`) to list or export HTTP/3 response
+bodies over decrypted QUIC 1-RTT streams.
+
+```sh
+build/decoded/inspect_decoded capture.pcapng --decode http3 443 --decrypt --dsb --objects
+build/decoded/inspect_decoded capture.pcapng --decode http3 443 --decrypt --dsb --object 1 >build/h3-raw.bin
+build/decoded/inspect_decoded capture.pcapng --decode http3 443 --decrypt --dsb --decoded 2 >build/h3-decoded.bin
+```
+
+`--objects` emits one `http3_object` JSONL row per observed final response
+(`number`, `connection`, `stream`, `status`, `length`, `parts`, `complete`,
+and optional `method`, `content_encoding`, and `content_type`), preserving
+partial evidence (`complete: false`) for unfinished streams. `--object N`
+and `--decoded N` validate the selected response and refuse incomplete streams
+(exit 9), malformed HTTP/3 exchanges (exit 10), out-of-range numbers (exit 11),
+unsupported or conflicting content coding (exit 16), corrupt compressed streams
+(exit 17), missing secrets or AEAD failures (exit 19), and overflow beyond the
+256 KiB / 32-object OS-paged workspace (exit 4) with zero bytes on standard
+output. The pure `inspect` build refuses decryption with exit 15. See
+[tests/differential/http3-decrypt.mk](../../../tests/differential/http3-decrypt.mk)
+for synthetic and live `aioquic` DSB differential checks against TShark.
