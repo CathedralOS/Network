@@ -4,7 +4,7 @@ Pure, formally verified (`omega --check --verify`, `reaches none`) QUIC v1 and Q
 
 ## Layout and caller route
 
-1. [`aes128_gcm.omg`](aes128_gcm.omg) — constant-time, table-free FIPS 197 bitsliced AES-128 (Boyar-Peralta 115-gate S-box), RFC 9001 §5.4.3 AES-128-ECB header-protection masks, and NIST SP 800-38D AES-128-GCM (`seal`, `open`, and `open_preserving` with an erased zero-plaintext-release witness) powered by `{crypto_native}/aead/ghash.omg` and `{network_tls13}/sha256.omg::ct_eq16`.
+1. [`../tls13/aes128_gcm.omg`](../tls13/aes128_gcm.omg) — shared constant-time, table-free FIPS 197 bitsliced AES-128 (Boyar-Peralta 115-gate S-box), RFC 9001 §5.4.3 AES-128-ECB header-protection masks, and NIST SP 800-38D AES-128-GCM (`seal`, `open`, and `open_preserving` with an erased zero-plaintext-release witness) powered by `{crypto_native}/aead/ghash.omg` and `{network_tls13}/sha256.omg::ct_eq16`.
 2. [`crypto_engine.omg`](crypto_engine.omg) — RFC 9001 §5.1/§5.2/§5.4/§6 & RFC 9369 key derivation (`derive_initial_secrets`, `derive_packet_keys`, `derive_next_app_secret`), header-protection masks (AES-128-ECB and ChaCha20), and formally verified `protect_long_packet`, `protect_short_packet`, `unprotect_long_packet` (supporting coalesced UDP datagrams), and `unprotect_short_packet`.
 3. [`session.omg`](session.omg) — `QuicSession` client & server state machine integrating [`stack/quic/transport.omg`](../../stack/quic/transport.omg), `crypto_engine.omg`, `{network_tls13}`, `{network_tls_records}/x509.omg`, and `{crypto_native}/curve25519/ed25519.omg`:
    - Client Initial padded to 1,200 bytes (RFC 9000 §14.1) carrying raw TLS 1.3 `ClientHello` + RFC 9001 §8.2 `quic_transport_parameters (0x0039)` inside `CRYPTO` frames.

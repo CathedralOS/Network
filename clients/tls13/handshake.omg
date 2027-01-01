@@ -1,23 +1,28 @@
 // Pure-Omega RFC 8446 TLS 1.3 Client & Server Handshake + Record State Machine (`reaches none`):
-//   - Cipher suite: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+//   - Cipher suites: TLS_AES_128_GCM_SHA256 (0x1301), TLS_AES_256_GCM_SHA384 (0x1302),
+//     and TLS_CHACHA20_POLY1305_SHA256 (0x1303)
 //   - Key Exchange: RFC 10024 X25519MLKEM768 post-quantum hybrid KEM (0x11ec) and X25519 (0x001d)
 //   - Zero ambient RNG or clock: caller passes explicit 32-byte random, ML-KEM-768 seeds/coins,
 //     32-byte X25519 scalar, and explicit UTC timestamp (seconds)
 //   - Soundness invariants:
 //       * Zero plaintext release before authentication + Finished completion (STATE_ESTABLISHED)
 //       * Zero TLS 1.2/1.1 fallback: refuses RFC 8446 §4.1.3 DOWNGRD sentinels
+//       * Non-bypassable authenticated AEAD cipher-suite gate (0x1301 / 0x1302 / 0x1303)
 //       * Non-bypassable post-quantum key exchange gate when `require_pq` is enabled
 //       * Rejects invalid FIPS 203 §7.2 ML-KEM keys and all-zero X25519 shared secrets (RFC 7748 §6.1)
 //       * Validates leaf X.509 DER SAN DNS identity, Ed25519 CA chain, RFC 5280 UTC validity window,
-//         and RFC 8446 §4.4.3 Ed25519 CertificateVerify
+//         and RFC 8446 §4.4.3 Ed25519 CertificateVerify (32B SHA-256 or 48B SHA-384 transcript hash)
 //       * Supports RFC 8446 §4.6.3 KeyUpdate ratcheting and close_notify alerts
 use sha256.omg as kdf;
+use sha384.omg as kdf384;
 use x25519.omg as dh;
 use record.omg as rec;
 use {crypto_native}/curve25519/ed25519.omg;
 use {network_tls_records}/x509.omg;
 use {omega}/language/core/collections/slice.omg;
 
+public const CIPHER_AES_128_GCM_SHA256: u16 = 0x1301;
+public const CIPHER_AES_256_GCM_SHA384: u16 = 0x1302;
 public const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 public const GROUP_X25519: u16 = 0x001d;
 public const GROUP_X25519_MLKEM768: u16 = 0x11ec;
@@ -73,6 +78,11 @@ public data Connection
     requires self.require_cert == 0u8 || self.cv_verified == 1u8 || self.state < STATE_WAIT_FINISHED || self.state > STATE_ESTABLISHED
     requires self.require_cert == 0u8 || self.has_utc_time == 0u8 || self.time_verified == 1u8 || self.state < STATE_WAIT_CV || self.state > STATE_ESTABLISHED
     requires self.require_pq == 0u8 || self.negotiated_group == GROUP_X25519_MLKEM768 || self.state < STATE_WAIT_EE || self.state > STATE_ESTABLISHED
+    requires self.state < STATE_WAIT_EE
+        || self.state > STATE_ESTABLISHED
+        || self.cipher_suite == CIPHER_AES_128_GCM_SHA256
+        || self.cipher_suite == CIPHER_AES_256_GCM_SHA384
+        || self.cipher_suite == CIPHER_CHACHA20_POLY1305_SHA256
 {
     is_server: u8;
     state: u8;
@@ -81,6 +91,8 @@ public data Connection
     require_pq: u8;
     pq_offered: u8;
     negotiated_group: u16;
+    offered_cipher: u16;
+    cipher_suite: u16;
     sni: [u8; 255];
     sni_len: u64;
     alpn: [u8; 32];
@@ -92,6 +104,7 @@ public data Connection
     local_pubkey: [u8; 32];
     session_id: [u8; 32];
     transcript: |kdf|::Hasher;
+    transcript384: |kdf384|::Hasher;
     early_secret: [u8; 32];
     handshake_secret: [u8; 32];
     master_secret: [u8; 32];
@@ -99,6 +112,13 @@ public data Connection
     server_hs_secret: [u8; 32];
     client_app_secret: [u8; 32];
     server_app_secret: [u8; 32];
+    early_secret384: [u8; 48];
+    handshake_secret384: [u8; 48];
+    master_secret384: [u8; 48];
+    client_hs_secret384: [u8; 48];
+    server_hs_secret384: [u8; 48];
+    client_app_secret384: [u8; 48];
+    server_app_secret384: [u8; 48];
     tx_cipher: |rec|::RecordCipher;
     rx_cipher: |rec|::RecordCipher;
     hs_buf: [u8; 16384];
@@ -220,19 +240,147 @@ machine has_downgrade_sentinel(
         && sh_random[30] == 0x44u8 && (sh_random[31] == 0x01u8 || sh_random[31] == 0x00u8)
 }
 
-// Derive handshake secrets and activate handshake record ciphers from X25519 (32B) or
-// X25519MLKEM768 hybrid (64B) shared secret + transcript hash(CH..SH).
-machine activate_handshake_keys(
+machine is_supported_cipher(
+    cs: u16
+) -> bool8
+    ensures result == (cs == CIPHER_AES_128_GCM_SHA256 || cs == CIPHER_AES_256_GCM_SHA384 || cs == CIPHER_CHACHA20_POLY1305_SHA256)
+    reaches none
+{
+    cs == CIPHER_AES_128_GCM_SHA256 || cs == CIPHER_AES_256_GCM_SHA384 || cs == CIPHER_CHACHA20_POLY1305_SHA256
+}
+
+machine cipher_matches_offer(
+    offered: u16,
+    chosen: u16
+) -> bool8
+    ensures !result || is_supported_cipher(chosen)
+    reaches none
+{
+    is_supported_cipher(chosen) && (offered == 0u16 || offered == chosen)
+}
+
+machine update_transcripts(
     conn: @mutable Connection,
-    shared_secret: @[u8]
+    msg: @[u8]
 )
-    requires shared_secret.length == 32 || shared_secret.length == 64
     ensures conn.state == old(conn.state)
     ensures conn.is_server == old(conn.is_server)
     ensures conn.require_cert == old(conn.require_cert)
     ensures conn.require_pq == old(conn.require_pq)
     ensures conn.pq_offered == old(conn.pq_offered)
     ensures conn.negotiated_group == old(conn.negotiated_group)
+    ensures conn.offered_cipher == old(conn.offered_cipher)
+    ensures conn.cipher_suite == old(conn.cipher_suite)
+    ensures conn.has_trusted_ca == old(conn.has_trusted_ca)
+    ensures conn.cert_verified == old(conn.cert_verified)
+    ensures conn.cv_verified == old(conn.cv_verified)
+    ensures conn.has_utc_time == old(conn.has_utc_time)
+    ensures conn.time_verified == old(conn.time_verified)
+    ensures conn.tx_cipher.active == old(conn.tx_cipher.active)
+    ensures conn.tx_cipher.seq == old(conn.tx_cipher.seq)
+    ensures conn.rx_cipher.active == old(conn.rx_cipher.active)
+    ensures conn.rx_cipher.seq == old(conn.rx_cipher.seq)
+    reaches none
+{
+    |kdf|::hasher_update(@mutable conn.transcript, msg);
+    |kdf384|::hasher_update(@mutable conn.transcript384, msg);
+}
+
+machine init_cipher_for_suite(
+    cs: u16,
+    secret32: @[u8; 32],
+    secret48: @[u8; 48]
+) -> |rec|::RecordCipher
+    ensures result.active == |rec|::CIPHER_ACTIVE && result.seq == 0
+    reaches none
+{
+    transition {
+        cs == CIPHER_AES_128_GCM_SHA256 -> init_aes128(secret32),
+        cs == CIPHER_AES_256_GCM_SHA384 -> init_aes256(secret48),
+        _ -> init_chacha(secret32)
+    }
+
+    machine init_chacha(
+        sec: @[u8; 32]
+    ) -> |rec|::RecordCipher
+        ensures result.active == |rec|::CIPHER_ACTIVE && result.seq == 0
+    {
+        let tk: |kdf|::TrafficKeys = |kdf|::derive_traffic_keys(sec);
+        |rec|::cipher_init(tk)
+    }
+
+    machine init_aes128(
+        sec: @[u8; 32]
+    ) -> |rec|::RecordCipher
+        ensures result.active == |rec|::CIPHER_ACTIVE && result.seq == 0
+    {
+        let tk: |kdf|::TrafficKeys = |kdf|::derive_aes128_traffic_keys(sec);
+        |rec|::cipher_init_aead(|rec|::AEAD_AES_128_GCM, @tk.key, @tk.iv)
+    }
+
+    machine init_aes256(
+        sec: @[u8; 48]
+    ) -> |rec|::RecordCipher
+        ensures result.active == |rec|::CIPHER_ACTIVE && result.seq == 0
+    {
+        let tk: |kdf384|::TrafficKeys = |kdf384|::derive_traffic_keys(sec);
+        |rec|::cipher_init_aead(|rec|::AEAD_AES_256_GCM, @tk.key, @tk.iv)
+    }
+}
+
+machine ratchet_secret_and_cipher(
+    cs: u16,
+    s32: @mutable [u8; 32],
+    s48: @mutable [u8; 48]
+) -> |rec|::RecordCipher
+    ensures result.active == |rec|::CIPHER_ACTIVE && result.seq == 0
+    reaches none
+{
+    transition cs == CIPHER_AES_256_GCM_SHA384 {
+        true -> ratchet384(s48),
+        false -> ratchet256(cs, s32)
+    }
+
+    machine ratchet384(
+        sec: @mutable [u8; 48]
+    ) -> |rec|::RecordCipher
+        ensures result.active == |rec|::CIPHER_ACTIVE && result.seq == 0
+    {
+        let next48: [u8; 48] = |kdf384|::update_traffic_secret(@$sec);
+        $sec = next48;
+        let tk: |kdf384|::TrafficKeys = |kdf384|::derive_traffic_keys(@next48);
+        |rec|::cipher_init_aead(|rec|::AEAD_AES_256_GCM, @tk.key, @tk.iv)
+    }
+
+    machine ratchet256(
+        suite: u16,
+        sec: @mutable [u8; 32]
+    ) -> |rec|::RecordCipher
+        ensures result.active == |rec|::CIPHER_ACTIVE && result.seq == 0
+    {
+        let next32: [u8; 32] = |kdf|::update_traffic_secret(@$sec);
+        $sec = next32;
+        mutable unused48: [u8; 48];
+        init_cipher_for_suite(suite, @next32, @unused48)
+    }
+}
+
+// Derive handshake secrets and activate handshake record ciphers from X25519 (32B) or
+// X25519MLKEM768 hybrid (64B) shared secret + transcript hash(CH..SH) for the negotiated suite.
+machine activate_handshake_keys(
+    conn: @mutable Connection,
+    shared_secret: @[u8]
+)
+    requires shared_secret.length == 32 || shared_secret.length == 64
+    requires is_supported_cipher(conn.cipher_suite)
+    ensures conn.state == old(conn.state)
+    ensures conn.is_server == old(conn.is_server)
+    ensures conn.require_cert == old(conn.require_cert)
+    ensures conn.require_pq == old(conn.require_pq)
+    ensures conn.pq_offered == old(conn.pq_offered)
+    ensures conn.negotiated_group == old(conn.negotiated_group)
+    ensures conn.offered_cipher == old(conn.offered_cipher)
+    ensures conn.cipher_suite == old(conn.cipher_suite)
     ensures conn.has_trusted_ca == old(conn.has_trusted_ca)
     ensures conn.cert_verified == old(conn.cert_verified)
     ensures conn.cv_verified == old(conn.cv_verified)
@@ -242,30 +390,49 @@ machine activate_handshake_keys(
     ensures conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0
     reaches none
 {
-    mutable zeros32: [u8; 32];
-    let early: [u8; 32] = |kdf|::hkdf_extract(@zeros32[..], @zeros32[..]);
-    let empty_hash: [u8; 32] = |kdf|::digest("");
-    let derived_early: [u8; 32] = |kdf|::derive_secret(@early, "derived", @empty_hash);
-    let hs_secret: [u8; 32] = |kdf|::hkdf_extract(@derived_early[..], shared_secret);
-    let ch_sh_hash: [u8; 32] = |kdf|::hasher_digest(@conn.transcript);
-    let c_hs: [u8; 32] = |kdf|::derive_secret(@hs_secret, "c hs traffic", @ch_sh_hash);
-    let s_hs: [u8; 32] = |kdf|::derive_secret(@hs_secret, "s hs traffic", @ch_sh_hash);
-
-    conn.early_secret = early;
-    conn.handshake_secret = hs_secret;
-    conn.client_hs_secret = c_hs;
-    conn.server_hs_secret = s_hs;
-
-    let c_keys: |kdf|::TrafficKeys = |kdf|::derive_traffic_keys(@c_hs);
-    let s_keys: |kdf|::TrafficKeys = |kdf|::derive_traffic_keys(@s_hs);
-    match conn.is_server == 1u8 {
+    match conn.cipher_suite == CIPHER_AES_256_GCM_SHA384 {
         true -> {
-            conn.tx_cipher = |rec|::cipher_init(s_keys);
-            conn.rx_cipher = |rec|::cipher_init(c_keys);
+            mutable zeros48: [u8; 48];
+            let early48: [u8; 48] = |kdf384|::hkdf_extract(@zeros48[..], @zeros48[..]);
+            let empty_hash48: [u8; 48] = |kdf384|::digest("");
+            let derived_early48: [u8; 48] = |kdf384|::derive_secret(@early48, "derived", @empty_hash48);
+            let hs_secret48: [u8; 48] = |kdf384|::hkdf_extract(@derived_early48[..], shared_secret);
+            let ch_sh_hash48: [u8; 48] = |kdf384|::hasher_digest(@conn.transcript384);
+            let c_hs48: [u8; 48] = |kdf384|::derive_secret(@hs_secret48, "c hs traffic", @ch_sh_hash48);
+            let s_hs48: [u8; 48] = |kdf384|::derive_secret(@hs_secret48, "s hs traffic", @ch_sh_hash48);
+
+            conn.early_secret384 = early48;
+            conn.handshake_secret384 = hs_secret48;
+            conn.client_hs_secret384 = c_hs48;
+            conn.server_hs_secret384 = s_hs48;
         },
         false -> {
-            conn.tx_cipher = |rec|::cipher_init(c_keys);
-            conn.rx_cipher = |rec|::cipher_init(s_keys);
+            mutable zeros32: [u8; 32];
+            let early: [u8; 32] = |kdf|::hkdf_extract(@zeros32[..], @zeros32[..]);
+            let empty_hash: [u8; 32] = |kdf|::digest("");
+            let derived_early: [u8; 32] = |kdf|::derive_secret(@early, "derived", @empty_hash);
+            let hs_secret: [u8; 32] = |kdf|::hkdf_extract(@derived_early[..], shared_secret);
+            let ch_sh_hash: [u8; 32] = |kdf|::hasher_digest(@conn.transcript);
+            let c_hs: [u8; 32] = |kdf|::derive_secret(@hs_secret, "c hs traffic", @ch_sh_hash);
+            let s_hs: [u8; 32] = |kdf|::derive_secret(@hs_secret, "s hs traffic", @ch_sh_hash);
+
+            conn.early_secret = early;
+            conn.handshake_secret = hs_secret;
+            conn.client_hs_secret = c_hs;
+            conn.server_hs_secret = s_hs;
+        }
+    };
+
+    let c_cipher: |rec|::RecordCipher = init_cipher_for_suite(conn.cipher_suite, @conn.client_hs_secret, @conn.client_hs_secret384);
+    let s_cipher: |rec|::RecordCipher = init_cipher_for_suite(conn.cipher_suite, @conn.server_hs_secret, @conn.server_hs_secret384);
+    match conn.is_server == 1u8 {
+        true -> {
+            conn.tx_cipher = s_cipher;
+            conn.rx_cipher = c_cipher;
+        },
+        false -> {
+            conn.tx_cipher = c_cipher;
+            conn.rx_cipher = s_cipher;
         }
     };
 }
@@ -280,6 +447,8 @@ machine derive_app_secrets(
     ensures conn.require_pq == old(conn.require_pq)
     ensures conn.pq_offered == old(conn.pq_offered)
     ensures conn.negotiated_group == old(conn.negotiated_group)
+    ensures conn.offered_cipher == old(conn.offered_cipher)
+    ensures conn.cipher_suite == old(conn.cipher_suite)
     ensures conn.has_trusted_ca == old(conn.has_trusted_ca)
     ensures conn.cert_verified == old(conn.cert_verified)
     ensures conn.cv_verified == old(conn.cv_verified)
@@ -291,14 +460,28 @@ machine derive_app_secrets(
     ensures conn.rx_cipher.seq == old(conn.rx_cipher.seq)
     reaches none
 {
-    mutable zeros32: [u8; 32];
-    let empty_hash: [u8; 32] = |kdf|::digest("");
-    let derived_hs: [u8; 32] = |kdf|::derive_secret(@conn.handshake_secret, "derived", @empty_hash);
-    let master: [u8; 32] = |kdf|::hkdf_extract(@derived_hs[..], @zeros32[..]);
-    let sf_hash: [u8; 32] = |kdf|::hasher_digest(@conn.transcript);
-    conn.master_secret = master;
-    conn.client_app_secret = |kdf|::derive_secret(@master, "c ap traffic", @sf_hash);
-    conn.server_app_secret = |kdf|::derive_secret(@master, "s ap traffic", @sf_hash);
+    match conn.cipher_suite == CIPHER_AES_256_GCM_SHA384 {
+        true -> {
+            mutable zeros48: [u8; 48];
+            let empty_hash48: [u8; 48] = |kdf384|::digest("");
+            let derived_hs48: [u8; 48] = |kdf384|::derive_secret(@conn.handshake_secret384, "derived", @empty_hash48);
+            let master48: [u8; 48] = |kdf384|::hkdf_extract(@derived_hs48[..], @zeros48[..]);
+            let sf_hash48: [u8; 48] = |kdf384|::hasher_digest(@conn.transcript384);
+            conn.master_secret384 = master48;
+            conn.client_app_secret384 = |kdf384|::derive_secret(@master48, "c ap traffic", @sf_hash48);
+            conn.server_app_secret384 = |kdf384|::derive_secret(@master48, "s ap traffic", @sf_hash48);
+        },
+        false -> {
+            mutable zeros32: [u8; 32];
+            let empty_hash: [u8; 32] = |kdf|::digest("");
+            let derived_hs: [u8; 32] = |kdf|::derive_secret(@conn.handshake_secret, "derived", @empty_hash);
+            let master: [u8; 32] = |kdf|::hkdf_extract(@derived_hs[..], @zeros32[..]);
+            let sf_hash: [u8; 32] = |kdf|::hasher_digest(@conn.transcript);
+            conn.master_secret = master;
+            conn.client_app_secret = |kdf|::derive_secret(@master, "c ap traffic", @sf_hash);
+            conn.server_app_secret = |kdf|::derive_secret(@master, "s ap traffic", @sf_hash);
+        }
+    };
 }
 
 machine compute_finished_mac(
@@ -312,7 +495,18 @@ machine compute_finished_mac(
     |kdf|::hmac_sha256(@fin_key[..], @transcript_hash[..])
 }
 
-// Build exact 130-byte RFC 8446 §4.4.3 server CertificateVerify signing input:
+machine compute_finished_mac384(
+    base_secret: @[u8; 48],
+    transcript_hash: @[u8; 48]
+) -> [u8; 48]
+    reaches none
+{
+    mutable fin_key: [u8; 48];
+    _ = |kdf384|::hkdf_expand_label(base_secret, "finished", "", @mutable fin_key[..]);
+    |kdf384|::hmac_sha384(@fin_key[..], @transcript_hash[..])
+}
+
+// Build exact 130-byte RFC 8446 §4.4.3 server CertificateVerify signing input (SHA-256 suites):
 //   64 * 0x20 || "TLS 1.3, server CertificateVerify\x00" (34 bytes) || transcript_hash (32 bytes)
 machine build_cv_signing_input(
     transcript_hash: @[u8; 32]
@@ -343,6 +537,41 @@ machine build_cv_signing_input(
         transition idx >= 64 {
             true -> {},
             false -> fill_spaces(buf, idx + 1)
+        }
+    }
+}
+
+// Build exact 146-byte RFC 8446 §4.4.3 server CertificateVerify signing input (SHA-384 suite):
+//   64 * 0x20 || "TLS 1.3, server CertificateVerify\x00" (34 bytes) || transcript_hash (48 bytes)
+machine build_cv_signing_input384(
+    transcript_hash: @[u8; 48]
+) -> [u8; 146]
+    reaches none
+{
+    mutable out: [u8; 146];
+    fill_spaces384(@mutable out, 0);
+    let ctx: @[u8] = "TLS 1.3, server CertificateVerify";
+    _ = |slice|::copy_range::<u8>(ctx, @mutable out[..], 0, 64, 33);
+    out[97] = 0u8;
+    _ = |slice|::copy_range::<u8>(@transcript_hash[..], @mutable out[..], 0, 98, 48);
+    out
+
+    machine fill_spaces384(
+        buf: @mutable [u8; 146],
+        idx: u64
+    )
+        requires idx <= 64
+        terminates by 64 - idx
+    {
+        match idx < 64 {
+            true -> {
+                buf[idx] = 0x20u8;
+            },
+            false -> {}
+        };
+        transition idx >= 64 {
+            true -> {},
+            false -> fill_spaces384(buf, idx + 1)
         }
     }
 }
@@ -439,6 +668,7 @@ public machine client_set_utc_time(
 }
 
 // Initialize a classical X25519 TLS 1.3 Client connection and serialize the RFC 8446 ClientHello record into `out`.
+// Offers all three RFC 8446 AEAD cipher suites (ChaCha20-Poly1305-SHA256, AES-256-GCM-SHA384, AES-128-GCM-SHA256).
 public machine client_begin(
     conn: @mutable Connection,
     random: @[u8; 32],
@@ -458,6 +688,32 @@ public machine client_begin(
     ensures !(result > 0) || (conn.state == STATE_WAIT_SH)
     reaches none
 {
+    client_begin_with_cipher(conn, random, eph_scalar, sni, alpn, require_cert, 0u16, out)
+}
+
+// Initialize a classical X25519 TLS 1.3 Client connection with an explicit cipher preference:
+//   - `preferred_cipher == 0`: offer all three RFC 8446 suites `[0x1303, 0x1302, 0x1301]`
+//   - `preferred_cipher in {0x1301, 0x1302, 0x1303}`: offer ONLY that suite (and refuse any other in ServerHello)
+public machine client_begin_with_cipher(
+    conn: @mutable Connection,
+    random: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    sni: @[u8],
+    alpn: @[u8],
+    require_cert: bool8,
+    preferred_cipher: u16,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    ensures (conn.require_cert == 1u8) == require_cert
+    ensures conn.require_pq == 0u8 && conn.pq_offered == 0u8 && conn.negotiated_group == 0u16
+    ensures conn.is_server == 0u8 && conn.has_trusted_ca == 0u8 && conn.cert_verified == 0u8 && conn.cv_verified == 0u8
+    ensures conn.has_utc_time == 0u8 && conn.time_verified == 0u8
+    ensures conn.tx_cipher.active == |rec|::CIPHER_INACTIVE && conn.rx_cipher.active == |rec|::CIPHER_INACTIVE
+    ensures !(result == 0) || (conn.state == STATE_FAILED)
+    ensures !(result > 0) || (conn.state == STATE_WAIT_SH)
+    reaches none
+{
     mutable fresh: Connection;
     fresh.is_server = 0u8;
     fresh.state = STATE_INIT;
@@ -465,18 +721,24 @@ public machine client_begin(
         true -> 1u8,
         false -> 0u8
     };
+    fresh.offered_cipher = preferred_cipher;
     fresh.local_random = $random;
     fresh.local_scalar = $eph_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
     fresh.session_id = $random;
     fresh.transcript = |kdf|::hasher_init();
+    fresh.transcript384 = |kdf384|::hasher_init();
     $conn = fresh;
 
-    let ok_args: bool8 = sni.length <= 253 && alpn.length <= 32 && out.length >= 512;
+    let cipher_ok: bool8 = preferred_cipher == 0u16 || is_supported_cipher(preferred_cipher);
+    let ok_args: bool8 = cipher_ok && sni.length <= 253 && alpn.length <= 32 && out.length >= 512;
     let written: u64 = match !ok_args {
         true -> {
             conn.state = STATE_FAILED;
-            conn.error = ERR_LIMIT;
+            conn.error = match !cipher_ok {
+                true -> ERR_PROTOCOL,
+                false -> ERR_LIMIT
+            };
             0
         },
         false -> {
@@ -494,7 +756,7 @@ public machine client_begin(
                 },
                 false -> {}
             };
-            build_client_hello(conn, sni, alpn, out)
+            build_client_hello(conn, sni, alpn, preferred_cipher, out)
         }
     };
     written
@@ -503,9 +765,10 @@ public machine client_begin(
         c: @mutable Connection,
         host: @[u8],
         proto: @[u8],
+        pref_cs: u16,
         dst: @mutable [u8]
     ) -> u64
-        requires host.length <= 253 && proto.length <= 32 && dst.length >= 512
+        requires host.length <= 253 && proto.length <= 32 && dst.length >= 512 && (pref_cs == 0u16 || is_supported_cipher(pref_cs))
         ensures result > 0 && result <= dst.length
         ensures c.state == STATE_WAIT_SH
         ensures c.is_server == old(c.is_server)
@@ -521,7 +784,7 @@ public machine client_begin(
         ensures c.tx_cipher.active == old(c.tx_cipher.active)
         ensures c.rx_cipher.active == old(c.rx_cipher.active)
     {
-        // Build extensions into a temporary buffer with immutable SSA offsets (max 366 <= 384).
+        // Build extensions into a temporary buffer with immutable SSA offsets (max 372 <= 384).
         mutable ext: [u8; 384];
 
         // 1. server_name (0x0000) if host is nonempty (max 9 + 253 = 262)
@@ -574,7 +837,7 @@ public machine client_begin(
             false -> ep4
         };
 
-        // 6. key_share (0x0033): X25519 public key (42 bytes total) -> ep6 <= 372 <= 384
+        // 6. key_share (0x0033): X25519 public key (42 bytes total) -> ep <= 372 <= 384
         put_u16(@mutable ext[..], ep5, 0x0033u16);
         put_u16(@mutable ext[..], ep5 + 2, 38u16);
         put_u16(@mutable ext[..], ep5 + 4, 36u16);
@@ -583,9 +846,13 @@ public machine client_begin(
         _ = |slice|::copy_range::<u8>(@c.local_pubkey[..], @mutable ext[..], 0, ep5 + 10, 32);
         let ep: u64 = ep5 + 42;
 
+        let cs_bytes: u64 = match pref_cs == 0u16 {
+            true -> 6,
+            false -> 2
+        };
         // Assemble ClientHello handshake message at dst[5..]:
-        //   4(hs hdr) + 2(ver) + 32(rand) + 1(sid_len) + 32(sid) + 2(cs_len) + 2(cs) + 2(comp) + 2(ext_len) + ep
-        let ch_body_len: u64 = 75 + ep;
+        //   4(hs hdr) + 2(ver) + 32(rand) + 1(sid_len) + 32(sid) + 2(cs_len) + cs_bytes + 2(comp) + 2(ext_len) + ep
+        let ch_body_len: u64 = 73 + cs_bytes + ep;
         let hs_len: u64 = 4 + ch_body_len;
         let total: u64 = 5 + hs_len;
         // TLSPlaintext header (legacy version 0x0301 per RFC 8446 §5.1)
@@ -603,14 +870,24 @@ public machine client_begin(
         _ = |slice|::copy_range::<u8>(@c.local_random[..], dst, 0, 11, 32);
         dst[43] = 32u8; // legacy_session_id length
         _ = |slice|::copy_range::<u8>(@c.session_id[..], dst, 0, 44, 32);
-        put_u16(dst, 76, 2u16); // cipher_suites length
-        put_u16(dst, 78, CIPHER_CHACHA20_POLY1305_SHA256);
-        dst[80] = 1u8; // compression methods length
-        dst[81] = 0u8; // null compression
-        put_u16(dst, 82, ep as u16);
-        _ = |slice|::copy_range::<u8>(@ext[0..ep], dst, 0, 84, ep);
+        put_u16(dst, 76, cs_bytes as u16);
+        match pref_cs == 0u16 {
+            true -> {
+                put_u16(dst, 78, CIPHER_CHACHA20_POLY1305_SHA256);
+                put_u16(dst, 80, CIPHER_AES_256_GCM_SHA384);
+                put_u16(dst, 82, CIPHER_AES_128_GCM_SHA256);
+            },
+            false -> {
+                put_u16(dst, 78, pref_cs);
+            }
+        };
+        let after_cs: u64 = 78 + cs_bytes;
+        dst[after_cs] = 1u8; // compression methods length
+        dst[after_cs + 1] = 0u8; // null compression
+        put_u16(dst, after_cs + 2, ep as u16);
+        _ = |slice|::copy_range::<u8>(@ext[0..ep], dst, 0, after_cs + 4, ep);
 
-        |kdf|::hasher_update(@mutable c.transcript, @dst[5..total]);
+        update_transcripts(c, @dst[5..total]);
         c.state = STATE_WAIT_SH;
         total
     }
@@ -653,10 +930,12 @@ public machine client_begin_with_pq_share(
         true -> 1u8,
         false -> 0u8
     };
+    fresh.offered_cipher = 0u16;
     fresh.local_random = $random;
     fresh.local_scalar = $x25519_scalar;
     fresh.session_id = $random;
     fresh.transcript = |kdf|::hasher_init();
+    fresh.transcript384 = |kdf384|::hasher_init();
     $conn = fresh;
 
     let ok_args: bool8 = sni.length <= 253 && alpn.length <= 32 && out.length >= 2048;
@@ -801,7 +1080,7 @@ public machine client_begin_with_pq_share(
             }
         };
 
-        let ch_body_len: u64 = 75 + ep;
+        let ch_body_len: u64 = 79 + ep;
         let hs_len: u64 = 4 + ch_body_len;
         let total: u64 = 5 + hs_len;
         dst[0] = |rec|::RECORD_HANDSHAKE;
@@ -816,14 +1095,16 @@ public machine client_begin_with_pq_share(
         _ = |slice|::copy_range::<u8>(@c.local_random[..], dst, 0, 11, 32);
         dst[43] = 32u8;
         _ = |slice|::copy_range::<u8>(@c.session_id[..], dst, 0, 44, 32);
-        put_u16(dst, 76, 2u16);
+        put_u16(dst, 76, 6u16);
         put_u16(dst, 78, CIPHER_CHACHA20_POLY1305_SHA256);
-        dst[80] = 1u8;
-        dst[81] = 0u8;
-        put_u16(dst, 82, ep as u16);
-        _ = |slice|::copy_range::<u8>(@ext[0..ep], dst, 0, 84, ep);
+        put_u16(dst, 80, CIPHER_AES_256_GCM_SHA384);
+        put_u16(dst, 82, CIPHER_AES_128_GCM_SHA256);
+        dst[84] = 1u8;
+        dst[85] = 0u8;
+        put_u16(dst, 86, ep as u16);
+        _ = |slice|::copy_range::<u8>(@ext[0..ep], dst, 0, 88, ep);
 
-        |kdf|::hasher_update(@mutable c.transcript, @dst[5..total]);
+        update_transcripts(c, @dst[5..total]);
         c.state = STATE_WAIT_SH;
         total
     }
@@ -1021,11 +1302,12 @@ public machine client_inspect_server_hello_pq(
     let have_rec: bool8 = have5 && rec_len <= |rec|::MAX_CIPHERTEXT && total <= wire_bytes.length && total >= 49;
     transition have_rec {
         false -> 0,
-        true -> inspect_body(@wire_bytes[5..total], total, pq_server_share_out)
+        true -> inspect_body(@wire_bytes[5..total], conn.offered_cipher, total, pq_server_share_out)
     }
 
     machine inspect_body(
         hs: @[u8],
+        offered_cs: u16,
         tot: u64,
         dst_share: @mutable [u8; 1120]
     ) -> u64
@@ -1059,7 +1341,7 @@ public machine client_inspect_server_hello_pq(
             false -> 0
         };
         let ext_start: u64 = after_sid + 5;
-        let ext_ok: bool8 = post_ok && cs == CIPHER_CHACHA20_POLY1305_SHA256 && comp == 0u8 && ext_start <= hs.length && ext_len == hs.length - ext_start;
+        let ext_ok: bool8 = post_ok && cipher_matches_offer(offered_cs, cs) && comp == 0u8 && ext_start <= hs.length && ext_len == hs.length - ext_start;
         mutable scan: ServerHelloExtScan;
         match ext_ok {
             true -> scan_server_hello_exts(hs, ext_start, hs.length, @mutable scan, 32),
@@ -1097,11 +1379,29 @@ public machine client_commit_server_hello_pq(
 {
     mutable unused_share: [u8; 1120];
     let tot: u64 = client_inspect_server_hello_pq(@$conn, wire_bytes, @mutable unused_share);
-    let can_commit: bool8 = conn.state == STATE_WAIT_SH && conn.pq_offered == 1u8 && tot >= 49 && tot <= wire_bytes.length;
+    let can_read_cs: bool8 = conn.state == STATE_WAIT_SH && conn.pq_offered == 1u8 && tot >= 49 && tot <= wire_bytes.length;
+    let chosen_cs: u16 = match can_read_cs {
+        true -> extract_sh_cipher(@wire_bytes[5..tot]),
+        false -> 0u16
+    };
+    let can_commit: bool8 = can_read_cs && cipher_matches_offer(conn.offered_cipher, chosen_cs);
     transition {
         !can_commit -> fail_commit(conn, ERR_PROTOCOL, 0),
         err_code != ERR_NONE -> fail_commit(conn, err_code, tot),
-        _ -> apply_commit(conn, @wire_bytes[5..tot], shared64, tot)
+        _ -> apply_commit(conn, @wire_bytes[5..tot], chosen_cs, shared64, tot)
+    }
+
+    machine extract_sh_cipher(
+        hs: @[u8]
+    ) -> u16
+        requires hs.length >= 44
+    {
+        let sid_l: u64 = hs[38] as u64;
+        let cs_off: u64 = 39 + sid_l;
+        transition sid_l <= 32 && hs.length >= cs_off + 2 {
+            true -> get_u16(hs, cs_off),
+            false -> 0u16
+        }
     }
 
     machine fail_commit(
@@ -1122,17 +1422,19 @@ public machine client_commit_server_hello_pq(
     machine apply_commit(
         c: @mutable Connection,
         hs_msg: @[u8],
+        chosen_cs: u16,
         ss64: @[u8; 64],
         tot_len: u64
     ) -> StepEvent
-        requires c.state == STATE_WAIT_SH && c.pq_offered == 1u8
+        requires c.state == STATE_WAIT_SH && c.pq_offered == 1u8 && is_supported_cipher(chosen_cs)
         ensures result.consumed == tot_len && result.app_data_len == 0 && result.flight_len == 0
         ensures result.kind == EV_HANDSHAKE_PROGRESS && c.state == STATE_WAIT_EE && c.negotiated_group == GROUP_X25519_MLKEM768
         ensures c.require_cert == old(c.require_cert) && c.require_pq == old(c.require_pq)
         ensures c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0
     {
         c.pq_offered = 0u8;
-        |kdf|::hasher_update(@mutable c.transcript, hs_msg);
+        c.cipher_suite = chosen_cs;
+        update_transcripts(c, hs_msg);
         c.negotiated_group = GROUP_X25519_MLKEM768;
         activate_handshake_keys(c, @ss64[..]);
         c.state = STATE_WAIT_EE;
@@ -1246,20 +1548,21 @@ public machine client_step(
             false -> 0
         };
         let ext_start: u64 = after_sid + 5;
-        let ext_ok: bool8 = post_ok && cs == CIPHER_CHACHA20_POLY1305_SHA256 && comp == 0u8 && ext_start <= hs.length && ext_len == hs.length - ext_start;
+        let cs_ok: bool8 = cipher_matches_offer(c.offered_cipher, cs);
+        let ext_ok: bool8 = post_ok && cs_ok && comp == 0u8 && ext_start <= hs.length && ext_len == hs.length - ext_start;
 
         mutable scan: ServerHelloExtScan;
         match ext_ok {
             true -> scan_server_hello_exts(hs, ext_start, hs.length, @mutable scan, 32),
             false -> {}
         };
-        let pq_downgraded: bool8 = !downgrade && scan.ok && scan.has_tls13 && !scan.has_pq && scan.has_x25519 && c.require_pq == 1u8;
-        let use_x25519: bool8 = !downgrade && scan.ok && scan.has_tls13 && !scan.has_pq && scan.has_x25519 && c.require_pq == 0u8;
+        let pq_downgraded: bool8 = !downgrade && ext_ok && scan.ok && scan.has_tls13 && !scan.has_pq && scan.has_x25519 && c.require_pq == 1u8;
+        let use_x25519: bool8 = !downgrade && ext_ok && scan.ok && scan.has_tls13 && !scan.has_pq && scan.has_x25519 && c.require_pq == 0u8;
 
         transition {
             downgrade -> fail_sh(c, ERR_DOWNGRADE, tot),
             pq_downgraded -> fail_sh(c, ERR_PQ_DOWNGRADE, tot),
-            use_x25519 -> complete_sh_x25519(c, hs, @scan.peer_pub, tot),
+            use_x25519 -> complete_sh_x25519(c, hs, cs, @scan.peer_pub, tot),
             _ -> fail_sh(c, ERR_PROTOCOL, tot)
         }
 
@@ -1288,10 +1591,11 @@ public machine client_step(
         machine complete_sh_x25519(
             conn: @mutable Connection,
             hs_msg: @[u8],
+            chosen_cs: u16,
             peer_pub: @[u8; 32],
             total_len: u64
         ) -> StepEvent
-            requires conn.state == STATE_WAIT_SH && conn.require_pq == 0u8
+            requires conn.state == STATE_WAIT_SH && conn.require_pq == 0u8 && is_supported_cipher(chosen_cs)
             ensures result.consumed <= total_len && result.app_data_len == 0 && result.flight_len == 0
             ensures result.kind != EV_APP_DATA
             ensures conn.require_cert == old(conn.require_cert)
@@ -1320,7 +1624,8 @@ public machine client_step(
                     }
                 },
                 false -> {
-                    |kdf|::hasher_update(@mutable conn.transcript, hs_msg);
+                    conn.cipher_suite = chosen_cs;
+                    update_transcripts(conn, hs_msg);
                     conn.negotiated_group = GROUP_X25519;
                     activate_handshake_keys(conn, @shared[..]);
                     conn.state = STATE_WAIT_EE;
@@ -1673,7 +1978,7 @@ public machine client_step(
     {
         let ev: StepEvent = match {
             mtype == HS_ENCRYPTED_EXTENSIONS && c.state == STATE_WAIT_EE -> {
-                |kdf|::hasher_update(@mutable c.transcript, msg);
+                update_transcripts(c, msg);
                 c.state = match c.require_cert != 0u8 {
                     true -> STATE_WAIT_CERT,
                     false -> STATE_WAIT_FINISHED
@@ -1681,7 +1986,7 @@ public machine client_step(
                 StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
             },
             mtype == HS_CERTIFICATE && c.state == STATE_WAIT_CERT -> {
-                |kdf|::hasher_update(@mutable c.transcript, msg);
+                update_transcripts(c, msg);
                 let cert_err: u8 = verify_cert_chain_and_extract(c, msg);
                 match cert_err != ERR_NONE {
                     true -> {
@@ -1709,7 +2014,7 @@ public machine client_step(
                         StepEvent { kind: EV_ERROR, error: ERR_BAD_CERT_VERIFY, consumed: tot, .. }
                     },
                     false -> {
-                        |kdf|::hasher_update(@mutable c.transcript, msg);
+                        update_transcripts(c, msg);
                         c.cv_verified = 1u8;
                         c.state = STATE_WAIT_FINISHED;
                         StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
@@ -1720,9 +2025,7 @@ public machine client_step(
             mtype == HS_NEW_SESSION_TICKET && c.state == STATE_ESTABLISHED -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. },
             mtype == HS_KEY_UPDATE && c.state == STATE_ESTABLISHED -> {
                 // Ratchet server->client receive key per RFC 8446 §4.6.3!
-                let next_s: [u8; 32] = |kdf|::update_traffic_secret(@c.server_app_secret);
-                c.server_app_secret = next_s;
-                c.rx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@next_s));
+                c.rx_cipher = ratchet_secret_and_cipher(c.cipher_suite, @mutable c.server_app_secret, @mutable c.server_app_secret384);
                 StepEvent { kind: EV_KEY_UPDATED, consumed: tot, .. }
             },
             _ -> {
@@ -1915,7 +2218,7 @@ public machine client_step(
         }
     }
 
-    // Verify RFC 8446 §4.4.3 server CertificateVerify Ed25519 signature over current transcript hash.
+    // Verify RFC 8446 §4.4.3 server CertificateVerify Ed25519 signature over current transcript hash (32B SHA-256 or 48B SHA-384).
     machine verify_cert_verify_msg(
         c: @Connection,
         msg: @[u8]
@@ -1923,9 +2226,10 @@ public machine client_step(
         requires msg.length >= 4
     {
         let fmt_ok: bool8 = c.has_peer_ed25519 == 1u8 && msg.length == 72 && get_u16(msg, 4) == SIG_SCHEME_ED25519 && get_u16(msg, 6) == 64u16;
-        transition fmt_ok {
-            false -> false,
-            true -> run_cv_verify(@c.peer_ed25519_key, @c.transcript, @msg[8..72])
+        transition {
+            !fmt_ok -> false,
+            c.cipher_suite == CIPHER_AES_256_GCM_SHA384 -> run_cv_verify384(@c.peer_ed25519_key, @c.transcript384, @msg[8..72]),
+            _ -> run_cv_verify(@c.peer_ed25519_key, @c.transcript, @msg[8..72])
         }
 
         machine run_cv_verify(
@@ -1937,6 +2241,22 @@ public machine client_step(
         {
             let th_cv: [u8; 32] = |kdf|::hasher_digest(tr);
             let signing_input: [u8; 130] = build_cv_signing_input(@th_cv);
+            mutable sig_arr: [u8; 64];
+            _ = |slice|::copy_range::<u8>(sig_slice, @mutable sig_arr[..], 0, 0, 64);
+            let pk: |ed25519|::PublicKey = |ed25519|::PublicKey { bytes: $peer_pub };
+            let sig: |ed25519|::Signature = |ed25519|::Signature { bytes: sig_arr };
+            |ed25519|::verify(@pk, @signing_input[..], @sig)
+        }
+
+        machine run_cv_verify384(
+            peer_pub: @[u8; 32],
+            tr: @|kdf384|::Hasher,
+            sig_slice: @[u8]
+        ) -> bool8
+            requires sig_slice.length == 64
+        {
+            let th_cv: [u8; 48] = |kdf384|::hasher_digest(tr);
+            let signing_input: [u8; 146] = build_cv_signing_input384(@th_cv);
             mutable sig_arr: [u8; 64];
             _ = |slice|::copy_range::<u8>(sig_slice, @mutable sig_arr[..], 0, 0, 64);
             let pk: |ed25519|::PublicKey = |ed25519|::PublicKey { bytes: $peer_pub };
@@ -1966,9 +2286,19 @@ public machine client_step(
             || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
         ensures !(result.kind != EV_ESTABLISHED) || ((result.kind == EV_ERROR && c.state == STATE_FAILED))
     {
-        let th_before: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
-        let expected_sf: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_before);
-        let mac_ok: bool8 = msg.length == 36 && |kdf|::ct_eq32(@expected_sf[..], @msg[4..36]);
+        let is_384: bool8 = c.cipher_suite == CIPHER_AES_256_GCM_SHA384;
+        let mac_ok: bool8 = match is_384 {
+            true -> {
+                let th_before48: [u8; 48] = |kdf384|::hasher_digest(@c.transcript384);
+                let expected_sf48: [u8; 48] = compute_finished_mac384(@c.server_hs_secret384, @th_before48);
+                msg.length == 52 && |kdf384|::ct_eq48(@expected_sf48[..], @msg[4..52])
+            },
+            false -> {
+                let th_before: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+                let expected_sf: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_before);
+                msg.length == 36 && |kdf|::ct_eq32(@expected_sf[..], @msg[4..36])
+            }
+        };
         let ev: StepEvent = match !mac_ok {
             true -> {
                 c.state = STATE_FAILED;
@@ -1977,18 +2307,30 @@ public machine client_step(
             },
             false -> {
                 // Hash Server Finished into transcript, derive app secrets, then emit encrypted Client Finished!
-                |kdf|::hasher_update(@mutable c.transcript, msg);
+                update_transcripts(c, msg);
                 derive_app_secrets(c);
-                let th_after: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
-                let cf_mac: [u8; 32] = compute_finished_mac(@c.client_hs_secret, @th_after);
-                mutable cf_msg: [u8; 36];
+                mutable cf_msg: [u8; 52];
                 cf_msg[0] = HS_FINISHED;
                 cf_msg[1] = 0u8;
                 cf_msg[2] = 0u8;
-                cf_msg[3] = 32u8;
-                _ = |slice|::copy_range::<u8>(@cf_mac[..], @mutable cf_msg[..], 0, 4, 32);
+                let cf_len: u64 = match is_384 {
+                    true -> {
+                        let th_after48: [u8; 48] = |kdf384|::hasher_digest(@c.transcript384);
+                        let cf_mac48: [u8; 48] = compute_finished_mac384(@c.client_hs_secret384, @th_after48);
+                        cf_msg[3] = 48u8;
+                        _ = |slice|::copy_range::<u8>(@cf_mac48[..], @mutable cf_msg[..], 0, 4, 48);
+                        52
+                    },
+                    false -> {
+                        let th_after: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+                        let cf_mac: [u8; 32] = compute_finished_mac(@c.client_hs_secret, @th_after);
+                        cf_msg[3] = 32u8;
+                        _ = |slice|::copy_range::<u8>(@cf_mac[..], @mutable cf_msg[..], 0, 4, 32);
+                        36
+                    }
+                };
 
-                let fl_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @cf_msg[..], fl_dst);
+                let fl_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @cf_msg[0..cf_len], fl_dst);
                 match fl_len == 0 {
                     true -> {
                         c.state = STATE_FAILED;
@@ -1997,8 +2339,8 @@ public machine client_step(
                     },
                     false -> {
                         // Switch both tx & rx ciphers to application traffic keys!
-                        c.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.client_app_secret));
-                        c.rx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.server_app_secret));
+                        c.tx_cipher = init_cipher_for_suite(c.cipher_suite, @c.client_app_secret, @c.client_app_secret384);
+                        c.rx_cipher = init_cipher_for_suite(c.cipher_suite, @c.server_app_secret, @c.server_app_secret384);
                         c.state = STATE_ESTABLISHED;
                         StepEvent { kind: EV_ESTABLISHED, consumed: tot, flight_len: fl_len, .. }
                     }
@@ -2219,6 +2561,30 @@ public machine server_inspect_client_hello_pq(
     }
 }
 
+machine select_client_cipher(
+    bytes: @[u8],
+    pos: u64,
+    end: u64,
+    fuel: u64
+) -> u16
+    requires pos <= end && end <= bytes.length
+    ensures result == 0u16 || is_supported_cipher(result)
+    terminates by fuel
+    reaches none
+{
+    let have2: bool8 = end - pos >= 2;
+    let candidate: u16 = match have2 {
+        true -> get_u16(bytes, pos),
+        false -> 0u16
+    };
+    let hit: bool8 = have2 && is_supported_cipher(candidate);
+    transition {
+        hit -> candidate,
+        !have2 || fuel == 0 -> 0u16,
+        _ -> select_client_cipher(bytes, pos + 2, end, fuel - 1)
+    }
+}
+
 // Parse ClientHello, emit ServerHello (X25519 or X25519MLKEM768) into `dst[0..result]`, and activate handshake keys.
 machine server_accept_ch_core(
     c: @mutable Connection,
@@ -2236,6 +2602,7 @@ machine server_accept_ch_core(
     ensures c.is_server == 1u8 && c.require_cert == 0u8 && c.require_pq == 0u8
     ensures !(result == 0) || (c.state == STATE_FAILED)
     ensures !(result > 0) || !require_pq || c.negotiated_group == GROUP_X25519_MLKEM768
+    ensures !(result > 0) || is_supported_cipher(c.cipher_suite)
     ensures !(result > 0)
         || (c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0)
     reaches none
@@ -2247,14 +2614,20 @@ machine server_accept_ch_core(
         true -> get_u16(hs, cs_off) as u64,
         false -> 0
     };
-    let comp_off: u64 = cs_off + 2 + cs_len;
-    let ok2: bool8 = ok1 && comp_off < hs.length;
+    let cs_start: u64 = cs_off + 2;
+    let comp_off: u64 = cs_start + cs_len;
+    let ok2: bool8 = ok1 && cs_len >= 2 && (cs_len & 1) == 0 && comp_off < hs.length;
+    let chosen_cs: u16 = match ok2 {
+        true -> select_client_cipher(hs, cs_start, comp_off, 64),
+        false -> 0u16
+    };
+    let cs_ok: bool8 = ok2 && is_supported_cipher(chosen_cs);
     let comp_len: u64 = match ok2 {
         true -> hs[comp_off] as u64,
         false -> 0
     };
     let ext_len_off: u64 = comp_off + 1 + comp_len;
-    let ok3: bool8 = ok2 && ext_len_off <= hs.length && hs.length - ext_len_off >= 2;
+    let ok3: bool8 = cs_ok && ext_len_off <= hs.length && hs.length - ext_len_off >= 2;
     let ext_len: u64 = match ok3 {
         true -> get_u16(hs, ext_len_off) as u64,
         false -> 0
@@ -2273,9 +2646,9 @@ machine server_accept_ch_core(
 
     transition {
         pq_err != ERR_NONE -> fail_srv_ch(c, pq_err),
-        use_pq -> emit_sh_pq(c, hs, sid_len, pq_server_share, pq_shared64, dst),
+        use_pq -> emit_sh_pq(c, hs, sid_len, chosen_cs, pq_server_share, pq_shared64, dst),
         pq_missing -> fail_srv_ch(c, ERR_PQ_DOWNGRADE),
-        use_x25519 -> emit_sh_x25519(c, hs, sid_len, @scan.peer_pub, dst),
+        use_x25519 -> emit_sh_x25519(c, hs, sid_len, chosen_cs, @scan.peer_pub, dst),
         _ -> fail_srv_ch(c, ERR_PROTOCOL)
     }
 
@@ -2295,20 +2668,27 @@ machine server_accept_ch_core(
         conn: @mutable Connection,
         hs_msg: @[u8],
         sid_l: u64,
+        chosen_cs: u16,
         srv_share: @[u8; 1120],
         ss64: @[u8; 64],
         out: @mutable [u8]
     ) -> u64
-        requires hs_msg.length >= 46 && sid_l <= 32 && out.length >= 1280 && conn.is_server == 1u8 && conn.require_cert == 0u8 && conn.require_pq == 0u8
+        requires hs_msg.length >= 46
+            && sid_l <= 32
+            && is_supported_cipher(chosen_cs)
+            && out.length >= 1280
+            && conn.is_server == 1u8
+            && conn.require_cert == 0u8
+            && conn.require_pq == 0u8
         ensures result <= out.length && result <= 1215
         ensures conn.is_server == 1u8 && conn.require_cert == 0u8 && conn.require_pq == 0u8
-        ensures result > 0 && conn.negotiated_group == GROUP_X25519_MLKEM768
+        ensures result > 0 && conn.negotiated_group == GROUP_X25519_MLKEM768 && is_supported_cipher(conn.cipher_suite)
         ensures conn.tx_cipher.active == |rec|::CIPHER_ACTIVE
             && conn.tx_cipher.seq == 0
             && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE
             && conn.rx_cipher.seq == 0
     {
-        |kdf|::hasher_update(@mutable conn.transcript, hs_msg);
+        update_transcripts(conn, hs_msg);
         let use_sid32: bool8 = sid_l == 32;
         let sh_sid_len: u64 = match use_sid32 {
             true -> 32,
@@ -2335,7 +2715,7 @@ machine server_accept_ch_core(
             false -> {}
         };
         let p: u64 = 44 + sh_sid_len;
-        put_u16(out, p, CIPHER_CHACHA20_POLY1305_SHA256);
+        put_u16(out, p, chosen_cs);
         out[p + 2] = 0u8;
         put_u16(out, p + 3, 1134u16);
         put_u16(out, p + 5, 0x002bu16);
@@ -2347,7 +2727,8 @@ machine server_accept_ch_core(
         put_u16(out, p + 17, 1120u16);
         _ = |slice|::copy_range::<u8>(@srv_share[..], out, 0, p + 19, 1120);
 
-        |kdf|::hasher_update(@mutable conn.transcript, @out[5..sh_rec_len]);
+        conn.cipher_suite = chosen_cs;
+        update_transcripts(conn, @out[5..sh_rec_len]);
         conn.negotiated_group = GROUP_X25519_MLKEM768;
         activate_handshake_keys(conn, @ss64[..]);
         sh_rec_len
@@ -2357,15 +2738,22 @@ machine server_accept_ch_core(
         conn: @mutable Connection,
         hs_msg: @[u8],
         sid_l: u64,
+        chosen_cs: u16,
         peer_pub: @[u8; 32],
         out: @mutable [u8]
     ) -> u64
-        requires hs_msg.length >= 46 && sid_l <= 32 && out.length >= 256 && conn.is_server == 1u8 && conn.require_cert == 0u8 && conn.require_pq == 0u8
+        requires hs_msg.length >= 46
+            && sid_l <= 32
+            && is_supported_cipher(chosen_cs)
+            && out.length >= 256
+            && conn.is_server == 1u8
+            && conn.require_cert == 0u8
+            && conn.require_pq == 0u8
         ensures result <= out.length && result <= 127
         ensures conn.is_server == 1u8 && conn.require_cert == 0u8 && conn.require_pq == 0u8
         ensures !(result == 0) || (conn.state == STATE_FAILED)
         ensures !(result > 0)
-            || (conn.negotiated_group == GROUP_X25519 && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0)
+            || (conn.negotiated_group == GROUP_X25519 && is_supported_cipher(conn.cipher_suite) && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0)
     {
         let shared: [u8; 32] = |dh|::x25519(@conn.local_scalar, peer_pub);
         let zero_s: bool8 = |dh|::is_all_zero32(@shared);
@@ -2376,7 +2764,7 @@ machine server_accept_ch_core(
                 0
             },
             false -> {
-                |kdf|::hasher_update(@mutable conn.transcript, hs_msg);
+                update_transcripts(conn, hs_msg);
                 let use_sid32: bool8 = sid_l == 32;
                 let sh_sid_len: u64 = match use_sid32 {
                     true -> 32,
@@ -2403,7 +2791,7 @@ machine server_accept_ch_core(
                     false -> {}
                 };
                 let p: u64 = 44 + sh_sid_len;
-                put_u16(out, p, CIPHER_CHACHA20_POLY1305_SHA256);
+                put_u16(out, p, chosen_cs);
                 out[p + 2] = 0u8;
                 put_u16(out, p + 3, 46u16);
                 put_u16(out, p + 5, 0x002bu16);
@@ -2415,7 +2803,8 @@ machine server_accept_ch_core(
                 put_u16(out, p + 17, 32u16);
                 _ = |slice|::copy_range::<u8>(@conn.local_pubkey[..], out, 0, p + 19, 32);
 
-                |kdf|::hasher_update(@mutable conn.transcript, @out[5..sh_rec_len]);
+                conn.cipher_suite = chosen_cs;
+                update_transcripts(conn, @out[5..sh_rec_len]);
                 conn.negotiated_group = GROUP_X25519;
                 activate_handshake_keys(conn, @shared[..]);
                 sh_rec_len
@@ -2432,6 +2821,7 @@ machine server_finish_unauth_flight(
     dst: @mutable [u8]
 ) -> u64
     requires sh_rec_len > 0 && sh_rec_len <= dst.length && c.is_server == 1u8 && c.require_cert == 0u8 && c.require_pq == 0u8
+    requires is_supported_cipher(c.cipher_suite)
     requires c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0
     ensures result <= dst.length
     ensures c.is_server == 1u8 && c.negotiated_group == old(c.negotiated_group)
@@ -2441,25 +2831,37 @@ machine server_finish_unauth_flight(
     reaches none
 {
     let ee: [u8; 6] = [HS_ENCRYPTED_EXTENSIONS, 0u8, 0u8, 2u8, 0u8, 0u8];
-    |kdf|::hasher_update(@mutable c.transcript, @ee[..]);
+    update_transcripts(c, @ee[..]);
 
-    let th_sf: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
-    let sf_mac: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_sf);
-    mutable flight2: [u8; 42];
+    mutable flight2: [u8; 64];
     _ = |slice|::copy_range::<u8>(@ee[..], @mutable flight2[..], 0, 0, 6);
     flight2[6] = HS_FINISHED;
     flight2[7] = 0u8;
     flight2[8] = 0u8;
-    flight2[9] = 32u8;
-    _ = |slice|::copy_range::<u8>(@sf_mac[..], @mutable flight2[..], 0, 10, 32);
+    let total_f2: u64 = match c.cipher_suite == CIPHER_AES_256_GCM_SHA384 {
+        true -> {
+            let th_sf48: [u8; 48] = |kdf384|::hasher_digest(@c.transcript384);
+            let sf_mac48: [u8; 48] = compute_finished_mac384(@c.server_hs_secret384, @th_sf48);
+            flight2[9] = 48u8;
+            _ = |slice|::copy_range::<u8>(@sf_mac48[..], @mutable flight2[..], 0, 10, 48);
+            58
+        },
+        false -> {
+            let th_sf: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+            let sf_mac: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_sf);
+            flight2[9] = 32u8;
+            _ = |slice|::copy_range::<u8>(@sf_mac[..], @mutable flight2[..], 0, 10, 32);
+            42
+        }
+    };
 
-    |kdf|::hasher_update(@mutable c.transcript, @flight2[6..42]);
+    update_transcripts(c, @flight2[6..total_f2]);
     derive_app_secrets(c);
 
-    let enc_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @flight2[..], @mutable dst[sh_rec_len..]);
+    let enc_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @flight2[0..total_f2], @mutable dst[sh_rec_len..]);
     let res: u64 = match enc_len > 0 && enc_len <= dst.length - sh_rec_len {
         true -> {
-            c.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.server_app_secret));
+            c.tx_cipher = init_cipher_for_suite(c.cipher_suite, @c.server_app_secret, @c.server_app_secret384);
             c.state = STATE_WAIT_FINISHED;
             sh_rec_len + enc_len
         },
@@ -2482,6 +2884,7 @@ machine server_finish_ed25519_flight(
 ) -> u64
     requires cert_der.length > 0 && cert_der.length <= 2048 && sh_rec_len > 0 && sh_rec_len <= dst.length
     requires c.is_server == 1u8 && c.require_cert == 0u8 && c.require_pq == 0u8
+    requires is_supported_cipher(c.cipher_suite)
     requires c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0
     ensures result <= dst.length
     ensures c.is_server == 1u8 && c.negotiated_group == old(c.negotiated_group)
@@ -2491,6 +2894,7 @@ machine server_finish_ed25519_flight(
     reaches none
 {
     mutable flight2: [u8; 2560];
+    let is_384: bool8 = c.cipher_suite == CIPHER_AES_256_GCM_SHA384;
 
     flight2[0] = HS_ENCRYPTED_EXTENSIONS;
     flight2[1] = 0u8;
@@ -2498,7 +2902,7 @@ machine server_finish_ed25519_flight(
     flight2[3] = 2u8;
     flight2[4] = 0u8;
     flight2[5] = 0u8;
-    |kdf|::hasher_update(@mutable c.transcript, @flight2[0..6]);
+    update_transcripts(c, @flight2[0..6]);
 
     let cert_entry_len: u64 = 3 + cert_der.length + 2;
     let cert_body_len: u64 = 1 + 3 + cert_entry_len;
@@ -2511,11 +2915,20 @@ machine server_finish_ed25519_flight(
     _ = |slice|::copy_range::<u8>(cert_der, @mutable flight2[..], 0, 17, cert_der.length);
     put_u16(@mutable flight2[..], 17 + cert_der.length, 0u16);
     let cv_off: u64 = 6 + cert_msg_len;
-    |kdf|::hasher_update(@mutable c.transcript, @flight2[6..cv_off]);
+    update_transcripts(c, @flight2[6..cv_off]);
 
-    let th_cv: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
-    let signing_input: [u8; 130] = build_cv_signing_input(@th_cv);
-    let cv_sig: [u8; 64] = |ed25519|::sign_with_seed(seed32, @signing_input[..]);
+    let cv_sig: [u8; 64] = match is_384 {
+        true -> {
+            let th_cv48: [u8; 48] = |kdf384|::hasher_digest(@c.transcript384);
+            let signing_input48: [u8; 146] = build_cv_signing_input384(@th_cv48);
+            |ed25519|::sign_with_seed(seed32, @signing_input48[..])
+        },
+        false -> {
+            let th_cv: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+            let signing_input: [u8; 130] = build_cv_signing_input(@th_cv);
+            |ed25519|::sign_with_seed(seed32, @signing_input[..])
+        }
+    };
 
     flight2[cv_off] = HS_CERTIFICATE_VERIFY;
     put_u24(@mutable flight2[..], cv_off + 1, 68);
@@ -2523,23 +2936,34 @@ machine server_finish_ed25519_flight(
     put_u16(@mutable flight2[..], cv_off + 6, 64u16);
     _ = |slice|::copy_range::<u8>(@cv_sig[..], @mutable flight2[..], 0, cv_off + 8, 64);
     let fin_off: u64 = cv_off + 72;
-    |kdf|::hasher_update(@mutable c.transcript, @flight2[cv_off..fin_off]);
+    update_transcripts(c, @flight2[cv_off..fin_off]);
 
-    let th_sf: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
-    let sf_mac: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_sf);
     flight2[fin_off] = HS_FINISHED;
     flight2[fin_off + 1] = 0u8;
     flight2[fin_off + 2] = 0u8;
-    flight2[fin_off + 3] = 32u8;
-    _ = |slice|::copy_range::<u8>(@sf_mac[..], @mutable flight2[..], 0, fin_off + 4, 32);
-    let total_f2: u64 = fin_off + 36;
-    |kdf|::hasher_update(@mutable c.transcript, @flight2[fin_off..total_f2]);
+    let total_f2: u64 = match is_384 {
+        true -> {
+            let th_sf48: [u8; 48] = |kdf384|::hasher_digest(@c.transcript384);
+            let sf_mac48: [u8; 48] = compute_finished_mac384(@c.server_hs_secret384, @th_sf48);
+            flight2[fin_off + 3] = 48u8;
+            _ = |slice|::copy_range::<u8>(@sf_mac48[..], @mutable flight2[..], 0, fin_off + 4, 48);
+            fin_off + 52
+        },
+        false -> {
+            let th_sf: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+            let sf_mac: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_sf);
+            flight2[fin_off + 3] = 32u8;
+            _ = |slice|::copy_range::<u8>(@sf_mac[..], @mutable flight2[..], 0, fin_off + 4, 32);
+            fin_off + 36
+        }
+    };
+    update_transcripts(c, @flight2[fin_off..total_f2]);
     derive_app_secrets(c);
 
     let enc_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @flight2[0..total_f2], @mutable dst[sh_rec_len..]);
     let res: u64 = match enc_len > 0 && enc_len <= dst.length - sh_rec_len {
         true -> {
-            c.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.server_app_secret));
+            c.tx_cipher = init_cipher_for_suite(c.cipher_suite, @c.server_app_secret, @c.server_app_secret384);
             c.state = STATE_WAIT_FINISHED;
             sh_rec_len + enc_len
         },
@@ -2574,6 +2998,7 @@ public machine server_accept_client_hello(
     fresh.local_scalar = $eph_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
     fresh.transcript = |kdf|::hasher_init();
+    fresh.transcript384 = |kdf384|::hasher_init();
     $conn = fresh;
 
     let have5: bool8 = ch_record.length >= 5 && ch_record[0] == |rec|::RECORD_HANDSHAKE;
@@ -2629,6 +3054,7 @@ public machine server_accept_client_hello_with_pq(
     fresh.local_scalar = $eph_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
     fresh.transcript = |kdf|::hasher_init();
+    fresh.transcript384 = |kdf384|::hasher_init();
     $conn = fresh;
 
     let have5: bool8 = ch_record.length >= 5 && ch_record[0] == |rec|::RECORD_HANDSHAKE;
@@ -2678,6 +3104,7 @@ public machine server_accept_client_hello_ed25519(
     fresh.local_scalar = $eph_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
     fresh.transcript = |kdf|::hasher_init();
+    fresh.transcript384 = |kdf384|::hasher_init();
     $conn = fresh;
 
     let have5: bool8 = ch_record.length >= 5 && ch_record[0] == |rec|::RECORD_HANDSHAKE;
@@ -2737,6 +3164,7 @@ public machine server_accept_client_hello_ed25519_with_pq(
     fresh.local_scalar = $eph_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
     fresh.transcript = |kdf|::hasher_init();
+    fresh.transcript384 = |kdf384|::hasher_init();
     $conn = fresh;
 
     let have5: bool8 = ch_record.length >= 5 && ch_record[0] == |rec|::RECORD_HANDSHAKE;
@@ -2826,12 +3254,21 @@ public machine server_step(
             false ->
                 match {
                     dec.inner_type == |rec|::RECORD_HANDSHAKE && c.state == STATE_WAIT_FINISHED -> {
-                        let th: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
-                        let expected_cf: [u8; 32] = compute_finished_mac(@c.client_hs_secret, @th);
-                        let ok_cf: bool8 = dec.plaintext_len == 36 && plain[0] == HS_FINISHED && |kdf|::ct_eq32(@expected_cf[..], @plain[4..36]);
+                        let ok_cf: bool8 = match c.cipher_suite == CIPHER_AES_256_GCM_SHA384 {
+                            true -> {
+                                let th48: [u8; 48] = |kdf384|::hasher_digest(@c.transcript384);
+                                let expected_cf48: [u8; 48] = compute_finished_mac384(@c.client_hs_secret384, @th48);
+                                dec.plaintext_len == 52 && plain[0] == HS_FINISHED && |kdf384|::ct_eq48(@expected_cf48[..], @plain[4..52])
+                            },
+                            false -> {
+                                let th: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+                                let expected_cf: [u8; 32] = compute_finished_mac(@c.client_hs_secret, @th);
+                                dec.plaintext_len == 36 && plain[0] == HS_FINISHED && |kdf|::ct_eq32(@expected_cf[..], @plain[4..36])
+                            }
+                        };
                         match ok_cf {
                             true -> {
-                                c.rx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.client_app_secret));
+                                c.rx_cipher = init_cipher_for_suite(c.cipher_suite, @c.client_app_secret, @c.client_app_secret384);
                                 c.state = STATE_ESTABLISHED;
                                 StepEvent { kind: EV_ESTABLISHED, consumed: tot, .. }
                             },
@@ -2940,19 +3377,10 @@ public machine write_key_update(
         ensures c.state == STATE_ESTABLISHED
         ensures c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0
     {
-        let next_secret: [u8; 32] = match c.is_server == 1u8 {
-            true -> {
-                let ns: [u8; 32] = |kdf|::update_traffic_secret(@c.server_app_secret);
-                c.server_app_secret = ns;
-                ns
-            },
-            false -> {
-                let nc: [u8; 32] = |kdf|::update_traffic_secret(@c.client_app_secret);
-                c.client_app_secret = nc;
-                nc
-            }
+        c.tx_cipher = match c.is_server == 1u8 {
+            true -> ratchet_secret_and_cipher(c.cipher_suite, @mutable c.server_app_secret, @mutable c.server_app_secret384),
+            false -> ratchet_secret_and_cipher(c.cipher_suite, @mutable c.client_app_secret, @mutable c.client_app_secret384)
         };
-        c.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@next_secret));
         written
     }
 }
