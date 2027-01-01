@@ -1,4 +1,5 @@
 use heuristic.omg;
+use service_stream.omg as ss;
 use udp.omg;
 use {omega}/language/core/collections/slice.omg;
 public trait ContractTests {
@@ -9,6 +10,7 @@ public trait ContractTests {
 machine check(
     ok: bool8
 )
+    ensures ok
     crashes? Trap
 {
     transition ok {
@@ -249,4 +251,72 @@ machine heuristic_refusals()
     check(|heuristic|::detect(|heuristic|::TRANSPORT_UDP, 50000, 9999, "\x00\x01\x00\x00\x21\x12\xa4\x42", false).protocol == |heuristic|::PROTO_UNKNOWN);
     check(|slice|::bytes_equal(|heuristic|::protocol_name(|heuristic|::PROTO_WIREGUARD), "wireguard"));
     check(|slice|::bytes_equal(|heuristic|::provenance_name(|heuristic|::PROVENANCE_NEGOTIATED), "negotiated"));
+}
+
+machine service_stream_slot_checks()
+    satisfies ContractTests::run
+{
+    mutable slot: |ss|::StreamSlot;
+    // 1. Multi-segment in-order reassembly + exact duplicate refusal.
+    let r1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 100u32, "hello ", 1);
+    check(r1.status == |ss|::APPEND_OK && r1.appended == 6 && slot.used == 6 && slot.segments == 1 && slot.next_seq == 106u32);
+    let rdup: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 100u32, "hello ", 2);
+    check(rdup.status == |ss|::APPEND_DUPLICATE && rdup.appended == 0 && slot.used == 6 && slot.segments == 1 && slot.next_seq == 106u32);
+
+    // 2. Partial overlap (retransmits last 2 bytes "o " + 5 new bytes "world").
+    let rovl: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 104u32, "o world", 3);
+    check(rovl.status == |ss|::APPEND_OK && rovl.appended == 5 && slot.used == 11 && slot.segments == 2 && slot.next_seq == 111u32);
+    check(|slice|::bytes_equal(@slot.bytes[..11], "hello world"));
+
+    // 3. Partial consume shifts tail and resets segments to 1; full consume resets to 0.
+    |ss|::consume_prefix(@mutable slot, 6);
+    check(slot.used == 5 && slot.segments == 1 && |slice|::bytes_equal(@slot.bytes[..5], "world"));
+    |ss|::consume_prefix(@mutable slot, 5);
+    check(slot.used == 0 && slot.segments == 0);
+
+    // 4. Clean forward gap resync when buffer is empty vs gap_discarded when buffered.
+    let rg1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 200u32, "part1", 4);
+    check(rg1.status == |ss|::APPEND_GAP_RESYNC && !rg1.gap_discarded && slot.used == 5 && slot.next_seq == 205u32);
+    let rg2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 300u32, "fresh", 5);
+    check(rg2.status == |ss|::APPEND_GAP_RESYNC && rg2.gap_discarded && slot.used == 5 && |slice|::bytes_equal(@slot.bytes[..5], "fresh"));
+    |ss|::consume_prefix(@mutable slot, 5);
+
+    // 5. 32-bit TCP sequence wraparound (0xfffffffd + 6 -> 0x00000003).
+    |ss|::reset_stream(@mutable slot);
+    let rw1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 0xfffffffdu32, "ABCDE", 6);
+    check(rw1.status == |ss|::APPEND_OK && slot.next_seq == 2u32 && slot.used == 5);
+    let rw2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 0u32, "DEfgh", 7);
+    check(rw2.status == |ss|::APPEND_OK && rw2.appended == 3 && slot.next_seq == 5u32 && slot.used == 8);
+    check(|slice|::bytes_equal(@slot.bytes[..8], "ABCDEfgh"));
+
+    // 6. Overflow resets slot cleanly without OOB.
+    |ss|::reset_stream(@mutable slot);
+    mutable big: [u8; 4096];
+    let bo1: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 1u32, @big[..], 8);
+    let bo2: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 4097u32, @big[..], 9);
+    check(bo1.status == |ss|::APPEND_OK && bo2.status == |ss|::APPEND_OK && slot.used == 8192);
+    let bo3: |ss|::AppendResult = |ss|::append_segment(@mutable slot, 8193u32, "X", 10);
+    check(bo3.status == |ss|::APPEND_OVERFLOW && bo3.appended == 0 && slot.used == 0 && slot.segments == 0);
+}
+
+machine service_stream_table_checks()
+    satisfies ContractTests::run
+{
+    mutable table: |ss|::StreamTable;
+    let k1: |ss|::StreamKey = |ss|::StreamKey {
+        version: 4,
+        src_high: 0,
+        src_low: 0x0a000001,
+        dst_high: 0,
+        dst_low: 0x0a000002,
+        src_port: 40000,
+        dst_port: 5432
+    };
+    let s1: u64 = |ss|::find_or_allocate_slot(@mutable table, k1, 1);
+    check(s1 == 0 && |ss|::find_slot(@table, k1) == 0);
+    let r1: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 1u32, "abc", 1);
+    let r2: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 1u32, "abc", 2);
+    let r3: |ss|::AppendResult = |ss|::ingest_segment(@mutable table, s1, 50u32, "xyz", 3);
+    check(r1.status == |ss|::APPEND_OK && r2.status == |ss|::APPEND_DUPLICATE && r3.status == |ss|::APPEND_GAP_RESYNC);
+    check(table.duplicates == 1 && table.gaps == 1 && table.overflows == 0);
 }

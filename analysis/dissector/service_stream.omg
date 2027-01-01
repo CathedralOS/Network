@@ -1,0 +1,498 @@
+// Pure, formally verified directional TCP byte-stream reassembler for
+// streaming L7 RPC, database, file-sharing, and remote-access dissectors.
+// Handles multi-segment framing splits, exact TCP retransmissions, partial
+// sequence overlaps, 32-bit sequence wraparound, forward sequence gap resync,
+// and bounded per-stream / per-table capacity with zero host I/O (reaches none).
+use {omega}/language/core/collections/slice.omg;
+
+public const STREAM_CAPACITY: u64 = 8192;
+public const STREAM_SLOTS: u64 = 32;
+
+public const APPEND_OK: u8 = 1;
+public const APPEND_DUPLICATE: u8 = 2;
+public const APPEND_GAP_RESYNC: u8 = 3;
+public const APPEND_OVERFLOW: u8 = 4;
+public const APPEND_EMPTY: u8 = 5;
+
+public const PROTO_NONE: u8 = 0;
+public const PROTO_GRPC: u8 = 1;
+public const PROTO_SSH: u8 = 2;
+public const PROTO_POSTGRES: u8 = 3;
+public const PROTO_MYSQL: u8 = 4;
+public const PROTO_SMB2: u8 = 5;
+
+public data StreamKey [copy] {
+    # 1 version: u8;
+    # 2 src_high: u64;
+    # 3 src_low: u64;
+    # 4 dst_high: u64;
+    # 5 dst_low: u64;
+    # 6 src_port: u16;
+    # 7 dst_port: u16;
+}
+
+public data StreamSlot {
+    # 1 active: bool8;
+    # 2 initialized: bool8;
+    # 3 preface_skipped: bool8;
+    # 4 proto_kind: u8;
+    # 5 key: StreamKey;
+    # 6 next_seq: u32;
+    # 7 used: u64;
+    # 8 segments: u64;
+    # 9 last_packet: u64;
+    # 10 bytes: [u8; 8192];
+}
+
+public data StreamTable {
+    # 1 slots: [StreamSlot; 32];
+    # 2 gaps: u64;
+    # 3 overflows: u64;
+    # 4 duplicates: u64;
+}
+
+public data AppendResult [copy] {
+    # 1 status: u8;
+    # 2 appended: u64;
+    # 3 gap_discarded: bool8;
+}
+
+machine seq_advance(
+    seq: u32,
+    delta: u64
+) -> u32 {
+    let low32: u32 = (delta & 0xffffffffu64) as u32;
+    seq +% low32
+}
+
+public machine keys_equal(
+    left: StreamKey,
+    right: StreamKey
+) -> bool8
+    reaches none
+{
+    left.version == right.version && left.src_high == right.src_high && left.src_low == right.src_low && left.dst_high == right.dst_high && left.dst_low == right.dst_low
+        && left.src_port == right.src_port && left.dst_port == right.dst_port
+}
+
+public machine find_slot(
+    table: @StreamTable,
+    key: StreamKey
+) -> u64
+    ensures result <= STREAM_SLOTS
+    reaches none
+{
+    search(table, key, 0)
+
+    machine search(
+        table: @StreamTable,
+        key: StreamKey,
+        slot_index: u64
+    ) -> u64
+        requires slot_index <= STREAM_SLOTS
+        ensures result <= STREAM_SLOTS
+        terminates by STREAM_SLOTS - slot_index
+    {
+        let matched: bool8 = match slot_index < STREAM_SLOTS {
+            true -> table.slots[slot_index].active && keys_equal(table.slots[slot_index].key, key),
+            false -> false
+        };
+        transition {
+            slot_index >= STREAM_SLOTS -> STREAM_SLOTS,
+            matched -> slot_index,
+            _ -> search(table, key, slot_index + 1)
+        }
+    }
+}
+
+public machine find_or_allocate_slot(
+    table: @mutable StreamTable,
+    key: StreamKey,
+    packet_number: u64
+) -> u64
+    ensures result < STREAM_SLOTS
+    reaches none
+{
+    let existing: u64 = find_slot(table, key);
+    transition existing < STREAM_SLOTS {
+        true -> touch_existing(table, existing, packet_number),
+        false -> allocate_fresh(table, key, packet_number)
+    }
+
+    machine touch_existing(
+        table: @mutable StreamTable,
+        slot_index: u64,
+        packet_number: u64
+    ) -> u64
+        requires slot_index < STREAM_SLOTS
+        ensures result == slot_index && result < STREAM_SLOTS
+    {
+        table.slots[slot_index].last_packet = packet_number;
+        slot_index
+    }
+
+    machine allocate_fresh(
+        table: @mutable StreamTable,
+        key: StreamKey,
+        packet_number: u64
+    ) -> u64
+        ensures result < STREAM_SLOTS
+    {
+        let chosen: u64 = pick_slot(table, 0, STREAM_SLOTS, 0, 0xffffffffffffffff);
+        table.slots[chosen].active = true;
+        table.slots[chosen].initialized = false;
+        table.slots[chosen].preface_skipped = false;
+        table.slots[chosen].proto_kind = PROTO_NONE;
+        table.slots[chosen].key = key;
+        table.slots[chosen].next_seq = 0u32;
+        table.slots[chosen].used = 0;
+        table.slots[chosen].segments = 0;
+        table.slots[chosen].last_packet = packet_number;
+        chosen
+    }
+
+    machine pick_slot(
+        table: @StreamTable,
+        slot_index: u64,
+        free_slot: u64,
+        oldest_slot: u64,
+        oldest_packet: u64
+    ) -> u64
+        requires slot_index <= STREAM_SLOTS && free_slot <= STREAM_SLOTS && oldest_slot < STREAM_SLOTS
+        ensures result < STREAM_SLOTS
+        terminates by STREAM_SLOTS - slot_index
+    {
+        let fallback: u64 = match free_slot < STREAM_SLOTS {
+            true -> free_slot,
+            false -> oldest_slot
+        };
+        transition {
+            slot_index >= STREAM_SLOTS -> fallback,
+            !table.slots[slot_index].active -> slot_index,
+            table.slots[slot_index].last_packet < oldest_packet -> pick_slot(table, slot_index + 1, free_slot, slot_index, table.slots[slot_index].last_packet),
+            _ -> pick_slot(table, slot_index + 1, free_slot, oldest_slot, oldest_packet)
+        }
+    }
+}
+
+public machine clear_slot(
+    slot: @mutable StreamSlot
+)
+    ensures slot.used == 0 && slot.segments == 0
+    reaches none
+{
+    slot.used = 0;
+    slot.segments = 0;
+}
+
+public machine reset_stream(
+    slot: @mutable StreamSlot
+)
+    ensures slot.used == 0 && slot.segments == 0
+    reaches none
+{
+    slot.initialized = false;
+    slot.preface_skipped = false;
+    slot.used = 0;
+    slot.segments = 0;
+}
+
+public machine consume_prefix(
+    slot: @mutable StreamSlot,
+    count: u64
+)
+    requires slot.used <= STREAM_CAPACITY && count <= slot.used
+    ensures slot.used == old(slot.used) - count && slot.used <= STREAM_CAPACITY
+    ensures slot.used != 0 || slot.segments == 0
+    reaches none
+{
+    let remaining: u64 = slot.used - count;
+    transition {
+        remaining == 0 -> finish_empty(slot),
+        count == 0 -> {},
+        _ -> shift_and_finish(slot, count, remaining)
+    }
+
+    machine finish_empty(
+        slot: @mutable StreamSlot
+    )
+        ensures slot.used == 0 && slot.segments == 0
+    {
+        slot.used = 0;
+        slot.segments = 0;
+    }
+
+    machine shift_and_finish(
+        slot: @mutable StreamSlot,
+        count: u64,
+        remaining: u64
+    )
+        requires slot.used <= STREAM_CAPACITY && count > 0 && count <= slot.used && remaining > 0 && remaining == slot.used - count
+        ensures slot.used == remaining && slot.used <= STREAM_CAPACITY
+    {
+        shift_bytes(@mutable slot.bytes[..], count, 0, remaining);
+        slot.used = remaining;
+        slot.segments = 1;
+    }
+
+    machine shift_bytes(
+        buffer: @mutable [u8],
+        source_offset: u64,
+        dest_index: u64,
+        remaining: u64
+    )
+        requires source_offset <= buffer.length && remaining <= buffer.length - source_offset && dest_index <= remaining
+        terminates by remaining - dest_index
+    {
+        match dest_index < remaining {
+            true -> {
+                buffer[dest_index] = buffer[source_offset + dest_index];
+            },
+            false -> {}
+        };
+        transition dest_index >= remaining {
+            true -> {},
+            false -> shift_bytes(buffer, source_offset, dest_index + 1, remaining)
+        }
+    }
+}
+
+public machine append_segment(
+    slot: @mutable StreamSlot,
+    seq: u32,
+    payload: @[u8],
+    packet_number: u64
+) -> AppendResult
+    requires slot.used <= STREAM_CAPACITY
+    ensures slot.used <= STREAM_CAPACITY
+    ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+    ensures result.status != APPEND_GAP_RESYNC
+        || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1)
+    ensures result.status != APPEND_DUPLICATE || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
+    ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+    ensures result.status != APPEND_EMPTY || (result.appended == 0 && slot.used == old(slot.used))
+    reaches none
+{
+    transition {
+        payload.length == 0 -> AppendResult { status: APPEND_EMPTY, .. },
+        !slot.initialized -> append_initial(slot, seq, payload, packet_number),
+        _ -> append_established(slot, seq, payload, packet_number)
+    }
+
+    machine append_initial(
+        slot: @mutable StreamSlot,
+        seq: u32,
+        payload: @[u8],
+        packet_number: u64
+    ) -> AppendResult
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY
+        ensures slot.used <= STREAM_CAPACITY
+        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_GAP_RESYNC
+        ensures result.status != APPEND_DUPLICATE
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_EMPTY
+    {
+        slot.initialized = true;
+        slot.last_packet = packet_number;
+        let next_expected: u32 = seq_advance(seq, payload.length);
+        transition payload.length > STREAM_CAPACITY {
+            true -> overflow_reset(slot, next_expected, false),
+            false -> write_fresh(slot, next_expected, payload, APPEND_OK, false)
+        }
+    }
+
+    machine append_established(
+        slot: @mutable StreamSlot,
+        seq: u32,
+        payload: @[u8],
+        packet_number: u64
+    ) -> AppendResult
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY
+        ensures slot.used <= STREAM_CAPACITY
+        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_GAP_RESYNC
+            || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1)
+        ensures result.status != APPEND_DUPLICATE || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_EMPTY
+    {
+        let diff: u32 = seq -% slot.next_seq;
+        transition {
+            diff == 0u32 -> append_tail(slot, payload, 0, packet_number),
+            diff >= 0x80000000u32 -> handle_behind(slot, diff, payload, packet_number),
+            _ -> handle_forward_gap(slot, seq, payload, packet_number)
+        }
+    }
+
+    machine handle_behind(
+        slot: @mutable StreamSlot,
+        diff: u32,
+        payload: @[u8],
+        packet_number: u64
+    ) -> AppendResult
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY && diff >= 0x80000000u32
+        ensures slot.used <= STREAM_CAPACITY
+        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_GAP_RESYNC
+        ensures result.status != APPEND_DUPLICATE || (result.appended == 0 && slot.used == old(slot.used) && slot.next_seq == old(slot.next_seq))
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_EMPTY
+    {
+        let behind: u64 = (0u32 -% diff) as u64;
+        transition behind >= payload.length {
+            true -> AppendResult { status: APPEND_DUPLICATE, .. },
+            false -> append_tail(slot, payload, behind, packet_number)
+        }
+    }
+
+    machine append_tail(
+        slot: @mutable StreamSlot,
+        payload: @[u8],
+        skip: u64,
+        packet_number: u64
+    ) -> AppendResult
+        requires skip < payload.length && slot.used <= STREAM_CAPACITY
+        ensures slot.used <= STREAM_CAPACITY
+        ensures result.status != APPEND_OK || (result.appended > 0 && result.appended <= payload.length && slot.used >= result.appended && slot.segments >= 1)
+        ensures result.status != APPEND_GAP_RESYNC
+        ensures result.status != APPEND_DUPLICATE
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_EMPTY
+    {
+        let new_len: u64 = payload.length - skip;
+        let space: u64 = STREAM_CAPACITY - slot.used;
+        let next_expected: u32 = seq_advance(slot.next_seq, new_len);
+        slot.last_packet = packet_number;
+        transition new_len > space {
+            true -> overflow_reset(slot, next_expected, false),
+            false -> copy_tail(slot, payload, skip, new_len, next_expected)
+        }
+    }
+
+    machine copy_tail(
+        slot: @mutable StreamSlot,
+        payload: @[u8],
+        skip: u64,
+        new_len: u64,
+        next_expected: u32
+    ) -> AppendResult
+        requires skip < payload.length && new_len == payload.length - skip && slot.used <= STREAM_CAPACITY && new_len <= STREAM_CAPACITY - slot.used
+        ensures slot.used <= STREAM_CAPACITY
+        ensures result.status == APPEND_OK
+            && result.appended == new_len
+            && result.appended > 0
+            && result.appended <= payload.length
+            && slot.used >= result.appended
+            && slot.segments >= 1
+    {
+        let write_at: u64 = slot.used;
+        _ = |slice|::copy_bytes_range(payload, @mutable slot.bytes[..], skip, write_at, new_len);
+        slot.used = write_at + new_len;
+        slot.segments = match slot.segments < 0xffffffffffffffff {
+            true -> slot.segments + 1,
+            false -> slot.segments
+        };
+        slot.next_seq = next_expected;
+        AppendResult { status: APPEND_OK, appended: new_len, gap_discarded: false }
+    }
+
+    machine handle_forward_gap(
+        slot: @mutable StreamSlot,
+        seq: u32,
+        payload: @[u8],
+        packet_number: u64
+    ) -> AppendResult
+        requires payload.length > 0 && slot.used <= STREAM_CAPACITY
+        ensures slot.used <= STREAM_CAPACITY
+        ensures result.status != APPEND_OK
+        ensures result.status != APPEND_GAP_RESYNC
+            || (result.appended > 0 && result.appended <= payload.length && slot.used == result.appended && slot.segments == 1)
+        ensures result.status != APPEND_DUPLICATE
+        ensures result.status != APPEND_OVERFLOW || (result.appended == 0 && slot.used == 0 && slot.segments == 0)
+        ensures result.status != APPEND_EMPTY
+    {
+        let had_buffered: bool8 = slot.used > 0;
+        slot.last_packet = packet_number;
+        let next_expected: u32 = seq_advance(seq, payload.length);
+        transition payload.length > STREAM_CAPACITY {
+            true -> overflow_reset(slot, next_expected, had_buffered),
+            false -> write_fresh(slot, next_expected, payload, APPEND_GAP_RESYNC, had_buffered)
+        }
+    }
+
+    machine write_fresh(
+        slot: @mutable StreamSlot,
+        next_expected: u32,
+        payload: @[u8],
+        status_code: u8,
+        gap_discarded: bool8
+    ) -> AppendResult
+        requires payload.length > 0 && payload.length <= STREAM_CAPACITY && (status_code == APPEND_OK || status_code == APPEND_GAP_RESYNC)
+        ensures slot.used == payload.length && slot.used <= STREAM_CAPACITY && slot.segments == 1
+        ensures result.status == status_code && result.appended == payload.length && result.appended > 0 && result.appended <= payload.length
+    {
+        _ = |slice|::copy_bytes_range(payload, @mutable slot.bytes[..], 0, 0, payload.length);
+        slot.used = payload.length;
+        slot.segments = 1;
+        slot.next_seq = next_expected;
+        AppendResult {
+            status: status_code,
+            appended: payload.length,
+            gap_discarded: gap_discarded
+        }
+    }
+
+    machine overflow_reset(
+        slot: @mutable StreamSlot,
+        next_expected: u32,
+        gap_discarded: bool8
+    ) -> AppendResult
+        ensures slot.used == 0 && slot.segments == 0 && result.status == APPEND_OVERFLOW && result.appended == 0
+    {
+        slot.used = 0;
+        slot.segments = 0;
+        slot.next_seq = next_expected;
+        AppendResult {
+            status: APPEND_OVERFLOW,
+            appended: 0,
+            gap_discarded: gap_discarded
+        }
+    }
+}
+
+public machine ingest_segment(
+    table: @mutable StreamTable,
+    slot_index: u64,
+    seq: u32,
+    payload: @[u8],
+    packet_number: u64
+) -> AppendResult
+    requires slot_index < STREAM_SLOTS
+    ensures table.gaps >= old(table.gaps) && table.overflows >= old(table.overflows) && table.duplicates >= old(table.duplicates)
+    reaches none
+{
+    let old_gaps: u64 = table.gaps;
+    let old_overflows: u64 = table.overflows;
+    let old_duplicates: u64 = table.duplicates;
+    let res: AppendResult = match table.slots[slot_index].used <= STREAM_CAPACITY {
+        true -> append_segment(@mutable table.slots[slot_index], seq, payload, packet_number),
+        false -> {
+            clear_slot(@mutable table.slots[slot_index]);
+            append_segment(@mutable table.slots[slot_index], seq, payload, packet_number)
+        }
+    };
+    table.gaps = match res.gap_discarded && old_gaps < 0xffffffffffffffff {
+        true -> old_gaps + 1,
+        false -> old_gaps
+    };
+    table.overflows = match res.status == APPEND_OVERFLOW && old_overflows < 0xffffffffffffffff {
+        true -> old_overflows + 1,
+        false -> old_overflows
+    };
+    table.duplicates = match res.status == APPEND_DUPLICATE && old_duplicates < 0xffffffffffffffff {
+        true -> old_duplicates + 1,
+        false -> old_duplicates
+    };
+    res
+}

@@ -9,6 +9,7 @@ use views/dissect/x509_format.omg as fmt;
 use {network_app_wire}/media_dtls.omg as media;
 use {network_app_wire}/remote_mail.omg as remote;
 use {network_app_wire}/rpc_db.omg;
+use {network_dissector}/service_stream.omg as ss;
 use {network_http2}/frame.omg as h2;
 use {network_packet}/inspect.omg as packet;
 use {network_pcap}/record.omg as rec;
@@ -24,13 +25,15 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 const MAX_SCAN_STEPS: u64 = 16777216;
 const TCP_PROTOCOL: u8 = 6;
 const UDP_PROTOCOL: u8 = 17;
-const MAX_H2_FRAMES_PER_PACKET: u64 = 16;
-const MAX_PG_MSGS_PER_PACKET: u64 = 16;
+const TCP_FLAG_SYN: u16 = 0x02;
+const TCP_FLAG_RST: u16 = 0x04;
+const MAX_DRAIN_PER_PACKET: u64 = 32;
 
 data ServicesWork {
     window: |input|::Window;
     cursor: |input|::Cursor;
     report: |packet|::Report;
+    streams: |ss|::StreamTable;
     pb_msg: |rpc_db|::ProtobufMessage;
     line: |out|::Line;
     total_packets: u64;
@@ -46,6 +49,7 @@ data ServicesWork {
     rtp_count: u64;
     rtcp_count: u64;
     dtls_count: u64;
+    stream_reassembled: u64;
 }
 
 data ScanStep [copy] {
@@ -53,6 +57,13 @@ data ScanStep [copy] {
     code: i32;
     next_number: u64;
     position: u64;
+}
+
+data DrainStep [copy] {
+    action: u8; // 0=wait(SHORT), 1=consume, 2=clear(INVALID), 3=overflow
+    consumed: u64;
+    emitted: bool8;
+    reassembled: bool8;
 }
 
 public machine run(
@@ -281,6 +292,42 @@ machine flush_row(
     _ = |out|::write_line(line);
 }
 
+machine flush_row_reassembled(
+    line: @mutable |out|::Line,
+    reassembled: bool8
+)
+    reaches |io|::StandardOutput
+{
+    match reassembled {
+        true -> append_bool_field(line, "reassembled", true),
+        false -> {}
+    };
+    flush_row(line);
+}
+
+machine make_stream_key(
+    tr: |packet|::Transport
+) -> |ss|::StreamKey {
+    |ss|::StreamKey {
+        version: tr.version,
+        src_high: tr.source.high,
+        src_low: tr.source.low,
+        dst_high: tr.destination.high,
+        dst_low: tr.destination.low,
+        src_port: tr.source.port,
+        dst_port: tr.destination.port
+    }
+}
+
+machine be32(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length && bytes.length - offset >= 4
+{
+    ((bytes[offset] as u64) << 24u64) | ((bytes[offset + 1] as u64) << 16u64) | ((bytes[offset + 2] as u64) << 8u64) | (bytes[offset + 3] as u64)
+}
+
 machine process_packet(
     work: @mutable ServicesWork,
     packet_number: u64,
@@ -301,6 +348,17 @@ machine process_packet(
     let tr_end: u64 = tr.offset +| tr.captured;
     let pay_rel_start: u64 = tr.offset +| tr.header;
     let has_payload: bool8 = tr.captured >= tr.header && tr_end <= frame_len && pay_rel_start < tr_end;
+    match proto == TCP_PROTOCOL && (tr.flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) != 0u16 {
+        true -> {
+            let key: |ss|::StreamKey = make_stream_key(tr);
+            let existing: u64 = |ss|::find_slot(@work.streams, key);
+            match existing < |ss|::STREAM_SLOTS {
+                true -> |ss|::reset_stream(@mutable work.streams.slots[existing]),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
     match has_payload {
         true -> {
             let payload_start: u64 = start +| pay_rel_start;
@@ -308,7 +366,7 @@ machine process_packet(
             match payload_start < payload_stop && payload_stop <= |input|::CAPACITY {
                 true ->
                     match {
-                        proto == TCP_PROTOCOL -> dissect_tcp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+                        proto == TCP_PROTOCOL -> dissect_tcp(work, packet_number, tr, payload_start, payload_stop),
                         proto == UDP_PROTOCOL -> dissect_udp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
                         _ -> {}
                     },
@@ -325,10 +383,28 @@ machine has_h2_preface(
     bytes.length >= 24 && |slice|::bytes_equal(@bytes[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 }
 
+machine is_h2_preface_prefix(
+    bytes: @[u8]
+) -> bool8 {
+    let preface: @[u8] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    bytes.length > 0 && bytes.length <= 24 && |slice|::bytes_equal(bytes, @preface[..bytes.length])
+}
+
 machine has_ssh_prefix(
     bytes: @[u8]
 ) -> bool8 {
     bytes.length >= 8 && bytes[0] == 83u8 && bytes[1] == 83u8 && bytes[2] == 72u8 && bytes[3] == 45u8
+}
+
+machine is_ssh_banner_prefix(
+    bytes: @[u8]
+) -> bool8 {
+    let prefix: @[u8] = "SSH-";
+    let check_len: u64 = match bytes.length < 4 {
+        true -> bytes.length,
+        false -> 4
+    };
+    check_len > 0 && |slice|::bytes_equal(@bytes[..check_len], @prefix[..check_len])
 }
 
 machine looks_like_dtls(
@@ -346,34 +422,133 @@ machine looks_like_dtls(
     matched
 }
 
+machine classify_stream_proto(
+    existing_proto: u8,
+    source_port: u16,
+    dest_port: u16,
+    payload: @[u8]
+) -> u8 {
+    let is_h2: bool8 = has_h2_preface(payload);
+    let is_ssh: bool8 = has_ssh_prefix(payload);
+    transition {
+        existing_proto != |ss|::PROTO_NONE -> existing_proto,
+        source_port == 50051u16 || dest_port == 50051u16 || is_h2 -> |ss|::PROTO_GRPC,
+        source_port == 22u16 || dest_port == 22u16 || is_ssh -> |ss|::PROTO_SSH,
+        source_port == 5432u16 || dest_port == 5432u16 -> |ss|::PROTO_POSTGRES,
+        source_port == 3306u16 || dest_port == 3306u16 -> |ss|::PROTO_MYSQL,
+        source_port == 445u16 || dest_port == 445u16 -> |ss|::PROTO_SMB2,
+        _ -> |ss|::PROTO_NONE
+    }
+}
+
 machine dissect_tcp(
     work: @mutable ServicesWork,
     packet_number: u64,
-    source_port: u16,
-    dest_port: u16,
+    tr: |packet|::Transport,
     payload_start: u64,
     payload_stop: u64
 )
     requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
     reaches |io|::StandardOutput
 {
-    let is_h2_preface: bool8 = has_h2_preface(@work.window.bytes[payload_start..payload_stop]);
-    let is_ssh_pre: bool8 = has_ssh_prefix(@work.window.bytes[payload_start..payload_stop]);
-    match {
-        source_port == 50051u16 || dest_port == 50051u16 || is_h2_preface ->
-            dissect_grpc_h2(work, packet_number, source_port, dest_port, payload_start, payload_stop, is_h2_preface),
-        source_port == 22u16 || dest_port == 22u16 || is_ssh_pre -> dissect_ssh(work, packet_number, source_port, dest_port, payload_start, payload_stop),
-        source_port == 5432u16 || dest_port == 5432u16 ->
-            dissect_postgres_stream(work, packet_number, source_port, dest_port, payload_start, payload_stop, MAX_PG_MSGS_PER_PACKET),
-        source_port == 3306u16 || dest_port == 3306u16 -> dissect_mysql(work, packet_number, source_port, dest_port, payload_start, payload_stop),
-        source_port == 445u16 || dest_port == 445u16 -> dissect_smb2(work, packet_number, source_port, dest_port, payload_start, payload_stop),
-        source_port == 25u16 || dest_port == 25u16 || source_port == 587u16 || dest_port == 587u16 ->
-            dissect_smtp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
-        source_port == 143u16 || dest_port == 143u16 -> dissect_imap(work, packet_number, source_port, dest_port, payload_start, payload_stop),
-        source_port == 1080u16 || dest_port == 1080u16 -> dissect_socks5(work, packet_number, source_port, dest_port, payload_start, payload_stop),
-        source_port == 5060u16 || dest_port == 5060u16 -> dissect_sip(work, packet_number, source_port, dest_port, payload_start, payload_stop),
-        _ -> {}
+    let source_port: u16 = tr.source.port;
+    let dest_port: u16 = tr.destination.port;
+    let key: |ss|::StreamKey = make_stream_key(tr);
+    let existing: u64 = |ss|::find_slot(@work.streams, key);
+    let existing_proto: u8 = match existing < |ss|::STREAM_SLOTS {
+        true -> work.streams.slots[existing].proto_kind,
+        false -> |ss|::PROTO_NONE
     };
+    let stream_proto: u8 = classify_stream_proto(existing_proto, source_port, dest_port, @work.window.bytes[payload_start..payload_stop]);
+    match stream_proto != |ss|::PROTO_NONE {
+        true -> dissect_tcp_stream(work, packet_number, key, tr.sequence, stream_proto, payload_start, payload_stop),
+        false ->
+            match {
+                source_port == 25u16 || dest_port == 25u16 || source_port == 587u16 || dest_port == 587u16 ->
+                    dissect_smtp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+                source_port == 143u16 || dest_port == 143u16 -> dissect_imap(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+                source_port == 1080u16 || dest_port == 1080u16 -> dissect_socks5(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+                source_port == 5060u16 || dest_port == 5060u16 -> dissect_sip(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+                _ -> {}
+            }
+    };
+}
+
+machine dissect_tcp_stream(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    key: |ss|::StreamKey,
+    seq: u32,
+    stream_proto: u8,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let slot_idx: u64 = |ss|::find_or_allocate_slot(@mutable work.streams, key, packet_number);
+    work.streams.slots[slot_idx].proto_kind = stream_proto;
+    let app: |ss|::AppendResult = |ss|::ingest_segment(@mutable work.streams, slot_idx, seq, @work.window.bytes[payload_start..payload_stop], packet_number);
+    match app.status == |ss|::APPEND_OK || app.status == |ss|::APPEND_GAP_RESYNC {
+        true -> drain_stream(work, slot_idx, stream_proto, packet_number, key.src_port, key.dst_port, MAX_DRAIN_PER_PACKET),
+        false -> {}
+    };
+}
+
+machine drain_stream(
+    work: @mutable ServicesWork,
+    slot_idx: u64,
+    stream_proto: u8,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    budget: u64
+)
+    requires slot_idx < |ss|::STREAM_SLOTS
+    reaches |io|::StandardOutput
+    terminates by budget
+{
+    let used: u64 = work.streams.slots[slot_idx].used;
+    let reassembled: bool8 = work.streams.slots[slot_idx].segments > 1;
+    let step: DrainStep = match budget == 0 || used == 0 || used > |ss|::STREAM_CAPACITY {
+        true -> DrainStep { action: 0, .. },
+        false ->
+            match {
+                stream_proto == |ss|::PROTO_GRPC -> step_grpc(work, slot_idx, used, reassembled, packet_number, source_port, dest_port),
+                stream_proto == |ss|::PROTO_SSH -> step_ssh(work, slot_idx, used, reassembled, packet_number, source_port, dest_port),
+                stream_proto == |ss|::PROTO_POSTGRES -> step_postgres(work, slot_idx, used, reassembled, packet_number, source_port, dest_port),
+                stream_proto == |ss|::PROTO_MYSQL -> step_mysql(work, slot_idx, used, reassembled, packet_number, source_port, dest_port),
+                stream_proto == |ss|::PROTO_SMB2 -> step_smb2(work, slot_idx, used, reassembled, packet_number, source_port, dest_port),
+                _ -> DrainStep { action: 2, .. }
+            }
+    };
+    match step.emitted && step.reassembled {
+        true -> {
+            work.stream_reassembled = work.stream_reassembled +| 1;
+        },
+        false -> {}
+    };
+    let cur_used: u64 = work.streams.slots[slot_idx].used;
+    let continue_drain: bool8 = match {
+        step.action == 1 && step.consumed > 0 && cur_used <= |ss|::STREAM_CAPACITY && step.consumed <= cur_used -> {
+            |ss|::consume_prefix(@mutable work.streams.slots[slot_idx], step.consumed);
+            work.streams.slots[slot_idx].used > 0
+        },
+        step.action == 2 -> {
+            |ss|::clear_slot(@mutable work.streams.slots[slot_idx]);
+            false
+        },
+        step.action == 3 -> {
+            work.streams.overflows = work.streams.overflows +| 1;
+            |ss|::clear_slot(@mutable work.streams.slots[slot_idx]);
+            false
+        },
+        _ -> false
+    };
+    transition !continue_drain || budget == 0 {
+        true -> {},
+        false -> drain_stream(work, slot_idx, stream_proto, packet_number, source_port, dest_port, budget - 1)
+    }
 }
 
 machine dissect_udp(
@@ -401,111 +576,134 @@ machine dissect_udp(
     };
 }
 
-// Walk HTTP/2 frames in a TCP payload and decode gRPC LPM + Protobuf fields inside DATA frames.
-machine dissect_grpc_h2(
+// Reassembled HTTP/2 + gRPC LPM + Protobuf frame stepper.
+machine step_grpc(
     work: @mutable ServicesWork,
+    slot_idx: u64,
+    used: u64,
+    reassembled: bool8,
     packet_number: u64,
     source_port: u16,
-    dest_port: u16,
-    payload_start: u64,
-    payload_stop: u64,
-    skip_preface: bool8
-)
-    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    dest_port: u16
+) -> DrainStep
+    requires slot_idx < |ss|::STREAM_SLOTS && used > 0 && used <= |ss|::STREAM_CAPACITY
     reaches |io|::StandardOutput
 {
-    let start_pos: u64 = match skip_preface && payload_stop - payload_start >= 24 {
-        true -> payload_start + 24,
-        false -> payload_start
+    let need_preface_check: bool8 = !work.streams.slots[slot_idx].preface_skipped;
+    let partial_preface: bool8 = need_preface_check && used < 24 && is_h2_preface_prefix(@work.streams.slots[slot_idx].bytes[..used]);
+    let full_preface: bool8 = need_preface_check && has_h2_preface(@work.streams.slots[slot_idx].bytes[..used]);
+    let result: DrainStep = match {
+        partial_preface -> DrainStep { action: 0, .. },
+        full_preface -> {
+            work.streams.slots[slot_idx].preface_skipped = true;
+            DrainStep { action: 1, consumed: 24, .. }
+        },
+        _ -> {
+            work.streams.slots[slot_idx].preface_skipped = true;
+            step_h2_frame(work, slot_idx, used, reassembled, packet_number, source_port, dest_port)
+        }
     };
-    walk_h2_frames(work, packet_number, source_port, dest_port, start_pos, payload_stop, MAX_H2_FRAMES_PER_PACKET)
+    result
 
-    machine walk_h2_frames(
+    machine step_h2_frame(
         work: @mutable ServicesWork,
+        slot_idx: u64,
+        used: u64,
+        reassembled: bool8,
         packet_number: u64,
         source_port: u16,
-        dest_port: u16,
-        frame_pos: u64,
-        limit: u64,
-        budget: u64
-    )
-        requires frame_pos <= limit && limit <= |input|::CAPACITY
+        dest_port: u16
+    ) -> DrainStep
+        requires slot_idx < |ss|::STREAM_SLOTS && used > 0 && used <= |ss|::STREAM_CAPACITY
         reaches |io|::StandardOutput
-        terminates by budget
     {
-        let rem: u64 = limit - frame_pos;
-        let wire_len: u64 = match rem >= 9 {
-            true -> |h2|::wire_size(@work.window.bytes[frame_pos..limit]),
+        let wire_len: u64 = match used >= 9 {
+            true -> |h2|::wire_size(@work.streams.slots[slot_idx].bytes[..used]),
             false -> 0
         };
-        let valid_frame: bool8 = budget > 0 && wire_len >= 9 && wire_len <= rem;
-        match valid_frame {
-            true -> {
-                let frame_type: u8 = work.window.bytes[frame_pos + 3];
-                let flags: u8 = work.window.bytes[frame_pos + 4];
-                let stream_id: u64 = (((work.window.bytes[frame_pos + 5] & 0x7fu8) as u64) << 24u64) | ((work.window.bytes[frame_pos + 6] as u64) << 16u64) | ((work.window.bytes[frame_pos + 7] as u64) << 8u64) | (work.window.bytes[frame_pos + 8] as u64);
-                let data_start: u64 = frame_pos + 9;
-                let data_stop: u64 = frame_pos + wire_len;
+        let result: DrainStep = match {
+            used < 9 -> DrainStep { action: 0, .. },
+            wire_len > |ss|::STREAM_CAPACITY -> DrainStep { action: 3, .. },
+            wire_len > used -> DrainStep { action: 0, .. },
+            _ -> {
+                let frame_type: u8 = work.streams.slots[slot_idx].bytes[3];
+                let flags: u8 = work.streams.slots[slot_idx].bytes[4];
+                let stream_id: u64 = (((work.streams.slots[slot_idx].bytes[5] & 0x7fu8) as u64) << 24u64) | ((work.streams.slots[slot_idx].bytes[6] as u64) << 16u64) | ((work.streams.slots[slot_idx].bytes[7] as u64) << 8u64) | (work.streams.slots[slot_idx].bytes[8] as u64);
                 let padded: bool8 = (flags & 0x08u8) != 0u8;
-                match frame_type == |h2|::DATA && !padded && data_stop > data_start {
-                    true -> emit_grpc_data(work, packet_number, source_port, dest_port, stream_id, data_start, data_stop),
+                let emitted: bool8 = match frame_type == |h2|::DATA && !padded && wire_len > 9 {
+                    true ->
+                        emit_grpc_data(
+                            @mutable work.line,
+                            @mutable work.pb_msg,
+                            @work.streams.slots[slot_idx].bytes[9..wire_len],
+                            packet_number,
+                            source_port,
+                            dest_port,
+                            stream_id,
+                            reassembled
+                        ),
+                    false -> false
+                };
+                match emitted {
+                    true -> {
+                        work.grpc_count = work.grpc_count +| 1;
+                    },
                     false -> {}
                 };
-            },
-            false -> {}
+                DrainStep {
+                    action: 1,
+                    consumed: wire_len,
+                    emitted: emitted,
+                    reassembled: reassembled
+                }
+            }
         };
-        let next_pos: u64 = match valid_frame {
-            true -> frame_pos + wire_len,
-            false -> limit
-        };
-        transition !valid_frame || next_pos >= limit || budget == 0 {
-            true -> {},
-            false -> walk_h2_frames(work, packet_number, source_port, dest_port, next_pos, limit, budget - 1)
-        }
+        result
     }
 
     machine emit_grpc_data(
-        work: @mutable ServicesWork,
+        line: @mutable |out|::Line,
+        pb_msg: @mutable |rpc_db|::ProtobufMessage,
+        data: @[u8],
         packet_number: u64,
         source_port: u16,
         dest_port: u16,
         stream_id: u64,
-        data_start: u64,
-        data_stop: u64
-    )
-        requires data_start <= data_stop && data_stop <= |input|::CAPACITY
+        reassembled: bool8
+    ) -> bool8
         reaches |io|::StandardOutput
     {
-        let grpc: |rpc_db|::GrpcFrame = |rpc_db|::decode_grpc_frame(@work.window.bytes[data_start..data_stop]);
-        match grpc.status == |rpc_db|::OK {
+        let grpc: |rpc_db|::GrpcFrame = |rpc_db|::decode_grpc_frame(data);
+        let emitted: bool8 = match grpc.status == |rpc_db|::OK {
             true -> {
-                let msg_start: u64 = data_start + grpc.payload_offset;
-                let msg_stop: u64 = data_start + grpc.total_length;
-                match !grpc.compressed && msg_start <= msg_stop && msg_stop <= data_stop {
+                let msg_start: u64 = grpc.payload_offset;
+                let msg_stop: u64 = grpc.total_length;
+                match !grpc.compressed && msg_start <= msg_stop && msg_stop <= data.length {
                     true -> {
-                        work.pb_msg = |rpc_db|::decode_protobuf_fields(@work.window.bytes[msg_start..msg_stop]);
+                        $pb_msg = |rpc_db|::decode_protobuf_fields(@data[msg_start..msg_stop]);
                     },
                     false -> {
-                        work.pb_msg.status = |rpc_db|::INVALID;
-                        work.pb_msg.field_count = 0;
+                        pb_msg.status = |rpc_db|::INVALID;
+                        pb_msg.field_count = 0;
                     }
                 };
-                work.grpc_count = work.grpc_count +| 1;
-                begin_row(@mutable work.line, "grpc", packet_number, source_port, dest_port);
-                append_u64_field(@mutable work.line, "stream_id", stream_id);
-                append_bool_field(@mutable work.line, "compressed", grpc.compressed);
-                append_u64_field(@mutable work.line, "message_length", grpc.message_length as u64);
-                |out|::text(@mutable work.line, ",\"fields\":[");
-                let fcount: u64 = match work.pb_msg.status == |rpc_db|::OK && work.pb_msg.field_count <= |rpc_db|::MAX_PB_FIELDS {
-                    true -> work.pb_msg.field_count,
+                begin_row(line, "grpc", packet_number, source_port, dest_port);
+                append_u64_field(line, "stream_id", stream_id);
+                append_bool_field(line, "compressed", grpc.compressed);
+                append_u64_field(line, "message_length", grpc.message_length as u64);
+                |out|::text(line, ",\"fields\":[");
+                let fcount: u64 = match pb_msg.status == |rpc_db|::OK && pb_msg.field_count <= |rpc_db|::MAX_PB_FIELDS {
+                    true -> pb_msg.field_count,
                     false -> 0
                 };
-                append_pb_fields(@mutable work.line, @work.pb_msg, 0, fcount);
-                |out|::text(@mutable work.line, "]");
-                flush_row(@mutable work.line);
+                append_pb_fields(line, pb_msg, 0, fcount);
+                |out|::text(line, "]");
+                flush_row_reassembled(line, reassembled);
+                true
             },
-            false -> {}
+            false -> false
         };
+        emitted
     }
 
     machine append_pb_fields(
@@ -543,249 +741,395 @@ machine dissect_grpc_h2(
     }
 }
 
-machine dissect_ssh(
+// Reassembled SSH-2 banner and binary packet (including SSH_MSG_KEXINIT) stepper.
+machine step_ssh(
     work: @mutable ServicesWork,
+    slot_idx: u64,
+    used: u64,
+    reassembled: bool8,
     packet_number: u64,
     source_port: u16,
-    dest_port: u16,
-    payload_start: u64,
-    payload_stop: u64
-)
-    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    dest_port: u16
+) -> DrainStep
+    requires slot_idx < |ss|::STREAM_SLOTS && used > 0 && used <= |ss|::STREAM_CAPACITY
     reaches |io|::StandardOutput
 {
-    let banner: |remote|::SshBanner = |remote|::decode_ssh_banner(@work.window.bytes[payload_start..payload_stop]);
-    match banner.status == |remote|::OK {
+    let looks_banner: bool8 = is_ssh_banner_prefix(@work.streams.slots[slot_idx].bytes[..used]);
+    let step: DrainStep = match looks_banner {
+        true -> step_ssh_banner(@mutable work.line, @work.streams.slots[slot_idx].bytes[..used], reassembled, packet_number, source_port, dest_port),
+        false -> step_ssh_binary(@mutable work.line, @work.streams.slots[slot_idx].bytes[..used], reassembled, packet_number, source_port, dest_port)
+    };
+    match step.emitted {
         true -> {
             work.ssh_count = work.ssh_count +| 1;
-            begin_row(@mutable work.line, "ssh_banner", packet_number, source_port, dest_port);
-            append_str_field(
-                @mutable work.line,
-                "proto_version",
-                @work.window.bytes[payload_start..payload_stop],
-                banner.proto_version.offset,
-                banner.proto_version.length
-            );
-            append_str_field(
-                @mutable work.line,
-                "software_version",
-                @work.window.bytes[payload_start..payload_stop],
-                banner.software_version.offset,
-                banner.software_version.length
-            );
-            flush_row(@mutable work.line);
         },
-        false -> {
-            let pkt: |remote|::SshPacket = |remote|::decode_ssh_packet(@work.window.bytes[payload_start..payload_stop]);
-            match pkt.status == |remote|::OK {
-                true -> {
-                    work.ssh_count = work.ssh_count +| 1;
-                    let pay_s: u64 = payload_start + pkt.payload_offset;
-                    let pay_e: u64 = pay_s + pkt.payload_length;
-                    let is_kex: bool8 = pkt.msg_type == 20u8 && pay_s <= pay_e && pay_e <= payload_stop;
-                    match is_kex {
-                        true -> {
-                            let kex: |remote|::SshKexInit = |remote|::decode_ssh_kexinit(@work.window.bytes[pay_s..pay_e]);
-                            match kex.status == |remote|::OK {
-                                true -> {
-                                    begin_row(@mutable work.line, "ssh_kexinit", packet_number, source_port, dest_port);
-                                    append_u64_field(@mutable work.line, "packet_length", pkt.packet_length as u64);
-                                    append_u64_field(@mutable work.line, "padding_length", pkt.padding_length as u64);
-                                    append_str_field(
-                                        @mutable work.line,
-                                        "kex_algorithms",
-                                        @work.window.bytes[pay_s..pay_e],
-                                        kex.kex_algorithms.offset,
-                                        kex.kex_algorithms.length
-                                    );
-                                    append_str_field(
-                                        @mutable work.line,
-                                        "host_key_algorithms",
-                                        @work.window.bytes[pay_s..pay_e],
-                                        kex.host_key_algorithms.offset,
-                                        kex.host_key_algorithms.length
-                                    );
-                                    append_str_field(
-                                        @mutable work.line,
-                                        "ciphers_c2s",
-                                        @work.window.bytes[pay_s..pay_e],
-                                        kex.encryption_c2s.offset,
-                                        kex.encryption_c2s.length
-                                    );
-                                    append_str_field(
-                                        @mutable work.line,
-                                        "ciphers_s2c",
-                                        @work.window.bytes[pay_s..pay_e],
-                                        kex.encryption_s2c.offset,
-                                        kex.encryption_s2c.length
-                                    );
-                                    append_str_field(@mutable work.line, "macs_c2s", @work.window.bytes[pay_s..pay_e], kex.mac_c2s.offset, kex.mac_c2s.length);
-                                    append_str_field(@mutable work.line, "macs_s2c", @work.window.bytes[pay_s..pay_e], kex.mac_s2c.offset, kex.mac_s2c.length);
-                                    flush_row(@mutable work.line);
-                                },
-                                false -> emit_ssh_generic(work, packet_number, source_port, dest_port, pkt)
-                            };
-                        },
-                        false -> emit_ssh_generic(work, packet_number, source_port, dest_port, pkt)
-                    };
-                },
-                false -> {}
-            };
-        }
+        false -> {}
     };
+    step
+
+    machine step_ssh_banner(
+        line: @mutable |out|::Line,
+        buf: @[u8],
+        reassembled: bool8,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16
+    ) -> DrainStep
+        reaches |io|::StandardOutput
+    {
+        let step: DrainStep = match buf.length < 8 {
+            true -> DrainStep { action: 0, .. },
+            false -> {
+                let banner: |remote|::SshBanner = |remote|::decode_ssh_banner(buf);
+                match {
+                    banner.status == |remote|::OK -> {
+                        begin_row(line, "ssh_banner", packet_number, source_port, dest_port);
+                        append_str_field(line, "proto_version", buf, banner.proto_version.offset, banner.proto_version.length);
+                        append_str_field(line, "software_version", buf, banner.software_version.offset, banner.software_version.length);
+                        flush_row_reassembled(line, reassembled);
+                        DrainStep {
+                            action: 1,
+                            consumed: banner.line_length,
+                            emitted: true,
+                            reassembled: reassembled
+                        }
+                    },
+                    banner.status == |remote|::SHORT && buf.length < 255 -> DrainStep { action: 0, .. },
+                    _ -> DrainStep { action: 2, .. }
+                }
+            }
+        };
+        step
+    }
+
+    machine step_ssh_binary(
+        line: @mutable |out|::Line,
+        buf: @[u8],
+        reassembled: bool8,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16
+    ) -> DrainStep
+        reaches |io|::StandardOutput
+    {
+        let pkt: |remote|::SshPacket = |remote|::decode_ssh_packet(buf);
+        let step: DrainStep = match {
+            pkt.status == |remote|::OK -> {
+                let pay_s: u64 = pkt.payload_offset;
+                let pay_e: u64 = pay_s + pkt.payload_length;
+                let is_kex: bool8 = pkt.msg_type == 20u8 && pay_s <= pay_e && pay_e <= buf.length;
+                match is_kex {
+                    true -> {
+                        let kex: |remote|::SshKexInit = |remote|::decode_ssh_kexinit(@buf[pay_s..pay_e]);
+                        match kex.status == |remote|::OK {
+                            true -> {
+                                begin_row(line, "ssh_kexinit", packet_number, source_port, dest_port);
+                                append_u64_field(line, "packet_length", pkt.packet_length as u64);
+                                append_u64_field(line, "padding_length", pkt.padding_length as u64);
+                                append_str_field(line, "kex_algorithms", @buf[pay_s..pay_e], kex.kex_algorithms.offset, kex.kex_algorithms.length);
+                                append_str_field(
+                                    line,
+                                    "host_key_algorithms",
+                                    @buf[pay_s..pay_e],
+                                    kex.host_key_algorithms.offset,
+                                    kex.host_key_algorithms.length
+                                );
+                                append_str_field(line, "ciphers_c2s", @buf[pay_s..pay_e], kex.encryption_c2s.offset, kex.encryption_c2s.length);
+                                append_str_field(line, "ciphers_s2c", @buf[pay_s..pay_e], kex.encryption_s2c.offset, kex.encryption_s2c.length);
+                                append_str_field(line, "macs_c2s", @buf[pay_s..pay_e], kex.mac_c2s.offset, kex.mac_c2s.length);
+                                append_str_field(line, "macs_s2c", @buf[pay_s..pay_e], kex.mac_s2c.offset, kex.mac_s2c.length);
+                                flush_row_reassembled(line, reassembled);
+                            },
+                            false -> emit_ssh_generic(line, packet_number, source_port, dest_port, pkt, reassembled)
+                        };
+                    },
+                    false -> emit_ssh_generic(line, packet_number, source_port, dest_port, pkt, reassembled)
+                };
+                DrainStep {
+                    action: 1,
+                    consumed: pkt.total_length,
+                    emitted: true,
+                    reassembled: reassembled
+                }
+            },
+            pkt.status == |remote|::SHORT -> {
+                let total_decl: u64 = 4 +| (pkt.packet_length as u64);
+                match buf.length >= 6 && total_decl > |ss|::STREAM_CAPACITY {
+                    true -> DrainStep { action: 3, .. },
+                    false -> DrainStep { action: 0, .. }
+                }
+            },
+            _ -> DrainStep { action: 2, .. }
+        };
+        step
+    }
 
     machine emit_ssh_generic(
-        work: @mutable ServicesWork,
+        line: @mutable |out|::Line,
         packet_number: u64,
         source_port: u16,
         dest_port: u16,
-        pkt: |remote|::SshPacket
+        pkt: |remote|::SshPacket,
+        reassembled: bool8
     )
         reaches |io|::StandardOutput
     {
-        begin_row(@mutable work.line, "ssh_packet", packet_number, source_port, dest_port);
-        append_u64_field(@mutable work.line, "packet_length", pkt.packet_length as u64);
-        append_u64_field(@mutable work.line, "padding_length", pkt.padding_length as u64);
-        append_u64_field(@mutable work.line, "msg_type", pkt.msg_type as u64);
-        flush_row(@mutable work.line);
+        begin_row(line, "ssh_packet", packet_number, source_port, dest_port);
+        append_u64_field(line, "packet_length", pkt.packet_length as u64);
+        append_u64_field(line, "padding_length", pkt.padding_length as u64);
+        append_u64_field(line, "msg_type", pkt.msg_type as u64);
+        flush_row_reassembled(line, reassembled);
     }
 }
 
-machine dissect_postgres_stream(
+// Reassembled PostgreSQL v3 message stepper.
+machine step_postgres(
     work: @mutable ServicesWork,
+    slot_idx: u64,
+    used: u64,
+    reassembled: bool8,
     packet_number: u64,
     source_port: u16,
-    dest_port: u16,
-    msg_start: u64,
-    limit: u64,
-    budget: u64
-)
-    requires msg_start <= limit && limit <= |input|::CAPACITY
+    dest_port: u16
+) -> DrainStep
+    requires slot_idx < |ss|::STREAM_SLOTS && used > 0 && used <= |ss|::STREAM_CAPACITY
     reaches |io|::StandardOutput
-    terminates by budget
 {
-    let pg: |rpc_db|::PostgresMessage = match budget > 0 && msg_start < limit {
-        true -> |rpc_db|::decode_postgres(@work.window.bytes[msg_start..limit]),
-        false -> |rpc_db|::PostgresMessage { status: |rpc_db|::SHORT, .. }
-    };
-    let ok: bool8 = pg.status == |rpc_db|::OK && pg.total_length > 0 && pg.total_length <= limit - msg_start;
-    match ok {
+    let step: DrainStep = parse_and_emit_pg(@mutable work.line, @work.streams.slots[slot_idx].bytes[..used], reassembled, packet_number, source_port, dest_port);
+    match step.emitted {
         true -> {
             work.postgres_count = work.postgres_count +| 1;
-            begin_row(@mutable work.line, "postgres", packet_number, source_port, dest_port);
-            match {
-                pg.kind == |rpc_db|::PG_SSL_REQUEST -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"ssl_request\"");
-                },
-                pg.kind == |rpc_db|::PG_STARTUP -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"startup\"");
-                    append_u64_field(@mutable work.line, "protocol_version", pg.protocol_version as u64);
-                    append_str_field(@mutable work.line, "user", @work.window.bytes[msg_start..limit], pg.user.offset, pg.user.length);
-                    append_str_field(@mutable work.line, "database", @work.window.bytes[msg_start..limit], pg.database.offset, pg.database.length);
-                },
-                _ -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"tagged\"");
-                    append_u64_field(@mutable work.line, "msg_type", pg.msg_type as u64);
-                    append_u64_field(@mutable work.line, "auth_code", pg.auth_code as u64);
-                    append_u64_field(@mutable work.line, "tx_status", pg.tx_status as u64);
-                    append_str_field(@mutable work.line, "query", @work.window.bytes[msg_start..limit], pg.query.offset, pg.query.length);
-                }
-            };
-            flush_row(@mutable work.line);
         },
         false -> {}
     };
-    let next_start: u64 = match ok {
-        true -> msg_start + pg.total_length,
-        false -> limit
-    };
-    transition !ok || next_start >= limit || budget == 0 {
-        true -> {},
-        false -> dissect_postgres_stream(work, packet_number, source_port, dest_port, next_start, limit, budget - 1)
+    step
+
+    machine parse_and_emit_pg(
+        line: @mutable |out|::Line,
+        buf: @[u8],
+        reassembled: bool8,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16
+    ) -> DrainStep
+        reaches |io|::StandardOutput
+    {
+        let pg: |rpc_db|::PostgresMessage = |rpc_db|::decode_postgres(buf);
+        let step: DrainStep = match {
+            pg.status == |rpc_db|::OK && pg.total_length > 0 && pg.total_length <= buf.length -> {
+                begin_row(line, "postgres", packet_number, source_port, dest_port);
+                match {
+                    pg.kind == |rpc_db|::PG_SSL_REQUEST -> {
+                        |out|::text(line, ",\"kind\":\"ssl_request\"");
+                    },
+                    pg.kind == |rpc_db|::PG_STARTUP -> {
+                        |out|::text(line, ",\"kind\":\"startup\"");
+                        append_u64_field(line, "protocol_version", pg.protocol_version as u64);
+                        append_str_field(line, "user", buf, pg.user.offset, pg.user.length);
+                        append_str_field(line, "database", buf, pg.database.offset, pg.database.length);
+                    },
+                    _ -> {
+                        |out|::text(line, ",\"kind\":\"tagged\"");
+                        append_u64_field(line, "msg_type", pg.msg_type as u64);
+                        append_u64_field(line, "auth_code", pg.auth_code as u64);
+                        append_u64_field(line, "tx_status", pg.tx_status as u64);
+                        append_str_field(line, "query", buf, pg.query.offset, pg.query.length);
+                    }
+                };
+                flush_row_reassembled(line, reassembled);
+                DrainStep {
+                    action: 1,
+                    consumed: pg.total_length,
+                    emitted: true,
+                    reassembled: reassembled
+                }
+            },
+            pg.status == |rpc_db|::SHORT -> {
+                let too_large: bool8 = match buf.length >= 5 {
+                    true ->
+                        match buf[0] == 0u8 {
+                            true -> be32(buf, 0) > |ss|::STREAM_CAPACITY,
+                            false -> 1 +| be32(buf, 1) > |ss|::STREAM_CAPACITY
+                        },
+                    false -> false
+                };
+                match too_large {
+                    true -> DrainStep { action: 3, .. },
+                    false -> DrainStep { action: 0, .. }
+                }
+            },
+            _ -> DrainStep { action: 2, .. }
+        };
+        step
     }
 }
 
-machine dissect_mysql(
+// Reassembled MySQL wire packet stepper.
+machine step_mysql(
     work: @mutable ServicesWork,
+    slot_idx: u64,
+    used: u64,
+    reassembled: bool8,
     packet_number: u64,
     source_port: u16,
-    dest_port: u16,
-    payload_start: u64,
-    payload_stop: u64
-)
-    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    dest_port: u16
+) -> DrainStep
+    requires slot_idx < |ss|::STREAM_SLOTS && used > 0 && used <= |ss|::STREAM_CAPACITY
     reaches |io|::StandardOutput
 {
-    let is_srv: bool8 = source_port == 3306u16;
-    let pkt: |rpc_db|::MysqlPacket = |rpc_db|::decode_mysql(@work.window.bytes[payload_start..payload_stop], is_srv);
-    match pkt.status == |rpc_db|::OK {
+    let step: DrainStep = parse_and_emit_mysql(
+        @mutable work.line,
+        @work.streams.slots[slot_idx].bytes[..used],
+        reassembled,
+        packet_number,
+        source_port,
+        dest_port
+    );
+    match step.emitted {
         true -> {
             work.mysql_count = work.mysql_count +| 1;
-            begin_row(@mutable work.line, "mysql", packet_number, source_port, dest_port);
-            append_u64_field(@mutable work.line, "sequence_id", pkt.sequence_id as u64);
-            append_u64_field(@mutable work.line, "payload_length", pkt.payload_length as u64);
-            match {
-                pkt.kind == |rpc_db|::MYSQL_GREETING -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"greeting\"");
-                    append_u64_field(@mutable work.line, "protocol_version", pkt.protocol_version as u64);
-                    append_u64_field(@mutable work.line, "connection_id", pkt.connection_id as u64);
-                    append_str_field(
-                        @mutable work.line,
-                        "server_version",
-                        @work.window.bytes[payload_start..payload_stop],
-                        pkt.server_version.offset,
-                        pkt.server_version.length
-                    );
-                },
-                pkt.kind == |rpc_db|::MYSQL_COMMAND -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"command\"");
-                    append_u64_field(@mutable work.line, "command", pkt.command as u64);
-                    append_str_field(@mutable work.line, "query", @work.window.bytes[payload_start..payload_stop], pkt.query.offset, pkt.query.length);
-                },
-                pkt.kind == |rpc_db|::MYSQL_ERR -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"err\"");
-                    append_u64_field(@mutable work.line, "error_code", pkt.error_code as u64);
-                },
-                pkt.kind == |rpc_db|::MYSQL_EOF -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"eof\"");
-                },
-                _ -> {
-                    |out|::text(@mutable work.line, ",\"kind\":\"ok\"");
-                }
-            };
-            flush_row(@mutable work.line);
         },
         false -> {}
     };
+    step
+
+    machine parse_and_emit_mysql(
+        line: @mutable |out|::Line,
+        buf: @[u8],
+        reassembled: bool8,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16
+    ) -> DrainStep
+        reaches |io|::StandardOutput
+    {
+        let is_srv: bool8 = source_port == 3306u16;
+        let pkt: |rpc_db|::MysqlPacket = |rpc_db|::decode_mysql(buf, is_srv);
+        let step: DrainStep = match {
+            pkt.status == |rpc_db|::OK && pkt.total_length > 0 && pkt.total_length <= buf.length -> {
+                begin_row(line, "mysql", packet_number, source_port, dest_port);
+                append_u64_field(line, "sequence_id", pkt.sequence_id as u64);
+                append_u64_field(line, "payload_length", pkt.payload_length as u64);
+                match {
+                    pkt.kind == |rpc_db|::MYSQL_GREETING -> {
+                        |out|::text(line, ",\"kind\":\"greeting\"");
+                        append_u64_field(line, "protocol_version", pkt.protocol_version as u64);
+                        append_u64_field(line, "connection_id", pkt.connection_id as u64);
+                        append_str_field(line, "server_version", buf, pkt.server_version.offset, pkt.server_version.length);
+                    },
+                    pkt.kind == |rpc_db|::MYSQL_COMMAND -> {
+                        |out|::text(line, ",\"kind\":\"command\"");
+                        append_u64_field(line, "command", pkt.command as u64);
+                        append_str_field(line, "query", buf, pkt.query.offset, pkt.query.length);
+                    },
+                    pkt.kind == |rpc_db|::MYSQL_ERR -> {
+                        |out|::text(line, ",\"kind\":\"err\"");
+                        append_u64_field(line, "error_code", pkt.error_code as u64);
+                    },
+                    pkt.kind == |rpc_db|::MYSQL_EOF -> {
+                        |out|::text(line, ",\"kind\":\"eof\"");
+                    },
+                    _ -> {
+                        |out|::text(line, ",\"kind\":\"ok\"");
+                    }
+                };
+                flush_row_reassembled(line, reassembled);
+                DrainStep {
+                    action: 1,
+                    consumed: pkt.total_length,
+                    emitted: true,
+                    reassembled: reassembled
+                }
+            },
+            pkt.status == |rpc_db|::SHORT -> {
+                let total_decl: u64 = 4 +| (pkt.payload_length as u64);
+                match buf.length >= 4 && total_decl > |ss|::STREAM_CAPACITY {
+                    true -> DrainStep { action: 3, .. },
+                    false -> DrainStep { action: 0, .. }
+                }
+            },
+            _ -> DrainStep { action: 2, .. }
+        };
+        step
+    }
 }
 
-machine dissect_smb2(
+// Reassembled SMB2/3 NetBIOS-framed header stepper.
+machine step_smb2(
     work: @mutable ServicesWork,
+    slot_idx: u64,
+    used: u64,
+    reassembled: bool8,
     packet_number: u64,
     source_port: u16,
-    dest_port: u16,
-    payload_start: u64,
-    payload_stop: u64
-)
-    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    dest_port: u16
+) -> DrainStep
+    requires slot_idx < |ss|::STREAM_SLOTS && used > 0 && used <= |ss|::STREAM_CAPACITY
     reaches |io|::StandardOutput
 {
-    let hdr: |rpc_db|::Smb2Header = |rpc_db|::decode_smb2(@work.window.bytes[payload_start..payload_stop]);
-    match hdr.status == |rpc_db|::OK {
+    let step: DrainStep = parse_and_emit_smb2(
+        @mutable work.line,
+        @work.streams.slots[slot_idx].bytes[..used],
+        reassembled,
+        packet_number,
+        source_port,
+        dest_port
+    );
+    match step.emitted {
         true -> {
             work.smb2_count = work.smb2_count +| 1;
-            begin_row(@mutable work.line, "smb2", packet_number, source_port, dest_port);
-            append_u64_field(@mutable work.line, "command", hdr.command as u64);
-            append_bool_field(@mutable work.line, "is_response", hdr.is_response);
-            append_u64_field(@mutable work.line, "nt_status", hdr.nt_status as u64);
-            append_u64_field(@mutable work.line, "credits", hdr.credits as u64);
-            append_u64_field(@mutable work.line, "message_id", hdr.message_id);
-            append_u64_field(@mutable work.line, "tree_id", hdr.tree_id as u64);
-            append_u64_field(@mutable work.line, "session_id", hdr.session_id);
-            flush_row(@mutable work.line);
         },
         false -> {}
     };
+    step
+
+    machine parse_and_emit_smb2(
+        line: @mutable |out|::Line,
+        buf: @[u8],
+        reassembled: bool8,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16
+    ) -> DrainStep
+        reaches |io|::StandardOutput
+    {
+        let hdr: |rpc_db|::Smb2Header = |rpc_db|::decode_smb2(buf);
+        let step: DrainStep = match {
+            hdr.status == |rpc_db|::OK -> {
+                let pdu_len: u64 = match hdr.has_netbios {
+                    true -> 4 +| (hdr.netbios_length as u64),
+                    false -> buf.length
+                };
+                let wait_pdu: bool8 = hdr.has_netbios && pdu_len <= |ss|::STREAM_CAPACITY && pdu_len > buf.length;
+                match wait_pdu {
+                    true -> DrainStep { action: 0, .. },
+                    false -> {
+                        begin_row(line, "smb2", packet_number, source_port, dest_port);
+                        append_u64_field(line, "command", hdr.command as u64);
+                        append_bool_field(line, "is_response", hdr.is_response);
+                        append_u64_field(line, "nt_status", hdr.nt_status as u64);
+                        append_u64_field(line, "credits", hdr.credits as u64);
+                        append_u64_field(line, "message_id", hdr.message_id);
+                        append_u64_field(line, "tree_id", hdr.tree_id as u64);
+                        append_u64_field(line, "session_id", hdr.session_id);
+                        flush_row_reassembled(line, reassembled);
+                        match pdu_len > 0 && pdu_len <= buf.length {
+                            true -> DrainStep {
+                                    action: 1,
+                                    consumed: pdu_len,
+                                    emitted: true,
+                                    reassembled: reassembled
+                                },
+                            false -> DrainStep { action: 2, emitted: true, reassembled: reassembled, .. }
+                        }
+                    }
+                }
+            },
+            hdr.status == |rpc_db|::SHORT -> DrainStep { action: 0, .. },
+            _ -> DrainStep { action: 2, .. }
+        };
+        step
+    }
 }
 
 machine dissect_smtp(
@@ -1036,5 +1380,9 @@ machine emit_summary(
     append_u64_field(@mutable work.line, "rtp", work.rtp_count);
     append_u64_field(@mutable work.line, "rtcp", work.rtcp_count);
     append_u64_field(@mutable work.line, "dtls", work.dtls_count);
+    append_u64_field(@mutable work.line, "stream_reassembled", work.stream_reassembled);
+    append_u64_field(@mutable work.line, "stream_gaps", work.streams.gaps);
+    append_u64_field(@mutable work.line, "stream_overflows", work.streams.overflows);
+    append_u64_field(@mutable work.line, "stream_duplicates", work.streams.duplicates);
     flush_row(@mutable work.line);
 }
