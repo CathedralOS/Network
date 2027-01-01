@@ -1,0 +1,648 @@
+// Live IPv6 UDP peer integration test for pure-Omega RFC 8415 DHCPv6 (`clients/dhcpv6`)
+// directly against external `dnsmasq` over an isolated private veth pair (zero C FFI).
+// Exercises SOLICIT -> ADVERTISE -> adversarial XID/clock/StatusCode refusals ->
+// REQUEST -> REPLY (BOUND) -> T1 RENEW -> REPLY -> RELEASE -> REPLY (IDLE),
+// recording every wire packet with valid RFC 8200 IPv6+UDP checksums into a PCAP for TShark.
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fsh;
+use {system}/network/network.omg as net;
+use {network_dhcpv6_client}/client.omg as dhcp;
+use {network_dhcpv6_client}/wire.omg as dwire;
+
+// Client Ethernet MAC matching the isolated `dh6-cli` veth endpoint (02:00:00:00:00:22).
+const CLIENT_MAC: [u8; 6] = [0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x22u8];
+
+// RFC 8415 All_DHCP_Relay_Agents_and_Servers multicast address: ff02::1:2
+const ALL_DHCP_SERVERS: [u8; 16] = [
+    0xffu8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8
+];
+
+// Expected DNS server configured in dnsmasq: fd00:db8::53
+const EXPECTED_DNS: [u8; 16] = [
+    0xfdu8, 0x00u8, 0x0du8, 0xb8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x53u8
+];
+
+data PcapBuf {
+    bytes: [u8; 32768];
+    len: u64;
+    seq: u32;
+}
+
+machine put_le16(
+    buf: @mutable [u8],
+    off: u64,
+    val: u16
+)
+    requires off <= buf.length && buf.length - off >= 2
+    reaches none
+{
+    buf[off] = (val & 0xffu16) as u8;
+    buf[off + 1] = ((val >> 8u16) & 0xffu16) as u8;
+}
+
+machine put_le32(
+    buf: @mutable [u8],
+    off: u64,
+    val: u32
+)
+    requires off <= buf.length && buf.length - off >= 4
+    reaches none
+{
+    buf[off] = (val & 0xffu32) as u8;
+    buf[off + 1] = ((val >> 8u32) & 0xffu32) as u8;
+    buf[off + 2] = ((val >> 16u32) & 0xffu32) as u8;
+    buf[off + 3] = ((val >> 24u32) & 0xffu32) as u8;
+}
+
+machine put_be16(
+    buf: @mutable [u8],
+    off: u64,
+    val: u16
+)
+    requires off <= buf.length && buf.length - off >= 2
+    reaches none
+{
+    buf[off] = ((val >> 8u16) & 0xffu16) as u8;
+    buf[off + 1] = (val & 0xffu16) as u8;
+}
+
+machine pcap_init(
+    p: @mutable PcapBuf
+)
+    reaches none
+{
+    // Standard microsecond PCAP global header with LINKTYPE_RAW (101).
+    put_le32(@mutable p.bytes[..], 0, 0xa1b2c3d4u32);
+    put_le16(@mutable p.bytes[..], 4, 2u16);
+    put_le16(@mutable p.bytes[..], 6, 4u16);
+    put_le32(@mutable p.bytes[..], 8, 0u32);
+    put_le32(@mutable p.bytes[..], 12, 0u32);
+    put_le32(@mutable p.bytes[..], 16, 65535u32);
+    put_le32(@mutable p.bytes[..], 20, 101u32);
+    p.len = 24;
+    p.seq = 1u32;
+}
+
+machine sum_words(
+    data: @[u8],
+    pos: u64,
+    end: u64,
+    acc: u32
+) -> u32
+    requires pos <= end && end <= data.length && end <= 32768
+    terminates by end - pos
+    reaches none
+{
+    transition {
+        pos >= end -> acc,
+        pos + 1 >= end -> acc +% ((data[pos] as u32) << 8u32),
+        _ -> sum_words(data, pos + 2, end, acc +% (((data[pos] as u32) << 8u32) | (data[pos + 1] as u32)))
+    }
+}
+
+machine fold_checksum(
+    sum: u32
+) -> u16
+    reaches none
+{
+    let s1: u32 = (sum & 0xffffu32) +% (sum >> 16u32);
+    let s2: u32 = (s1 & 0xffffu32) +% (s1 >> 16u32);
+    let inv: u16 = ((s2 ^ 0xffffu32) & 0xffffu32) as u16;
+    transition inv == 0u16 {
+        true -> 0xffffu16,
+        false -> inv
+    }
+}
+
+machine pcap_record_udp6(
+    p: @mutable PcapBuf,
+    src_ip: @[u8; 16],
+    dst_ip: @[u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    payload: @[u8]
+)
+    reaches none
+{
+    let ok: bool8 = payload.length <= 2048 && p.len <= 30000;
+    transition !ok {
+        true -> {},
+        false -> write_rec(p, src_ip, dst_ip, src_port, dst_port, payload)
+    }
+
+    machine write_rec(
+        p: @mutable PcapBuf,
+        src_ip: @[u8; 16],
+        dst_ip: @[u8; 16],
+        src_port: u16,
+        dst_port: u16,
+        payload: @[u8]
+    )
+        requires payload.length <= 2048 && p.len <= 30000
+    {
+        let udp_len: u64 = 8 + payload.length;
+        let frame_len: u64 = 40 + udp_len;
+        let off: u64 = p.len;
+        // PCAP record header (16B)
+        put_le32(@mutable p.bytes[..], off, 1735689600u32);
+        put_le32(@mutable p.bytes[..], off + 4, p.seq *% 10000u32);
+        put_le32(@mutable p.bytes[..], off + 8, frame_len as u32);
+        put_le32(@mutable p.bytes[..], off + 12, frame_len as u32);
+        let ip_off: u64 = off + 16;
+        // IPv6 header (40B)
+        p.bytes[ip_off] = 0x60u8;
+        p.bytes[ip_off + 1] = 0u8;
+        p.bytes[ip_off + 2] = 0u8;
+        p.bytes[ip_off + 3] = 0u8;
+        put_be16(@mutable p.bytes[..], ip_off + 4, udp_len as u16);
+        p.bytes[ip_off + 6] = 17u8; // UDP
+        p.bytes[ip_off + 7] = 1u8; // Hop Limit
+        _ = |slice|::copy_range::<u8>(@src_ip[..], @mutable p.bytes[..], 0, ip_off + 8, 16);
+        _ = |slice|::copy_range::<u8>(@dst_ip[..], @mutable p.bytes[..], 0, ip_off + 24, 16);
+        let udp_off: u64 = ip_off + 40;
+        put_be16(@mutable p.bytes[..], udp_off, src_port);
+        put_be16(@mutable p.bytes[..], udp_off + 2, dst_port);
+        put_be16(@mutable p.bytes[..], udp_off + 4, udp_len as u16);
+        put_be16(@mutable p.bytes[..], udp_off + 6, 0u16);
+        _ = |slice|::copy_range::<u8>(payload, @mutable p.bytes[..], 0, udp_off + 8, payload.length);
+        // RFC 8200 §8.1 IPv6 UDP checksum over pseudo-header + UDP header + payload.
+        let s_addr: u32 = sum_words(@p.bytes[..], ip_off + 8, ip_off + 40, 0u32);
+        let s_pseudo: u32 = s_addr +% (udp_len as u32) +% 17u32;
+        let s_total: u32 = sum_words(@p.bytes[..], udp_off, udp_off + udp_len, s_pseudo);
+        let csum: u16 = fold_checksum(s_total);
+        put_be16(@mutable p.bytes[..], udp_off + 6, csum);
+        p.len = off + 16 + frame_len;
+        p.seq = p.seq +% 1u32;
+    }
+}
+
+machine write_file_all(
+    path: @[u8],
+    content: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+{
+    let valid_path: bool8 = path.length > 0 && |obs|::no_nul(path);
+    transition !valid_path {
+        true -> false,
+        false -> blocks? write_validated(path as + |fsh|::Path, content)
+    }
+
+    machine write_validated(
+        p: @[u8] in |fsh|::Path,
+        content: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+    {
+        let res: |fs|::UnitResult = blocks? |fs|::Filesystem::write_all(p, content);
+        let ok: bool8 = match res {
+            |fs|::UnitResult::Ok -> true,
+            _ -> false
+        };
+        ok
+    }
+}
+
+machine parse_decimal_u32(
+    bytes: @[u8]
+) -> u32
+    reaches none
+{
+    transition bytes.length == 0 || bytes.length > 9 {
+        true -> 0u32,
+        false -> scan(bytes, 0, 0u32)
+    }
+
+    machine scan(
+        b: @[u8],
+        idx: u64,
+        acc: u32
+    ) -> u32
+        requires idx <= b.length && b.length <= 9
+        terminates by b.length - idx
+    {
+        transition idx >= b.length {
+            true -> acc,
+            false -> step(b, idx, acc)
+        }
+    }
+
+    machine step(
+        b: @[u8],
+        idx: u64,
+        acc: u32
+    ) -> u32
+        requires idx < b.length && b.length <= 9
+        terminates by b.length - idx
+    {
+        let ch: u8 = b[idx];
+        transition ch < 48u8 || ch > 57u8 {
+            true -> 0u32,
+            false -> scan(b, idx + 1, (acc *% 10u32) +% ((ch - 48u8) as u32))
+        }
+    }
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine parse_hex16(
+    hex: @[u8],
+    out: @mutable [u8; 16]
+) -> bool8
+    reaches none
+{
+    transition hex.length != 32 {
+        true -> false,
+        false -> loop_hex(hex, 0, out)
+    }
+
+    machine loop_hex(
+        hex: @[u8],
+        idx: u64,
+        out: @mutable [u8; 16]
+    ) -> bool8
+        requires hex.length == 32 && idx <= 16
+        terminates by 16 - idx
+    {
+        transition idx == 16 {
+            true -> true,
+            false -> step_hex(hex, idx, out)
+        }
+    }
+
+    machine step_hex(
+        hex: @[u8],
+        idx: u64,
+        out: @mutable [u8; 16]
+    ) -> bool8
+        requires hex.length == 32 && idx < 16
+        terminates by 16 - idx
+    {
+        let hi: u8 = hex_nibble(hex[idx * 2]);
+        let lo: u8 = hex_nibble(hex[idx * 2 + 1]);
+        let ok: bool8 = hi <= 15u8 && lo <= 15u8;
+        match ok {
+            true -> {
+                out[idx] = (hi << 4u8) | lo;
+            },
+            false -> {}
+        };
+        transition !ok {
+            true -> false,
+            false -> loop_hex(hex, idx + 1, out)
+        }
+    }
+}
+
+data RecvPacket {
+    ok: bool8;
+    len: u64;
+    peer: |net|::EndpointAddress;
+    bytes: [u8; 1500];
+}
+
+// Send one DHCPv6 client packet to All_DHCP_Servers (ff02::1:2:547) and wait for a dnsmasq reply.
+machine exchange_dhcpv6(
+    sock: @|net|::DatagramSocket,
+    cli_ip: @[u8; 16],
+    mcast_dst: |net|::EndpointAddress,
+    tx_bytes: @[u8],
+    pcap: @mutable PcapBuf
+) -> RecvPacket
+    blocks?
+    terminates?
+{
+    pcap_record_udp6(pcap, cli_ip, @ALL_DHCP_SERVERS, 546u16, 547u16, tx_bytes);
+    let sent_ok: bool8 = match blocks? |net|::NetworkService::send_datagram_to(sock, mcast_dst, tx_bytes) {
+        |net|::TransferOutcome::Ok { count } -> count == tx_bytes.length,
+        _ -> false
+    };
+    transition !sent_ok {
+        true -> RecvPacket { .. },
+        false -> blocks? recv_reply(sock, cli_ip, pcap)
+    }
+
+    machine recv_reply(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        pcap: @mutable PcapBuf
+    ) -> RecvPacket
+        blocks?
+        terminates?
+    {
+        mutable out: RecvPacket;
+        match blocks? |net|::NetworkService::receive_datagram(sock, @mutable out.bytes[..], 1500) {
+            |net|::DatagramReceiveOutcome::Ok { count, peer } -> {
+                match count > 0 && count <= 1500 {
+                    true -> {
+                        out.ok = true;
+                        out.len = count;
+                        out.peer = peer;
+                        pcap_record_udp6(pcap, @peer.octets, cli_ip, peer.port, 546u16, @out.bytes[0..count]);
+                    },
+                    false -> {}
+                };
+            },
+            _ -> {}
+        };
+        move out
+    }
+}
+
+machine run_dhcpv6_peer(
+    ifindex: u32,
+    cli_ip: @[u8; 16],
+    pcap_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let local_ep: |net|::EndpointAddress = |net|::EndpointAddress {
+        family: |net|::AddressFamily::Ipv6,
+        octets: $cli_ip,
+        port: 546u16,
+        scope_id: ifindex
+    };
+    let mcast_ep: |net|::EndpointAddress = |net|::EndpointAddress {
+        family: |net|::AddressFamily::Ipv6,
+        octets: ALL_DHCP_SERVERS,
+        port: 547u16,
+        scope_id: ifindex
+    };
+    let result_code: i32 = match blocks? |net|::NetworkService::bind_datagram(local_ep) {
+        |net|::DatagramSocketOutcome::Ok { socket } -> {
+            let code: i32 = blocks? drive_lifecycle(@socket, cli_ip, mcast_ep, pcap_path);
+            _ = blocks? |net|::NetworkService::close_datagram(move socket);
+            code
+        },
+        _ -> 10
+    };
+    result_code
+
+    machine drive_lifecycle(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        mcast_ep: |net|::EndpointAddress,
+        pcap_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        mutable pcap: PcapBuf;
+        pcap_init(@mutable pcap);
+
+        // 1. Initialize pure RFC 8415 DHCPv6 client with MAC 02:00:00:00:00:22 and IAID 0x11223344.
+        mutable cli: |dhcp|::Client = |dhcp|::init(@CLIENT_MAC, 0x11223344u32);
+        let started: bool8 = |dhcp|::start_solicit(@mutable cli, 0x00abc123u32, 1000);
+        let sol: |dhcp|::OutPacket = |dhcp|::poll(@mutable cli, 1000);
+        let sol_ok: bool8 = started && sol.size > 0 && sol.size <= 512 && sol.msg_type == |dwire|::MSG_SOLICIT;
+        transition !sol_ok {
+            true -> 11,
+            false -> blocks? step_advertise(sock, cli_ip, mcast_ep, @mutable cli, @sol.bytes[0..sol.size], @mutable pcap, pcap_path)
+        }
+    }
+
+    machine step_advertise(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        mcast_ep: |net|::EndpointAddress,
+        cli: @mutable |dhcp|::Client,
+        sol_bytes: @[u8],
+        pcap: @mutable PcapBuf,
+        pcap_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        // 2. Send SOLICIT to live dnsmasq and receive ADVERTISE.
+        let adv: RecvPacket = blocks? exchange_dhcpv6(sock, cli_ip, mcast_ep, sol_bytes, pcap);
+        transition !adv.ok || adv.len < 8 || adv.len > 1500 {
+            true -> 12,
+            false -> blocks? check_adversarial_and_request(sock, cli_ip, mcast_ep, cli, @adv.bytes[0..adv.len], pcap, pcap_path)
+        }
+    }
+
+    machine check_adversarial_and_request(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        mcast_ep: |net|::EndpointAddress,
+        cli: @mutable |dhcp|::Client,
+        adv_bytes: @[u8],
+        pcap: @mutable PcapBuf,
+        pcap_path: @[u8]
+    ) -> i32
+        requires adv_bytes.length >= 8 && adv_bytes.length <= 1500
+        blocks?
+        terminates?
+    {
+        // 2a. Adversarial refusal: backward clock MUST return EV_CLOCK without mutating phase.
+        let ev_clk: u8 = |dhcp|::input(cli, adv_bytes, 500);
+        // 2b. Adversarial refusal: flipped XID byte MUST return EV_IGNORED without mutating phase.
+        mutable bad_xid: [u8; 1500];
+        _ = |slice|::copy_range::<u8>(adv_bytes, @mutable bad_xid[..], 0, 0, adv_bytes.length);
+        bad_xid[3] = bad_xid[3] ^ 0xffu8;
+        let ev_xid: u8 = |dhcp|::input(cli, @bad_xid[0..adv_bytes.length], 1050);
+        // 2c. Adversarial refusal: appended OPT_STATUS_CODE=NoAddrsAvail(2) MUST return EV_REJECTED.
+        mutable bad_st: [u8; 1516];
+        _ = |slice|::copy_range::<u8>(adv_bytes, @mutable bad_st[..], 0, 0, adv_bytes.length);
+        let st_off: u64 = adv_bytes.length;
+        bad_st[st_off] = 0u8;
+        bad_st[st_off + 1] = 13u8; // OPT_STATUS_CODE
+        bad_st[st_off + 2] = 0u8;
+        bad_st[st_off + 3] = 2u8;
+        bad_st[st_off + 4] = 0u8;
+        bad_st[st_off + 5] = 2u8; // NoAddrsAvail
+        let ev_st: u8 = |dhcp|::input(cli, @bad_st[0..(st_off + 6)], 1060);
+        let adv_refusals_ok: bool8 = ev_clk == |dhcp|::EV_CLOCK && ev_xid == |dhcp|::EV_IGNORED && ev_st == |dhcp|::EV_REJECTED && cli.phase == |dhcp|::PHASE_SOLICITING;
+
+        // 3. Feed genuine dnsmasq ADVERTISE -> transitions to PHASE_REQUESTING, emit REQUEST.
+        let ev_adv: u8 = |dhcp|::input(cli, adv_bytes, 1100);
+        let req: |dhcp|::OutPacket = |dhcp|::poll(cli, 1100);
+        let req_ok: bool8 = adv_refusals_ok && ev_adv == |dhcp|::EV_ACCEPTED && cli.phase == |dhcp|::PHASE_REQUESTING && req.size > 0 && req.size <= 512
+            && req.msg_type == |dwire|::MSG_REQUEST;
+        transition !req_ok {
+            true -> 13,
+            false -> blocks? step_bind(sock, cli_ip, mcast_ep, cli, @req.bytes[0..req.size], pcap, pcap_path)
+        }
+    }
+
+    machine step_bind(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        mcast_ep: |net|::EndpointAddress,
+        cli: @mutable |dhcp|::Client,
+        req_bytes: @[u8],
+        pcap: @mutable PcapBuf,
+        pcap_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        // 4. Send REQUEST to live dnsmasq -> receive REPLY -> BOUND!
+        let rep: RecvPacket = blocks? exchange_dhcpv6(sock, cli_ip, mcast_ep, req_bytes, pcap);
+        let ev_rep: u8 = match rep.ok && rep.len > 0 && rep.len <= 1500 {
+            true -> |dhcp|::input(cli, @rep.bytes[0..rep.len], 1200),
+            false -> |dhcp|::EV_NONE
+        };
+        // Verify assigned address lies inside fd00:db8::100..fd00:db8::200 and DNS_SERVERS == fd00:db8::53!
+        let addr_oct: [u8; 16] = cli.lease.address.octets;
+        let in_prefix: bool8 = addr_oct[0] == 0xfdu8 && addr_oct[1] == 0x00u8 && addr_oct[2] == 0x0du8 && addr_oct[3] == 0xb8u8 && addr_oct[4] == 0u8
+            && addr_oct[5] == 0u8 && addr_oct[6] == 0u8 && addr_oct[7] == 0u8 && addr_oct[8] == 0u8 && addr_oct[9] == 0u8 && addr_oct[10] == 0u8
+            && addr_oct[11] == 0u8 && addr_oct[12] == 0u8 && addr_oct[13] == 0u8;
+        let host_word: u16 = ((addr_oct[14] as u16) << 8u16) | (addr_oct[15] as u16);
+        let in_range: bool8 = in_prefix && host_word >= 0x0100u16 && host_word <= 0x0200u16;
+        let dns_ok: bool8 = cli.lease.dns_count >= 1 && |slice|::bytes_equal(@cli.lease.dns_servers[0].octets[..], @EXPECTED_DNS[..]);
+        let bound_ok: bool8 = ev_rep == |dhcp|::EV_ACCEPTED && cli.phase == |dhcp|::PHASE_BOUND && cli.lease.active && in_range && dns_ok && cli.lease.t1_deadline > 1200
+            && cli.lease.t1_deadline <= cli.lease.t2_deadline && cli.lease.t2_deadline <= cli.lease.valid_deadline;
+        transition !bound_ok {
+            true -> 14,
+            false -> blocks? step_renew(sock, cli_ip, mcast_ep, cli, cli.lease.valid_deadline, pcap, pcap_path)
+        }
+    }
+
+    machine step_renew(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        mcast_ep: |net|::EndpointAddress,
+        cli: @mutable |dhcp|::Client,
+        prev_valid: u64,
+        pcap: @mutable PcapBuf,
+        pcap_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        // 5. Advance client clock to T1 -> emit RENEW -> live dnsmasq REPLY -> extended valid_deadline!
+        let t_renew: u64 = cli.lease.t1_deadline;
+        let ren: |dhcp|::OutPacket = |dhcp|::poll(cli, t_renew);
+        let ren_pkt_ok: bool8 = cli.phase == |dhcp|::PHASE_RENEWING && ren.size > 0 && ren.size <= 512 && ren.msg_type == |dwire|::MSG_RENEW;
+        transition !ren_pkt_ok {
+            true -> 15,
+            false -> blocks? finish_renew_and_release(sock, cli_ip, mcast_ep, cli, @ren.bytes[0..ren.size], t_renew, prev_valid, pcap, pcap_path)
+        }
+    }
+
+    machine finish_renew_and_release(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        mcast_ep: |net|::EndpointAddress,
+        cli: @mutable |dhcp|::Client,
+        ren_bytes: @[u8],
+        t_renew: u64,
+        prev_valid: u64,
+        pcap: @mutable PcapBuf,
+        pcap_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let ren_rep: RecvPacket = blocks? exchange_dhcpv6(sock, cli_ip, mcast_ep, ren_bytes, pcap);
+        let t_ack: u64 = t_renew +| 50;
+        let ev_ren: u8 = match ren_rep.ok && ren_rep.len > 0 && ren_rep.len <= 1500 {
+            true -> |dhcp|::input(cli, @ren_rep.bytes[0..ren_rep.len], t_ack),
+            false -> |dhcp|::EV_NONE
+        };
+        let renewed_ok: bool8 = ev_ren == |dhcp|::EV_ACCEPTED && cli.phase == |dhcp|::PHASE_BOUND && cli.lease.active && cli.lease.valid_deadline > prev_valid;
+
+        // 6. Explicit RFC 8415 RELEASE with a fresh 24-bit XID -> live dnsmasq REPLY -> PHASE_IDLE!
+        let t_rel: u64 = t_ack +| 100;
+        let rel_started: bool8 = renewed_ok && |dhcp|::start_release(cli, 0x00def456u32, t_rel);
+        let rel: |dhcp|::OutPacket = match rel_started {
+            true -> |dhcp|::poll(cli, t_rel),
+            false -> |dhcp|::OutPacket { .. }
+        };
+        let rel_pkt_ok: bool8 = rel_started && rel.size > 0 && rel.size <= 512 && rel.msg_type == |dwire|::MSG_RELEASE;
+        transition !rel_pkt_ok {
+            true -> 16,
+            false -> blocks? complete_release(sock, cli_ip, mcast_ep, cli, @rel.bytes[0..rel.size], t_rel +| 50, pcap, pcap_path)
+        }
+    }
+
+    machine complete_release(
+        sock: @|net|::DatagramSocket,
+        cli_ip: @[u8; 16],
+        mcast_ep: |net|::EndpointAddress,
+        cli: @mutable |dhcp|::Client,
+        rel_bytes: @[u8],
+        t_done: u64,
+        pcap: @mutable PcapBuf,
+        pcap_path: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let rel_rep: RecvPacket = blocks? exchange_dhcpv6(sock, cli_ip, mcast_ep, rel_bytes, pcap);
+        let ev_rel: u8 = match rel_rep.ok && rel_rep.len > 0 && rel_rep.len <= 1500 {
+            true -> |dhcp|::input(cli, @rel_rep.bytes[0..rel_rep.len], t_done),
+            false -> |dhcp|::EV_NONE
+        };
+        let released_ok: bool8 = ev_rel == |dhcp|::EV_ACCEPTED && cli.phase == |dhcp|::PHASE_IDLE && !cli.lease.active;
+        let wrote_pcap: bool8 = match released_ok && pcap.len <= 32768 {
+            true -> blocks? write_file_all(pcap_path, @pcap.bytes[0..pcap.len]),
+            false -> false
+        };
+        transition {
+            !released_ok -> 17,
+            !wrote_pcap -> 18,
+            _ -> 0
+        }
+    }
+}
+
+machine read_arg_slice(
+    index: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+{
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buf);
+    let out: u64 = match r {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= buf.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    out
+}
+
+public machine main()
+    blocks?
+    terminates?
+{
+    mutable arg_if: [u8; 32];
+    mutable arg_ip: [u8; 64];
+    mutable arg_pcap: [u8; 512];
+    let n_if: u64 = read_arg_slice(1, @mutable arg_if[..]);
+    let n_ip: u64 = read_arg_slice(2, @mutable arg_ip[..]);
+    let n_pcap: u64 = read_arg_slice(3, @mutable arg_pcap[..]);
+    let ifindex: u32 = match n_if > 0 && n_if <= 32 {
+        true -> parse_decimal_u32(@arg_if[0..n_if]),
+        false -> 0u32
+    };
+    mutable cli_ip: [u8; 16];
+    let ip_ok: bool8 = n_ip == 32 && parse_hex16(@arg_ip[0..32], @mutable cli_ip);
+    let code: i32 = match ifindex > 0u32 && ip_ok && n_pcap > 0 && n_pcap <= 512 {
+        true -> blocks? run_dhcpv6_peer(ifindex, @cli_ip, @arg_pcap[0..n_pcap]),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}

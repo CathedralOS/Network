@@ -32,12 +32,16 @@ public const HW_ETHERNET: u16 = 1;
 public const MAX_DUID_LEN: u64 = 64;
 public const MAX_DNS_SERVERS: u64 = 4;
 
-public data Duid [copy] {
+public data Duid [copy]
+    requires self.length <= MAX_DUID_LEN
+{
     # 1 length: u64;
     # 2 bytes: [u8; 64];
 }
 
-public data DecodedMessage [copy] {
+public data DecodedMessage [copy]
+    requires self.dns_count <= MAX_DNS_SERVERS
+{
     # 1 status: u8;
     # 2 msg_type: u8;
     # 3 xid: u32; // 24-bit transaction ID
@@ -88,13 +92,9 @@ public machine duid_equal(
 ) -> bool8
     reaches none
 {
-    let cap: u64 = match first.length <= MAX_DUID_LEN {
-        true -> first.length,
-        false -> MAX_DUID_LEN
-    };
-    transition first.length != second.length || first.length > MAX_DUID_LEN {
+    transition first.length != second.length {
         true -> false,
-        false -> cmp_bytes(first, second, 0, cap)
+        false -> cmp_bytes(first, second, 0, first.length)
     }
 
     machine cmp_bytes(
@@ -118,6 +118,8 @@ public machine duid_equal(
 public machine decode(
     bytes: @[u8]
 ) -> DecodedMessage
+    ensures result.status != OK
+        || (result.xid <= 0xffffffu32 && result.client_id.length <= MAX_DUID_LEN && result.server_id.length <= MAX_DUID_LEN && result.dns_count <= MAX_DNS_SERVERS)
     reaches none
 {
     transition bytes.length < 4 {
@@ -129,11 +131,13 @@ public machine decode(
         bytes: @[u8]
     ) -> DecodedMessage
         requires bytes.length >= 4
+        ensures result.status != OK
+            || (result.xid <= 0xffffffu32 && result.client_id.length <= MAX_DUID_LEN && result.server_id.length <= MAX_DUID_LEN && result.dns_count <= MAX_DNS_SERVERS)
     {
         mutable msg: DecodedMessage;
         msg.status = OK;
         msg.msg_type = bytes[0];
-        msg.xid = ((bytes[1] as u32) << 16u32) | ((bytes[2] as u32) << 8u32) | (bytes[3] as u32);
+        msg.xid = ((bytes[1] as u32) * 65536u32) + ((bytes[2] as u32) * 256u32) + (bytes[3] as u32);
         let ok: bool8 = walk_opts(bytes, 4, bytes.length, @mutable msg, 64);
         match !ok {
             true -> {
@@ -165,22 +169,18 @@ public machine decode(
             false -> 0
         };
         let fits: bool8 = has_hdr && opt_len <= rem - 4;
-        let vstart: u64 = match fits {
-            true -> pos + 4,
-            false -> limit
+        let sub_ok: bool8 = match fits {
+            true -> apply_option(bytes, code, pos + 4, pos + 4 + opt_len, msg),
+            false -> false
         };
-        let vend: u64 = match fits {
+        let next_pos: u64 = match fits {
             true -> pos + 4 + opt_len,
             false -> limit
-        };
-        let sub_ok: bool8 = match fits {
-            true -> apply_option(bytes, code, vstart, vend, msg),
-            false -> false
         };
         transition {
             pos == limit -> true,
             !fits || !sub_ok || budget == 0 -> false,
-            _ -> walk_opts(bytes, vend, limit, msg, budget - 1)
+            _ -> walk_opts(bytes, next_pos, limit, msg, budget - 1)
         }
     }
 
@@ -226,8 +226,14 @@ public machine decode(
             code == OPT_STATUS_CODE ->
                 match vlen >= 2 {
                     true -> {
-                        msg.has_status_code = true;
-                        msg.status_code = |be|::word(bytes, vstart);
+                        let st: u16 = |be|::word(bytes, vstart);
+                        match !msg.has_status_code || st != 0u16 {
+                            true -> {
+                                msg.has_status_code = true;
+                                msg.status_code = st;
+                            },
+                            false -> {}
+                        };
                         true
                     },
                     false -> false
@@ -277,33 +283,33 @@ public machine decode(
             false -> 0
         };
         let fits: bool8 = has_hdr && olen <= rem - 4;
-        let vstart: u64 = match fits {
-            true -> pos + 4,
-            false -> limit
-        };
-        let vend: u64 = match fits {
-            true -> pos + 4 + olen,
-            false -> limit
-        };
         let sub_ok: bool8 = match fits {
             true ->
                 match {
                     code == OPT_IAADDR ->
                         match olen >= 24 {
                             true -> {
+                                let vstart: u64 = pos + 4;
+                                let vend: u64 = pos + 4 + olen;
                                 msg.has_iaaddr = true;
                                 msg.address = read_ipv6(bytes, vstart);
                                 msg.preferred_sec = |be|::dword(bytes, vstart + 16);
                                 msg.valid_sec = |be|::dword(bytes, vstart + 20);
-                                true
+                                walk_iaaddr_subopts(bytes, vstart + 24, vend, msg, 8)
                             },
                             false -> false
                         },
                     code == OPT_STATUS_CODE ->
                         match olen >= 2 {
                             true -> {
-                                msg.has_status_code = true;
-                                msg.status_code = |be|::word(bytes, vstart);
+                                let st: u16 = |be|::word(bytes, pos + 4);
+                                match !msg.has_status_code || st != 0u16 {
+                                    true -> {
+                                        msg.has_status_code = true;
+                                        msg.status_code = st;
+                                    },
+                                    false -> {}
+                                };
                                 true
                             },
                             false -> false
@@ -312,10 +318,68 @@ public machine decode(
                 },
             false -> false
         };
+        let next_pos: u64 = match fits {
+            true -> pos + 4 + olen,
+            false -> limit
+        };
         transition {
             pos == limit -> true,
             !fits || !sub_ok || budget == 0 -> false,
-            _ -> walk_ia_subopts(bytes, vend, limit, msg, budget - 1)
+            _ -> walk_ia_subopts(bytes, next_pos, limit, msg, budget - 1)
+        }
+    }
+
+    machine walk_iaaddr_subopts(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        msg: @mutable DecodedMessage,
+        budget: u64
+    ) -> bool8
+        requires pos <= limit && limit <= bytes.length
+        terminates by budget
+    {
+        let rem: u64 = limit - pos;
+        let has_hdr: bool8 = budget > 0 && rem >= 4;
+        let code: u16 = match has_hdr {
+            true -> |be|::word(bytes, pos),
+            false -> 0u16
+        };
+        let olen: u64 = match has_hdr {
+            true -> |be|::word(bytes, pos + 2) as u64,
+            false -> 0
+        };
+        let fits: bool8 = has_hdr && olen <= rem - 4;
+        let sub_ok: bool8 = match fits {
+            true ->
+                match code == OPT_STATUS_CODE {
+                    true ->
+                        match olen >= 2 {
+                            true -> {
+                                let st: u16 = |be|::word(bytes, pos + 4);
+                                match !msg.has_status_code || st != 0u16 {
+                                    true -> {
+                                        msg.has_status_code = true;
+                                        msg.status_code = st;
+                                    },
+                                    false -> {}
+                                };
+                                true
+                            },
+                            false -> false
+                        },
+                    false -> true
+                },
+            false -> false
+        };
+        let next_pos: u64 = match fits {
+            true -> pos + 4 + olen,
+            false -> limit
+        };
+        transition {
+            pos == limit -> true,
+            !fits || !sub_ok || budget == 0 -> false,
+            _ -> walk_iaaddr_subopts(bytes, next_pos, limit, msg, budget - 1)
         }
     }
 
@@ -383,7 +447,8 @@ public machine decode(
         idx: u64,
         len: u64
     )
-        requires off <= bytes.length && bytes.length - off >= len && idx <= len && len <= MAX_DUID_LEN
+        requires off <= bytes.length && bytes.length - off >= len && idx <= len && len <= MAX_DUID_LEN && out.length == len
+        ensures out.length == len
         terminates by len - idx
     {
         match idx < len {
