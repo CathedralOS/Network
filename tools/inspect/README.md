@@ -197,11 +197,16 @@ resumption (`ServerHello` `pre_shared_key` ext 41) and RFC 8446 §4.2.10 0-RTT
 early data (`CLIENT_EARLY_TRAFFIC_SECRET`, emitting `"epoch":"early"`,
 `"resumed"`, `"early_data"`, and `"early_bytes"`). DTLS decryption
 ([dtls_decrypt.omg](views/decrypt/dtls_decrypt.omg)) covers RFC 6347 DTLS 1.2
-AEAD records (explicit-IV AES-GCM and ChaCha20-Poly1305) and RFC 9147 DTLS 1.3
+AEAD records (explicit-IV AES-GCM and ChaCha20-Poly1305), RFC 9146 DTLS 1.2
+Connection IDs (`tls12_cid(25)` records with `connection_id(54)` negotiation,
+§5.3 AAD, and `DTLSInnerPlaintext` unpadding), and RFC 9147 DTLS 1.3
 unified-header records (RFC 9147 §5.9 `"dtls13"` HKDF label prefix, §4.2.3
-sequence-number decryption via `sn` keys, 8/16-bit sequence reconstruction,
-Epochs 1–3 and post-KeyUpdate Epoch 4+ ratcheting committed only after AEAD
-authentication, and coalesced multi-record UDP datagrams). QUIC Initial packets
+sequence-number decryption via `sn` keys, `C=1` Connection IDs negotiated via
+`ClientHello` and decrypted Epoch 2 `EncryptedExtensions` ext 54, 8/16-bit
+sequence reconstruction, Epochs 1–3 and post-KeyUpdate Epoch 4+ ratcheting
+committed only after AEAD authentication, CID-based association tracking across
+NAT IP/port migration emitting `"cid"` and `"cid_records"`, and coalesced
+multi-record UDP datagrams). QUIC Initial packets
 decrypt directly from the Client Initial DCID without a keylog, Retry packets
 verify the RFC 9001 §5.8 / RFC 9369 §3.3.3 Retry Integrity Tag and rotate
 Initial keys to the Retry SCID, 0-RTT early-data packets decrypt via
