@@ -71,8 +71,8 @@ An actual Cathedral boot and service cutover require separate tests.
 
 ## Independent hosted peers and readers
 
-Check out [Cryptography](https://github.com/CathedralOS/Cryptography/tree/e6ad2034c5e8664fd2fe853d2a2391d1247908c0e4db604ff2260905786712c8)
-as a sibling for WebSocket opening and authenticated STUN tests. Use the Debian 13 package
+Check out [Cryptography](https://github.com/CathedralOS/Cryptography/tree/c3bd4a541984178889a75ca823f811644093c80733cefdbe168bd5da919aa7e0)
+as a sibling for pure-Omega TLS 1.3 (`clients/tls13`), WebSocket opening, and authenticated STUN tests. Use the Debian 13 package
 list in the workflow. CI runs the matrix with a private loopback interface,
 external networking disabled and all container capabilities dropped.
 Run the commands serially to keep the fixture ports free.

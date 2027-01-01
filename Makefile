@@ -1,5 +1,5 @@
 OMEGA ?= omega
-RUN = timeout 120 $(OMEGA) build
+RUN = timeout 240 $(OMEGA) build
 # Keep large inspector modes within a six MiB Linux process stack.
 SMALL_STACK = ulimit -s 6144 && timeout 10 build/inspect/inspect
 PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations \
