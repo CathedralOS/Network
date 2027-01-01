@@ -1,6 +1,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
+PYTHON ?= python3
 
 .PHONY: check
 check:
@@ -24,4 +25,45 @@ check:
 	  tls_types=$$(tshark -r "$$d/live.pcap" -o "tls.keylog_file:$$d/live.keys" -Y tls.handshake.type -T fields -e tls.handshake.type | tr '\n' ','); \
 	  echo "Decrypted TLS 1.3 handshake types: $$tls_types"; \
 	  test "$$tls_types" = "1,2,8,11,15,20,20,"; \
-	  echo "PURE-OMEGA QUIC v1 LIVE LOOPBACK UDP + INDEPENDENT TSHARK DECRYPTION (ZERO LIBQUICHE, ZERO OPENSSL) PASSED!"
+	  echo "PURE-OMEGA QUIC v1 LIVE LOOPBACK UDP + INDEPENDENT TSHARK DECRYPTION (ZERO LIBQUICHE, ZERO OPENSSL) PASSED!"; \
+	  py=""; \
+	  for cand in "$(PYTHON)" /usr/bin/python3; do \
+	    if command -v "$$cand" >/dev/null 2>&1 && "$$cand" -c "import aioquic" >/dev/null 2>&1; then py="$$cand"; break; fi; \
+	  done; \
+	  if [ -n "$$py" ]; then \
+	    echo "=== Live pure-Omega QUIC v1 / HTTP/3 client <-> external aioquic HTTP/3 server over UDP ==="; \
+	    openssl genpkey -algorithm ED25519 -out "$$d/ca.key" >/dev/null 2>&1; \
+	    openssl req -new -x509 -key "$$d/ca.key" -out "$$d/ca.crt" -days 2 -subj "/CN=OmegaTestCA" >/dev/null 2>&1; \
+	    openssl genpkey -algorithm ED25519 -out "$$d/leaf.key" >/dev/null 2>&1; \
+	    openssl req -new -key "$$d/leaf.key" -out "$$d/leaf.csr" -subj "/CN=localhost" >/dev/null 2>&1; \
+	    printf 'subjectAltName=DNS:localhost\n' > "$$d/ext.cnf"; \
+	    openssl x509 -req -in "$$d/leaf.csr" -CA "$$d/ca.crt" -CAkey "$$d/ca.key" -CAcreateserial -out "$$d/leaf.crt" -days 2 -extfile "$$d/ext.cnf" >/dev/null 2>&1; \
+	    ca_hex=$$(openssl pkey -in "$$d/ca.key" -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -tx1 | tr -d ' \n'); \
+	    now_unix=$$(date +%s); \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" & \
+	    srv_pid=$$!; \
+	    trap 'kill $$srv_pid 2>/dev/null || true; rm -rf "$$d"' EXIT; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    test -s "$$d/port"; \
+	    srv_port=$$(cat "$$d/port"); \
+	    (ulimit -s 3072; timeout 15 build/native_quic/native_quic --h3-peer "$$srv_port" "$$ca_hex" "$$now_unix" "$$d/h3.pcap" "$$d/h3.keys" </dev/null); \
+	    wait "$$srv_pid" || true; \
+	    test -s "$$d/h3.pcap" && test -s "$$d/h3.keys"; \
+	    h3_data=$$(tshark -r "$$d/h3.pcap" -o "tls.keylog_file:$$d/h3.keys" -Y 'http3.data' -T fields -e http3.data | tr -d ':\n'); \
+	    echo "TShark decrypted HTTP/3 DATA hex: $$h3_data"; \
+	    want_hex=$$(printf 'hello-from-aioquic-to-pure-omega-quic\n' | od -An -tx1 | tr -d ' \n'); \
+	    test "$$h3_data" = "$$want_hex"; \
+	    echo "=== Adversarial check: untrusted CA pin MUST be refused against live aioquic server ==="; \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    srv_port=$$(cat "$$d/port"); \
+	    bad_hex="0000000000000000000000000000000000000000000000000000000000000000"; \
+	    bad_status=0; \
+	    (ulimit -s 3072; timeout 10 build/native_quic/native_quic --h3-peer "$$srv_port" "$$bad_hex" "$$now_unix" "$$d/bad.pcap" "$$d/bad.keys" </dev/null) || bad_status=$$?; \
+	    kill "$$srv_pid" 2>/dev/null || true; wait "$$srv_pid" 2>/dev/null || true; \
+	    echo "Untrusted CA refusal exit code: $$bad_status"; \
+	    test "$$bad_status" -ne 0; \
+	    echo "PURE-OMEGA QUIC v1 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP + TSHARK DECRYPTION PASSED!"; \
+	  fi
