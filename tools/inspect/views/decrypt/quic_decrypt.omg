@@ -7,9 +7,12 @@
 // Never releases unauthenticated plaintext on AEAD verification failure (exit 19).
 use command/diagnostic.omg;
 use decryption.omg;
+use expansion.omg;
 use input.omg;
 use output.omg as out;
 use {network_conversations}/observe.omg as flows;
+use {network_http}/method.omg as http_verb;
+use {network_http}/syntax.omg as http_syntax;
 use {network_http3_wire}/qpack.omg;
 use {network_packet}/inspect.omg as packet;
 use {network_pcap}/fields.omg;
@@ -20,6 +23,8 @@ use {network_quic}/frames.omg as quic_frames;
 use {network_quic}/protection.omg as quic_prot;
 use {network_quic}/wire.omg as quic_wire;
 use {network_quic_observe}/http3.omg as h3;
+use {network_streams}/coding.omg;
+use {network_streams}/objects.omg as body_objects;
 use {network_tls_records}/fingerprint.omg as fp;
 use {network_tls_records}/hello.omg;
 use {network_tls_records}/keylog.omg;
@@ -28,14 +33,23 @@ use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/collections/byte_observation.omg as obs;
 use {omega}/language/core/collections/slice.omg;
+use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 
+public const MODE_EVENTS: u8 = 0;
+public const MODE_OBJECTS: u8 = 1;
+public const MODE_OBJECT: u8 = 2;
+public const MODE_DECODED: u8 = 3;
+
 const MAX_KEYLOG_BYTES: u64 = 131072;
 const MAX_CONNS: u64 = 16;
 const MAX_H3_CONNS: u64 = 4;
+const MAX_H3_OBJECTS: u64 = 32;
+const MAX_H3_BODY_STORAGE: u64 = 262144;
+const MAX_H3_DATA_SCRATCH: u64 = 8192;
 const MAX_CRYPTO_BUF: u64 = 4096;
 const MAX_COALESCED: u64 = 16;
 const MAX_FRAMES_PER_PACKET: u64 = 256;
@@ -44,6 +58,27 @@ const MAX_SCAN_STEPS: u64 = 262144;
 const SPACE_INITIAL: u64 = 0;
 const SPACE_HANDSHAKE: u64 = 1;
 const SPACE_APP: u64 = 2;
+
+data H3ReqMethod [copy] {
+    # 1 active: bool8;
+    # 2 connection: u64;
+    # 3 stream_id: u64;
+    # 4 method: u8;
+}
+
+data H3Object {
+    # 1 active: bool8;
+    # 2 connection: u64;
+    # 3 stream_id: u64;
+    # 4 headers_seen: bool8;
+    # 5 body_seen: bool8;
+    # 6 complete: bool8;
+    # 7 truncated: bool8;
+    # 8 failed: bool8;
+    # 9 content_type: [u8; 64];
+    # 10 content_type_len: u64;
+    # 11 obj: |body_objects|::Object;
+}
 
 data QuicConn [copy] {
     # 1 active: bool8;
@@ -119,6 +154,17 @@ data Work {
     # 15 h3_block: |qpack|::Block;
     # 16 ja3: |fp|::Ja3Result;
     # 17 ja4: |fp|::Ja4Result;
+    # 18 output_mode: u8;
+    # 19 selection: u64;
+    # 20 h3_error: bool8;
+    # 21 h3_overflow: bool8;
+    # 22 h3_requests: [H3ReqMethod; 32];
+    # 23 h3_request_count: u64;
+    # 24 h3_objects: [H3Object; 32];
+    # 25 h3_object_count: u64;
+    # 26 h3_bodies: [u8; 262144];
+    # 27 h3_bodies_used: u64;
+    # 28 h3_data_scratch: [u8; 8192];
 }
 
 data ScanStep [copy] {
@@ -133,10 +179,12 @@ public machine run(
     port: u16,
     keylog_path: @[u8],
     use_dsb: bool8,
-    decode_http3: bool8
+    decode_http3: bool8,
+    output_mode: u8,
+    selection: u64
 ) -> i32
     blocks?
-    reaches |decryption|::Decryption + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     let result: i32 = match !|decryption|::Engine::available() {
         true -> |diagnostic|::fail("QUIC decryption is not linked in this build; use inspect_decoded.", 15),
@@ -149,6 +197,8 @@ public machine run(
                     let code: i32 = match slice_ref.length == 1 {
                         true -> {
                             slice_ref[0].decode_http3 = decode_http3;
+                            slice_ref[0].output_mode = output_mode;
+                            slice_ref[0].selection = selection;
                             blocks? execute(@mutable slice_ref[0], path, port, keylog_path, use_dsb)
                         },
                         false -> 4
@@ -169,9 +219,15 @@ machine report_code(
     transition {
         code == 0 -> 0,
         code == 3 -> |diagnostic|::fail("Unable to open capture or keylog file.", 3),
-        code == 4 -> |diagnostic|::fail("QUIC decryption limit exceeded.", 4),
+        code == 4 -> |diagnostic|::fail("QUIC decryption or HTTP/3 object limit exceeded.", 4),
         code == 5 -> |diagnostic|::fail("Malformed capture or keylog input.", 5),
-        code == 15 -> |diagnostic|::fail("QUIC decryption is not linked in this build; use inspect_decoded.", 15),
+        code == 6 -> |diagnostic|::fail("HTTP/3 object export failed while writing output.", 6),
+        code == 9 -> |diagnostic|::fail("Selected HTTP/3 response stream is incomplete.", 9),
+        code == 10 -> |diagnostic|::fail("Malformed HTTP/3 exchange.", 10),
+        code == 11 -> |diagnostic|::fail("Requested HTTP/3 object number is out of range.", 11),
+        code == 15 -> |diagnostic|::fail("QUIC decryption or content decoding is not linked in this build; use inspect_decoded.", 15),
+        code == 16 -> |diagnostic|::fail("Unsupported or conflicting HTTP/3 content coding.", 16),
+        code == 17 -> |diagnostic|::fail("Invalid or incomplete compressed HTTP/3 representation.", 17),
         code == 18 -> |diagnostic|::fail("Unsupported QUIC version or cipher suite.", 18),
         code == 19 -> |diagnostic|::fail("Missing QUIC traffic secret or AEAD authentication failed.", 19),
         _ -> |diagnostic|::fail("QUIC decryption failed.", code)
@@ -186,7 +242,7 @@ machine execute(
     use_dsb: bool8
 ) -> i32
     blocks?
-    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     let require_secrets: bool8 = keylog_path.length > 0 || use_dsb;
     let kl_code: i32 = match keylog_path.length > 0 {
@@ -294,7 +350,7 @@ machine open_and_scan(
     require_secrets: bool8
 ) -> i32
     blocks?
-    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
         |fs|::OpenResult::Ok { file } -> {
@@ -304,10 +360,11 @@ machine open_and_scan(
                 !(closed in |fs|::UnitResult::Ok) -> 3,
                 scan_code != 0 -> scan_code,
                 use_dsb && !work.dsb_seen -> 19,
-                _ -> {
+                work.output_mode == MODE_EVENTS -> {
                     emit_summary(@mutable work.line, @work.summary, work.decode_http3);
                     0
-                }
+                },
+                _ -> finalize_http3_objects(work)
             }
         },
         _ -> 3
@@ -1134,18 +1191,22 @@ machine decrypt_and_walk(
                                             };
                                             let conn_id: u64 = work.conns[slot].id;
                                             let frame_count: u64 = walk_frames(work, slot, conn_id, packet_number, is_client, space, full_pn, ct_len, 0, 0);
-                                            emit_packet_row(
-                                                @mutable work.line,
-                                                packet_number,
-                                                conn_id,
-                                                is_client,
-                                                version,
-                                                space,
-                                                full_pn,
-                                                unmasked.key_phase,
-                                                ct_len,
-                                                frame_count
-                                            );
+                                            match work.output_mode == MODE_EVENTS {
+                                                true ->
+                                                    emit_packet_row(
+                                                        @mutable work.line,
+                                                        packet_number,
+                                                        conn_id,
+                                                        is_client,
+                                                        version,
+                                                        space,
+                                                        full_pn,
+                                                        unmasked.key_phase,
+                                                        ct_len,
+                                                        frame_count
+                                                    ),
+                                                false -> {}
+                                            };
                                             0
                                         }
                                     }
@@ -1215,7 +1276,10 @@ machine walk_frames(
                     },
                     frame.frame_type >= |quic_frames|::FRAME_STREAM_BASE && frame.frame_type <= |quic_frames|::FRAME_STREAM_LAST -> {
                         work.summary.stream_bytes = work.summary.stream_bytes +| data_len;
-                        emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame);
+                        match work.output_mode == MODE_EVENTS {
+                            true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
+                            false -> {}
+                        };
                         match work.decode_http3 && space == SPACE_APP && slot < MAX_H3_CONNS && frame.data_offset <= frame.data_end && frame.data_end <= plain_len {
                             true ->
                                 ingest_http3_stream(
@@ -1233,7 +1297,11 @@ machine walk_frames(
                             false -> {}
                         };
                     },
-                    _ -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame)
+                    _ ->
+                        match work.output_mode == MODE_EVENTS {
+                            true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
+                            false -> {}
+                        }
                 };
             }
         };
@@ -1272,7 +1340,10 @@ machine ingest_crypto_frame(
         data_end: data_end,
         ..
     };
-    emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame);
+    match work.output_mode == MODE_EVENTS {
+        true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
+        false -> {}
+    };
 
     let fits: bool8 = crypto_offset <= MAX_CRYPTO_BUF && data_len <= MAX_CRYPTO_BUF - crypto_offset;
     let end_pos: u64 = match fits {
@@ -1342,25 +1413,30 @@ machine try_parse_client_hello(
                         },
                         false -> {}
                     };
-                    |out|::begin(@mutable work.line, "quic_tls_handshake");
-                    |out|::attribute(@mutable work.line, "packet", packet_number);
-                    |out|::attribute(@mutable work.line, "connection", conn_id);
-                    |out|::attribute(@mutable work.line, "packet_number", quic_pn);
-                    json_string(@mutable work.line, "handshake_type", "client_hello");
-                    match ch.name_length > 0 && ch.name_offset <= len && ch.name_length <= len - ch.name_offset {
-                        true -> json_string(@mutable work.line, "sni", @work.conns[slot].c_init_crypto[ch.name_offset..ch.name_offset + ch.name_length]),
+                    match work.output_mode == MODE_EVENTS {
+                        true -> {
+                            |out|::begin(@mutable work.line, "quic_tls_handshake");
+                            |out|::attribute(@mutable work.line, "packet", packet_number);
+                            |out|::attribute(@mutable work.line, "connection", conn_id);
+                            |out|::attribute(@mutable work.line, "packet_number", quic_pn);
+                            json_string(@mutable work.line, "handshake_type", "client_hello");
+                            match ch.name_length > 0 && ch.name_offset <= len && ch.name_length <= len - ch.name_offset {
+                                true -> json_string(@mutable work.line, "sni", @work.conns[slot].c_init_crypto[ch.name_offset..ch.name_offset + ch.name_length]),
+                                false -> {}
+                            };
+                            emit_hello_alpn(@mutable work.line, @ch, @work.conns[slot].c_init_crypto[..len]);
+                            match |fp|::ja3_client(@work.conns[slot].c_init_crypto[..len], @mutable work.ja3) {
+                                true -> json_string(@mutable work.line, "ja3", @work.ja3.hex[..]),
+                                false -> {}
+                            };
+                            match |fp|::ja4_client(@work.conns[slot].c_init_crypto[..len], 113u8, @mutable work.ja4) {
+                                true -> json_string(@mutable work.line, "ja4", @work.ja4.value[..36]),
+                                false -> {}
+                            };
+                            json_end(@mutable work.line);
+                        },
                         false -> {}
                     };
-                    emit_hello_alpn(@mutable work.line, @ch, @work.conns[slot].c_init_crypto[..len]);
-                    match |fp|::ja3_client(@work.conns[slot].c_init_crypto[..len], @mutable work.ja3) {
-                        true -> json_string(@mutable work.line, "ja3", @work.ja3.hex[..]),
-                        false -> {}
-                    };
-                    match |fp|::ja4_client(@work.conns[slot].c_init_crypto[..len], 113u8, @mutable work.ja4) {
-                        true -> json_string(@mutable work.line, "ja4", @work.ja4.value[..36]),
-                        false -> {}
-                    };
-                    json_end(@mutable work.line);
                     try_derive_traffic_secrets(work, slot);
                 }
             };
@@ -1450,21 +1526,26 @@ machine try_parse_server_hello(
                         },
                         false -> {}
                     };
-                    |out|::begin(@mutable work.line, "quic_tls_handshake");
-                    |out|::attribute(@mutable work.line, "packet", packet_number);
-                    |out|::attribute(@mutable work.line, "connection", conn_id);
-                    |out|::attribute(@mutable work.line, "packet_number", quic_pn);
-                    json_string(@mutable work.line, "handshake_type", "server_hello");
-                    json_string(@mutable work.line, "cipher", |tls_prot|::cipher_name(suite));
-                    match |fp|::ja3s_server(@work.conns[slot].s_init_crypto[..len], @mutable work.ja3) {
-                        true -> json_string(@mutable work.line, "ja3s", @work.ja3.hex[..]),
+                    match work.output_mode == MODE_EVENTS {
+                        true -> {
+                            |out|::begin(@mutable work.line, "quic_tls_handshake");
+                            |out|::attribute(@mutable work.line, "packet", packet_number);
+                            |out|::attribute(@mutable work.line, "connection", conn_id);
+                            |out|::attribute(@mutable work.line, "packet_number", quic_pn);
+                            json_string(@mutable work.line, "handshake_type", "server_hello");
+                            json_string(@mutable work.line, "cipher", |tls_prot|::cipher_name(suite));
+                            match |fp|::ja3s_server(@work.conns[slot].s_init_crypto[..len], @mutable work.ja3) {
+                                true -> json_string(@mutable work.line, "ja3s", @work.ja3.hex[..]),
+                                false -> {}
+                            };
+                            match |fp|::ja4s_server(@work.conns[slot].s_init_crypto[..len], 113u8, @mutable work.ja4) {
+                                true -> json_string(@mutable work.line, "ja4s", @work.ja4.value[..25]),
+                                false -> {}
+                            };
+                            json_end(@mutable work.line);
+                        },
                         false -> {}
                     };
-                    match |fp|::ja4s_server(@work.conns[slot].s_init_crypto[..len], 113u8, @mutable work.ja4) {
-                        true -> json_string(@mutable work.line, "ja4s", @work.ja4.value[..25]),
-                        false -> {}
-                    };
-                    json_end(@mutable work.line);
                     try_derive_traffic_secrets(work, slot);
                 }
             };
@@ -1493,17 +1574,22 @@ machine try_parse_encrypted_extensions(
                 true -> {
                     work.conns[slot].ee_reported = true;
                     let alpn: u8 = |tls_prot|::encrypted_extensions_alpn(@work.conns[slot].s_hs_crypto[..4 + body_len]);
-                    |out|::begin(@mutable work.line, "quic_tls_handshake");
-                    |out|::attribute(@mutable work.line, "packet", packet_number);
-                    |out|::attribute(@mutable work.line, "connection", conn_id);
-                    |out|::attribute(@mutable work.line, "packet_number", quic_pn);
-                    json_string(@mutable work.line, "handshake_type", "encrypted_extensions");
-                    match {
-                        alpn == |tls_prot|::ALPN_H2 -> json_string(@mutable work.line, "alpn", "h2"),
-                        alpn == |tls_prot|::ALPN_HTTP11 -> json_string(@mutable work.line, "alpn", "http/1.1"),
-                        _ -> {}
+                    match work.output_mode == MODE_EVENTS {
+                        true -> {
+                            |out|::begin(@mutable work.line, "quic_tls_handshake");
+                            |out|::attribute(@mutable work.line, "packet", packet_number);
+                            |out|::attribute(@mutable work.line, "connection", conn_id);
+                            |out|::attribute(@mutable work.line, "packet_number", quic_pn);
+                            json_string(@mutable work.line, "handshake_type", "encrypted_extensions");
+                            match {
+                                alpn == |tls_prot|::ALPN_H2 -> json_string(@mutable work.line, "alpn", "h2"),
+                                alpn == |tls_prot|::ALPN_HTTP11 -> json_string(@mutable work.line, "alpn", "http/1.1"),
+                                _ -> {}
+                            };
+                            json_end(@mutable work.line);
+                        },
+                        false -> {}
                     };
-                    json_end(@mutable work.line);
                 }
             };
         }
@@ -1882,7 +1968,9 @@ machine ingest_http3_stream(
     let ok: bool8 = |h3|::ingest_stream(@mutable work.h3_conns[slot], is_client, stream_id, stream_offset, @work.plaintext[data_start..data_end], fin);
     match ok {
         true -> drain_http3_events(work, slot, conn_id, packet_number, 64),
-        false -> {}
+        false -> {
+            work.h3_overflow = true;
+        }
     };
 
     machine drain_http3_events(
@@ -1897,20 +1985,439 @@ machine ingest_http3_stream(
         terminates by budget
     {
         let ev: |h3|::Event = match budget > 0 {
-            true -> |h3|::next_event(@mutable work.h3_conns[slot], @mutable work.h3_block),
+            true -> |h3|::next_event_with_data(@mutable work.h3_conns[slot], @mutable work.h3_block, @mutable work.h3_data_scratch[..]),
             false -> |h3|::Event { .. }
         };
         let has_ev: bool8 = ev.kind != |h3|::EVENT_NONE;
         match has_ev {
-            true -> {
-                work.summary.http3_events = work.summary.http3_events +| 1;
-                emit_http3_event(@mutable work.line, @work.h3_block, packet_number, conn_id, ev);
-            },
+            true ->
+                match work.output_mode == MODE_EVENTS {
+                    true ->
+                        match ev.kind != |h3|::EVENT_STREAM_FIN {
+                            true -> {
+                                work.summary.http3_events = work.summary.http3_events +| 1;
+                                emit_http3_event(@mutable work.line, @work.h3_block, packet_number, conn_id, ev);
+                            },
+                            false -> {}
+                        },
+                    false -> record_http3_event(work, conn_id, ev)
+                },
             false -> {}
         };
         transition {
             !has_ev || budget == 0 -> {},
             _ -> drain_http3_events(work, slot, conn_id, packet_number, budget - 1)
         }
+    }
+}
+
+machine parse_h3_status(
+    bytes: @[u8]
+) -> u64 {
+    transition {
+        bytes.length != 3 -> 0,
+        bytes[0] < 48 || bytes[0] > 57 || bytes[1] < 48 || bytes[1] > 57 || bytes[2] < 48 || bytes[2] > 57 -> 0,
+        _ -> ((bytes[0] - 48) as u64) * 100 + ((bytes[1] - 48) as u64) * 10 + ((bytes[2] - 48) as u64)
+    }
+}
+
+machine find_h3_request(
+    work: @Work,
+    conn_id: u64,
+    stream_id: u64,
+    idx: u64
+) -> u64
+    requires idx <= MAX_H3_OBJECTS
+    ensures result <= MAX_H3_OBJECTS
+    terminates by MAX_H3_OBJECTS - idx
+{
+    transition {
+        idx >= MAX_H3_OBJECTS -> MAX_H3_OBJECTS,
+        work.h3_requests[idx].active && work.h3_requests[idx].connection == conn_id && work.h3_requests[idx].stream_id == stream_id -> idx,
+        _ -> find_h3_request(work, conn_id, stream_id, idx + 1)
+    }
+}
+
+machine find_h3_object(
+    work: @Work,
+    conn_id: u64,
+    stream_id: u64,
+    idx: u64
+) -> u64
+    requires idx <= MAX_H3_OBJECTS
+    ensures result <= MAX_H3_OBJECTS
+    terminates by MAX_H3_OBJECTS - idx
+{
+    transition {
+        idx >= MAX_H3_OBJECTS -> MAX_H3_OBJECTS,
+        work.h3_objects[idx].active && work.h3_objects[idx].connection == conn_id && work.h3_objects[idx].stream_id == stream_id -> idx,
+        _ -> find_h3_object(work, conn_id, stream_id, idx + 1)
+    }
+}
+
+machine record_h3_request_headers(
+    work: @mutable Work,
+    conn_id: u64,
+    stream_id: u64
+) {
+    let count: u64 = match work.h3_block.count <= 128 {
+        true -> work.h3_block.count,
+        false -> 128
+    };
+    let method: u8 = scan_req_method(@work.h3_block, count, 0, 0);
+    let existing: u64 = find_h3_request(work, conn_id, stream_id, 0);
+    match {
+        method == 0 -> {},
+        existing < MAX_H3_OBJECTS -> {
+            work.h3_requests[existing].method = method;
+        },
+        work.h3_request_count < MAX_H3_OBJECTS -> {
+            let slot: u64 = work.h3_request_count;
+            work.h3_request_count = slot + 1;
+            work.h3_requests[slot] = H3ReqMethod {
+                active: true,
+                connection: conn_id,
+                stream_id: stream_id,
+                method: method
+            };
+        },
+        _ -> {}
+    };
+
+    machine scan_req_method(
+        block: @|qpack|::Block,
+        count: u64,
+        idx: u64,
+        found: u8
+    ) -> u8
+        requires count <= 128 && idx <= count
+        terminates by count -| idx
+    {
+        let next_found: u8 = match idx < count && found == 0 {
+            true -> {
+                let f: |qpack|::Field = block.fields[idx];
+                let valid: bool8 = f.start <= f.middle && f.middle <= f.end && f.end <= block.size && block.size <= 16384;
+                match valid && |http_syntax|::same(@block.bytes[..], f.start, f.middle, ":method", false) {
+                    true -> |http_verb|::classify(@block.bytes[f.middle..f.end]),
+                    false -> found
+                }
+            },
+            false -> found
+        };
+        transition {
+            idx >= count || next_found != 0 -> next_found,
+            _ -> scan_req_method(block, count, idx + 1, next_found)
+        }
+    }
+}
+
+data ParsedRespHeaders {
+    # 1 status: u64;
+    # 2 encoding: u8;
+    # 3 content_type: [u8; 64];
+    # 4 content_type_len: u64;
+}
+
+machine parse_h3_response_headers(
+    block: @|qpack|::Block,
+    initial_encoding: u8,
+    is_trailer: bool8,
+    out_hdr: @mutable ParsedRespHeaders
+) {
+    out_hdr.status = 0;
+    out_hdr.encoding = initial_encoding;
+    out_hdr.content_type_len = 0;
+    let count: u64 = match block.count <= 128 {
+        true -> block.count,
+        false -> 128
+    };
+    scan_resp_fields(block, count, 0, is_trailer, out_hdr);
+
+    machine scan_resp_fields(
+        block: @|qpack|::Block,
+        count: u64,
+        idx: u64,
+        is_trailer: bool8,
+        out_hdr: @mutable ParsedRespHeaders
+    )
+        requires count <= 128 && idx <= count
+        terminates by count -| idx
+    {
+        match idx < count {
+            true -> {
+                let f: |qpack|::Field = block.fields[idx];
+                let valid: bool8 = f.start <= f.middle && f.middle <= f.end && f.end <= block.size && block.size <= 16384;
+                match valid {
+                    true -> {
+                        let name: @[u8] = @block.bytes[f.start..f.middle];
+                        let val: @[u8] = @block.bytes[f.middle..f.end];
+                        out_hdr.encoding = |coding|::observe(out_hdr.encoding, name, val, is_trailer);
+                        match {
+                            !is_trailer && |http_syntax|::same(@block.bytes[..], f.start, f.middle, ":status", false) -> {
+                                out_hdr.status = parse_h3_status(val);
+                            },
+                            !is_trailer && out_hdr.content_type_len == 0 && |http_syntax|::same(@block.bytes[..], f.start, f.middle, "content-type", true) -> {
+                                let copy_len: u64 = match val.length <= 64 {
+                                    true -> val.length,
+                                    false -> 64
+                                };
+                                match copy_len > 0 {
+                                    true -> {
+                                        _ = |slice|::copy_bytes_range(val, @mutable out_hdr.content_type[..], 0, 0, copy_len);
+                                        out_hdr.content_type_len = copy_len;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            _ -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            idx >= count -> {},
+            _ -> scan_resp_fields(block, count, idx + 1, is_trailer, out_hdr)
+        }
+    }
+}
+
+machine record_http3_event(
+    work: @mutable Work,
+    conn_id: u64,
+    ev: |h3|::Event
+) {
+    match {
+        ev.kind == |h3|::EVENT_ERROR -> {
+            work.h3_error = true;
+            let obj_idx: u64 = find_h3_object(work, conn_id, ev.stream_id, 0);
+            match obj_idx < MAX_H3_OBJECTS {
+                true -> {
+                    work.h3_objects[obj_idx].failed = true;
+                },
+                false -> {}
+            };
+        },
+        ev.kind == |h3|::EVENT_HEADERS && ev.is_client -> record_h3_request_headers(work, conn_id, ev.stream_id),
+        ev.kind == |h3|::EVENT_HEADERS && !ev.is_client -> {
+            let existing: u64 = find_h3_object(work, conn_id, ev.stream_id, 0);
+            match existing < MAX_H3_OBJECTS {
+                true -> {
+                    // Trailers after final response headers: reject content-encoding in trailers via coding::observe.
+                    mutable tr: ParsedRespHeaders;
+                    parse_h3_response_headers(@work.h3_block, work.h3_objects[existing].obj.encoding, true, @mutable tr);
+                    work.h3_objects[existing].obj.encoding = tr.encoding;
+                    match ev.fin {
+                        true -> {
+                            work.h3_objects[existing].complete = true;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    mutable parsed: ParsedRespHeaders;
+                    parse_h3_response_headers(@work.h3_block, |coding|::ABSENT, false, @mutable parsed);
+                    let is_interim: bool8 = parsed.status >= 100 && parsed.status < 200;
+                    match is_interim {
+                        true -> {},
+                        false ->
+                            match work.h3_object_count < MAX_H3_OBJECTS {
+                                true -> {
+                                    let slot: u64 = work.h3_object_count;
+                                    work.h3_object_count = slot + 1;
+                                    let req_idx: u64 = find_h3_request(work, conn_id, ev.stream_id, 0);
+                                    let req_method: u8 = match req_idx < MAX_H3_OBJECTS {
+                                        true -> work.h3_requests[req_idx].method,
+                                        false -> 0
+                                    };
+                                    work.h3_objects[slot].active = true;
+                                    work.h3_objects[slot].connection = conn_id;
+                                    work.h3_objects[slot].stream_id = ev.stream_id;
+                                    work.h3_objects[slot].headers_seen = true;
+                                    work.h3_objects[slot].complete = ev.fin;
+                                    work.h3_objects[slot].content_type = parsed.content_type;
+                                    work.h3_objects[slot].content_type_len = parsed.content_type_len;
+                                    work.h3_objects[slot].obj.stream = ev.stream_id;
+                                    work.h3_objects[slot].obj.status = parsed.status;
+                                    work.h3_objects[slot].obj.method = req_method;
+                                    work.h3_objects[slot].obj.encoding = parsed.encoding;
+                                    work.h3_objects[slot].obj.length = 0;
+                                    work.h3_objects[slot].obj.count = 0;
+                                },
+                                false -> {
+                                    work.h3_overflow = true;
+                                }
+                            }
+                    };
+                }
+            };
+        },
+        ev.kind == |h3|::EVENT_DATA && !ev.is_client -> {
+            let obj_idx: u64 = find_h3_object(work, conn_id, ev.stream_id, 0);
+            match obj_idx < MAX_H3_OBJECTS {
+                true -> {
+                    work.h3_objects[obj_idx].body_seen = true;
+                    let chunk_len: u64 = ev.aux1;
+                    match {
+                        chunk_len < ev.value || chunk_len > MAX_H3_DATA_SCRATCH -> {
+                            work.h3_objects[obj_idx].truncated = true;
+                            work.h3_overflow = true;
+                        },
+                        chunk_len == 0 -> {},
+                        work.h3_bodies_used <= MAX_H3_BODY_STORAGE && chunk_len <= MAX_H3_BODY_STORAGE - work.h3_bodies_used && work.h3_objects[obj_idx].obj.count < 64 -> {
+                            let start: u64 = work.h3_bodies_used;
+                            let end: u64 = start + chunk_len;
+                            _ = |slice|::copy_bytes_range(@work.h3_data_scratch[..], @mutable work.h3_bodies[..], 0, start, chunk_len);
+                            let p_idx: u64 = work.h3_objects[obj_idx].obj.count;
+                            work.h3_objects[obj_idx].obj.parts[p_idx] = |body_objects|::Part { start: start, end: end };
+                            work.h3_objects[obj_idx].obj.count = p_idx + 1;
+                            work.h3_objects[obj_idx].obj.length = work.h3_objects[obj_idx].obj.length +| chunk_len;
+                            work.h3_bodies_used = end;
+                        },
+                        _ -> {
+                            work.h3_objects[obj_idx].truncated = true;
+                            work.h3_overflow = true;
+                        }
+                    };
+                    match ev.fin {
+                        true -> {
+                            work.h3_objects[obj_idx].complete = true;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        ev.kind == |h3|::EVENT_STREAM_FIN && !ev.is_client -> {
+            let obj_idx: u64 = find_h3_object(work, conn_id, ev.stream_id, 0);
+            match obj_idx < MAX_H3_OBJECTS {
+                true -> {
+                    work.h3_objects[obj_idx].complete = true;
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+}
+
+machine finalize_http3_objects(
+    work: @mutable Work
+) -> i32
+    reaches |expansion|::Decompression + |io|::StandardOutput
+{
+    let count: u64 = work.h3_object_count;
+    let used: u64 = work.h3_bodies_used;
+    let code: i32 = match {
+        work.summary.encrypted_skipped > 0 -> 19,
+        work.h3_error -> 10,
+        work.h3_overflow || count > MAX_H3_OBJECTS || used > MAX_H3_BODY_STORAGE -> 4,
+        work.output_mode == MODE_OBJECTS -> emit_h3_object_rows(work, count, 0),
+        work.selection == 0 || work.selection > count -> 11,
+        _ -> export_h3_object(work, work.selection - 1, used)
+    };
+    code
+}
+
+machine emit_h3_object_rows(
+    work: @mutable Work,
+    count: u64,
+    idx: u64
+) -> i32
+    requires count <= MAX_H3_OBJECTS && idx <= count
+    reaches |io|::StandardOutput
+    terminates by count -| idx
+{
+    let ok: bool8 = match idx < count {
+        true -> {
+            let item: @H3Object = @work.h3_objects[idx];
+            |out|::begin(@mutable work.line, "http3_object");
+            |out|::attribute(@mutable work.line, "number", idx + 1);
+            |out|::attribute(@mutable work.line, "connection", item.connection);
+            |out|::attribute(@mutable work.line, "stream", item.stream_id);
+            |out|::attribute(@mutable work.line, "status", item.obj.status);
+            |out|::attribute(@mutable work.line, "length", item.obj.length);
+            |out|::attribute(@mutable work.line, "parts", item.obj.count);
+            json_bool(@mutable work.line, "complete", item.complete);
+            match item.obj.method != 0 {
+                true -> json_string(@mutable work.line, "method", |http_verb|::name(item.obj.method)),
+                false -> {}
+            };
+            match item.obj.encoding != |coding|::ABSENT {
+                true -> json_string(@mutable work.line, "content_encoding", |coding|::name(item.obj.encoding)),
+                false -> {}
+            };
+            match item.content_type_len > 0 && item.content_type_len <= 64 {
+                true -> {
+                    |out|::text(@mutable work.line, ",\"content_type\":\"");
+                    json_escaped(@mutable work.line, @item.content_type[..item.content_type_len], 0);
+                    |out|::text(@mutable work.line, "\"");
+                },
+                false -> {}
+            };
+            |out|::text(@mutable work.line, "}\n");
+            |out|::write_line(@work.line)
+        },
+        false -> true
+    };
+    transition {
+        idx >= count -> 0,
+        !ok -> 6,
+        _ -> emit_h3_object_rows(work, count, idx + 1)
+    }
+}
+
+machine export_h3_object(
+    work: @Work,
+    idx: u64,
+    used: u64
+) -> i32
+    requires idx < MAX_H3_OBJECTS && used <= MAX_H3_BODY_STORAGE
+    reaches |expansion|::Decompression + |io|::StandardOutput
+{
+    let item: @H3Object = @work.h3_objects[idx];
+    let entry: @|body_objects|::Object = @item.obj;
+    let body_bytes: @[u8] = @work.h3_bodies[..used];
+    let decode: bool8 = work.output_mode == MODE_DECODED;
+    transition {
+        item.failed -> 10,
+        item.truncated -> 4,
+        !item.complete -> 9,
+        !decode || entry.encoding <= |coding|::IDENTITY -> write_h3_object_parts(entry, body_bytes, 0),
+        entry.method == |http_verb|::HEAD || entry.status == 204 || entry.status == 304 -> 0,
+        _ -> |expansion|::Output::expand(entry, body_bytes)
+    }
+}
+
+machine write_h3_object_parts(
+    entry: @|body_objects|::Object,
+    bytes: @[u8],
+    part_index: u64
+) -> i32
+    requires part_index <= 64
+    reaches |io|::StandardOutput
+    terminates by 64u64 - part_index
+{
+    let ok: bool8 = match part_index < entry.count && part_index < 64 {
+        false -> false,
+        true -> {
+            let part: |body_objects|::Part = entry.parts[part_index];
+            match part.start <= part.end && part.end <= bytes.length {
+                false -> false,
+                true ->
+                    match |console|::Console::write_stdout_bytes(@bytes[part.start..part.end]) {
+                        |fs|::IoResult::Ok { count } -> count == part.end - part.start,
+                        _ -> false
+                    }
+            }
+        }
+    };
+    transition {
+        part_index == entry.count -> 0,
+        !ok || part_index >= 64 -> 6,
+        _ -> write_h3_object_parts(entry, bytes, part_index + 1)
     }
 }
