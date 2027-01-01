@@ -1,0 +1,777 @@
+// Persistent capture index storage (`OMGIDX01`) for `inspect FILE --session --index-file PATH`.
+// Explicit file-boundary adapter over the pure `packet_index_wire` codec.
+// Never overwrites non-index or corrupted files (fails closed with LOAD_CORRUPT).
+use file_checks.omg;
+use {network_conversations}/observe.omg as flows;
+use {network_conversations}/packet_index.omg as pidx;
+use {network_conversations}/packet_index_wire.omg as idx_wire;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+
+public const LOAD_ABSENT: u8 = 0;
+public const LOAD_REUSED: u8 = 1;
+public const LOAD_STALE: u8 = 2;
+public const LOAD_CORRUPT: u8 = 3;
+public const LOAD_IO_ERROR: u8 = 4;
+
+public data FingerprintResult [copy] {
+    # 1 ok: bool8;
+    # 2 not_seekable: bool8;
+    # 3 fingerprint: |idx_wire|::Fingerprint;
+}
+
+// Compute a capture fingerprint from regular-file size + head 4 KiB + tail 4 KiB SHA-256.
+// Rejects FIFOs, pipes, directories, and non-seekable descriptors up front.
+public machine capture_fingerprint(
+    file: |fs|::File,
+    scratch: @mutable [u8]
+) -> FingerprintResult
+    requires scratch.length >= 8192
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemMetadataQuery
+{
+    let result: FingerprintResult = match blocks? |fs|::Filesystem::metadata(file) {
+        |fs|::MetadataResult::Ok { meta } ->
+            match !|fs|::metadata_is_file(@meta) || meta.length < 0i64 {
+                true -> FingerprintResult { ok: false, not_seekable: true, .. },
+                false -> blocks? read_samples(file, meta.length as u64, scratch)
+            },
+        _ -> FingerprintResult { ok: false, not_seekable: false, .. }
+    };
+    result
+
+    machine read_samples(
+        file: |fs|::File,
+        file_size: u64,
+        scratch: @mutable [u8]
+    ) -> FingerprintResult
+        requires scratch.length >= 8192
+        blocks?
+        reaches |files|::FilesystemContentRead
+    {
+        let sample_len: u64 = match file_size < |idx_wire|::FINGERPRINT_SAMPLE {
+            true -> file_size,
+            false -> |idx_wire|::FINGERPRINT_SAMPLE
+        };
+        let tail_offset: u64 = file_size - sample_len;
+        let head_ok: bool8 = match sample_len == 0 {
+            true -> true,
+            false ->
+                match blocks? |file_checks|::fill(file, 0, @mutable scratch[..sample_len], 0) {
+                    |fs|::IoResult::Ok { count } -> count == sample_len,
+                    _ -> false
+                }
+        };
+        let tail_ok: bool8 = match !head_ok || sample_len == 0 {
+            true -> head_ok,
+            false ->
+                match blocks? |file_checks|::fill(file, tail_offset, @mutable scratch[4096..4096 + sample_len], 0) {
+                    |fs|::IoResult::Ok { count } -> count == sample_len,
+                    _ -> false
+                }
+        };
+        let fp: FingerprintResult = match head_ok && tail_ok {
+            false -> FingerprintResult { ok: false, not_seekable: true, .. },
+            true ->
+                FingerprintResult {
+                    ok: true,
+                    not_seekable: false,
+                    fingerprint: |idx_wire|::compute_fingerprint(file_size, @scratch[..sample_len], @scratch[4096..4096 + sample_len])
+                }
+        };
+        fp
+    }
+}
+
+// Inspect and verify an existing index file. Only returns LOAD_STALE after
+// proving the existing file is a genuine, integrity-verified OMGIDX01 index so
+// a mismatched or corrupted user file is never overwritten.
+public machine try_load_index(
+    index_path: @[u8] in |paths|::Path,
+    capture_fp: @|idx_wire|::Fingerprint,
+    requested_capacity: u64,
+    summary: @mutable |pidx|::IndexSummary,
+    entries: @mutable [|pidx|::PacketEntry],
+    flows_table: @mutable |flows|::Table,
+    io_buf: @mutable [u8]
+) -> u8
+    requires requested_capacity >= 1 && requested_capacity <= |pidx|::MAX_CAPACITY && entries.length == requested_capacity && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::FilesystemMetadataQuery
+{
+    let outcome: u8 = match blocks? |fs|::Filesystem::open(index_path) {
+        |fs|::OpenResult::Error { kind } ->
+            match kind {
+                |fs|::ErrorKind::NotFound -> LOAD_ABSENT,
+                _ -> LOAD_IO_ERROR
+            },
+        |fs|::OpenResult::Ok { file } -> {
+            let status: u8 = blocks? inspect_open_index(file, capture_fp, requested_capacity, summary, entries, flows_table, io_buf);
+            _ = blocks? |fs|::Filesystem::close(file);
+            status
+        }
+    };
+    outcome
+}
+
+machine inspect_open_index(
+    file: |fs|::File,
+    capture_fp: @|idx_wire|::Fingerprint,
+    requested_capacity: u64,
+    summary: @mutable |pidx|::IndexSummary,
+    entries: @mutable [|pidx|::PacketEntry],
+    flows_table: @mutable |flows|::Table,
+    io_buf: @mutable [u8]
+) -> u8
+    requires requested_capacity >= 1 && requested_capacity <= |pidx|::MAX_CAPACITY && entries.length == requested_capacity && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemMetadataQuery
+{
+    let outcome: u8 = match blocks? |fs|::Filesystem::metadata(file) {
+        |fs|::MetadataResult::Ok { meta } ->
+            match !|fs|::metadata_is_file(@meta) || meta.length < 0i64 {
+                true -> LOAD_CORRUPT,
+                false -> blocks? verify_index_contents(file, meta.length as u64, capture_fp, requested_capacity, summary, entries, flows_table, io_buf)
+            },
+        _ -> LOAD_IO_ERROR
+    };
+    outcome
+}
+
+machine verify_index_contents(
+    file: |fs|::File,
+    actual_size: u64,
+    capture_fp: @|idx_wire|::Fingerprint,
+    requested_capacity: u64,
+    summary: @mutable |pidx|::IndexSummary,
+    entries: @mutable [|pidx|::PacketEntry],
+    flows_table: @mutable |flows|::Table,
+    io_buf: @mutable [u8]
+) -> u8
+    requires requested_capacity >= 1 && requested_capacity <= |pidx|::MAX_CAPACITY && entries.length == requested_capacity && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    let header_read_ok: bool8 = match actual_size < |idx_wire|::HEADER_SIZE + |idx_wire|::TRAILER_SIZE {
+        true -> false,
+        false ->
+            match blocks? |file_checks|::fill(file, 0, @mutable io_buf[..|idx_wire|::HEADER_SIZE], 0) {
+                |fs|::IoResult::Ok { count } -> count == |idx_wire|::HEADER_SIZE,
+                _ -> false
+            }
+    };
+    let outcome: u8 = match !header_read_ok {
+        true -> LOAD_CORRUPT,
+        false -> {
+            let hdr: |idx_wire|::IndexHeader = |idx_wire|::decode_header(@io_buf[..|idx_wire|::HEADER_SIZE]);
+            match !hdr.valid {
+                true -> LOAD_CORRUPT,
+                false -> {
+                    let expected_size: u64 = |idx_wire|::expected_file_size(hdr.summary.indexed, hdr.flows_count);
+                    match actual_size != expected_size {
+                        true -> LOAD_CORRUPT,
+                        false -> {
+                            mutable cs: |idx_wire|::Checksum = |idx_wire|::checksum_init();
+                            |idx_wire|::checksum_update(@mutable cs, @io_buf[..|idx_wire|::HEADER_SIZE]);
+                            let compatible: bool8 = |idx_wire|::header_satisfies_request(@hdr, capture_fp, requested_capacity);
+                            let load_ok: bool8 = match compatible {
+                                true -> blocks? load_and_hash_body(file, @hdr, @mutable cs, entries, flows_table, io_buf),
+                                false -> blocks? hash_only_body(file, |idx_wire|::HEADER_SIZE, expected_size - |idx_wire|::TRAILER_SIZE, @mutable cs, io_buf)
+                            };
+                            let trailer_ok: bool8 = match !load_ok {
+                                true -> false,
+                                false ->
+                                    match blocks? |file_checks|::fill(
+                                            file,
+                                            expected_size - |idx_wire|::TRAILER_SIZE,
+                                            @mutable io_buf[..|idx_wire|::TRAILER_SIZE],
+                                            0
+                                        ) {
+                                        |fs|::IoResult::Ok { count } ->
+                                            count == |idx_wire|::TRAILER_SIZE && |idx_wire|::trailer_matches(@cs, @io_buf[..|idx_wire|::TRAILER_SIZE]),
+                                        _ -> false
+                                    }
+                            };
+                            match {
+                                !trailer_ok -> LOAD_CORRUPT,
+                                compatible -> {
+                                    $summary = hdr.summary;
+                                    flows_table.count = hdr.flows_count;
+                                    flows_table.tcp_streams = hdr.tcp_streams;
+                                    flows_table.udp_streams = hdr.udp_streams;
+                                    flows_table.skipped = hdr.flows_skipped;
+                                    flows_table.limited = hdr.flows_limited;
+                                    LOAD_REUSED
+                                },
+                                _ -> LOAD_STALE
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+machine hash_only_body(
+    file: |fs|::File,
+    offset: u64,
+    stop: u64,
+    cs: @mutable |idx_wire|::Checksum,
+    io_buf: @mutable [u8]
+) -> bool8
+    requires offset <= stop && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by stop - offset
+{
+    transition offset >= stop {
+        true -> true,
+        false -> blocks? step_hash(file, offset, stop, cs, io_buf)
+    }
+
+    machine step_hash(
+        file: |fs|::File,
+        offset: u64,
+        stop: u64,
+        cs: @mutable |idx_wire|::Checksum,
+        io_buf: @mutable [u8]
+    ) -> bool8
+        requires offset < stop && io_buf.length >= 65536
+        blocks?
+        reaches |files|::FilesystemContentRead
+        terminates by stop - offset
+    {
+        let rem: u64 = stop - offset;
+        let chunk: u64 = match rem < 65536 {
+            true -> rem,
+            false -> 65536
+        };
+        let ok: bool8 = match blocks? |file_checks|::fill(file, offset, @mutable io_buf[..chunk], 0) {
+            |fs|::IoResult::Ok { count } -> {
+                match count == chunk {
+                    true -> {
+                        |idx_wire|::checksum_update(cs, @io_buf[..chunk]);
+                        true
+                    },
+                    false -> false
+                }
+            },
+            _ -> false
+        };
+        transition !ok {
+            true -> false,
+            false -> blocks? hash_only_body(file, offset + chunk, stop, cs, io_buf)
+        }
+    }
+}
+
+machine load_and_hash_body(
+    file: |fs|::File,
+    hdr: @|idx_wire|::IndexHeader,
+    cs: @mutable |idx_wire|::Checksum,
+    entries: @mutable [|pidx|::PacketEntry],
+    flows_table: @mutable |flows|::Table,
+    io_buf: @mutable [u8]
+) -> bool8
+    requires hdr.summary.indexed <= entries.length
+        && hdr.summary.indexed <= |pidx|::MAX_CAPACITY
+        && hdr.flows_count <= |flows|::CAPACITY
+        && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    let entries_ok: bool8 = blocks? load_entries_loop(file, |idx_wire|::HEADER_SIZE, 0, hdr.summary.indexed, cs, entries, io_buf);
+    let flows_offset: u64 = |idx_wire|::HEADER_SIZE + hdr.summary.indexed * |idx_wire|::ENTRY_WIRE_SIZE;
+    let ok: bool8 = match entries_ok {
+        true -> blocks? load_flows_loop(file, flows_offset, 0, hdr.flows_count, cs, flows_table, io_buf),
+        false -> false
+    };
+    ok
+}
+
+machine load_entries_loop(
+    file: |fs|::File,
+    file_offset: u64,
+    idx: u64,
+    total: u64,
+    cs: @mutable |idx_wire|::Checksum,
+    entries: @mutable [|pidx|::PacketEntry],
+    io_buf: @mutable [u8]
+) -> bool8
+    requires idx <= total && total <= entries.length && total <= |pidx|::MAX_CAPACITY && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by total - idx
+{
+    transition idx >= total {
+        true -> true,
+        false -> blocks? load_entries_batch(file, file_offset, idx, total, cs, entries, io_buf)
+    }
+
+    machine load_entries_batch(
+        file: |fs|::File,
+        file_offset: u64,
+        idx: u64,
+        total: u64,
+        cs: @mutable |idx_wire|::Checksum,
+        entries: @mutable [|pidx|::PacketEntry],
+        io_buf: @mutable [u8]
+    ) -> bool8
+        requires idx < total && total <= entries.length && total <= |pidx|::MAX_CAPACITY && io_buf.length >= 65536
+        blocks?
+        reaches |files|::FilesystemContentRead
+        terminates by total - idx
+    {
+        let rem: u64 = total - idx;
+        let batch: u64 = match rem < 1024 {
+            true -> rem,
+            false -> 1024
+        };
+        let nbytes: u64 = batch * |idx_wire|::ENTRY_WIRE_SIZE;
+        let read_ok: bool8 = match blocks? |file_checks|::fill(file, file_offset, @mutable io_buf[..nbytes], 0) {
+            |fs|::IoResult::Ok { count } -> count == nbytes,
+            _ -> false
+        };
+        let decoded_ok: bool8 = match read_ok {
+            false -> false,
+            true -> {
+                |idx_wire|::checksum_update(cs, @io_buf[..nbytes]);
+                decode_entries_slice(@io_buf[..nbytes], entries, idx, 0, batch)
+            }
+        };
+        transition !decoded_ok {
+            true -> false,
+            false -> blocks? load_entries_loop(file, file_offset +| nbytes, idx + batch, total, cs, entries, io_buf)
+        }
+    }
+
+    machine decode_entries_slice(
+        buf: @[u8],
+        entries: @mutable [|pidx|::PacketEntry],
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    ) -> bool8
+        requires pos <= count
+            && count <= 1024
+            && embed(base_idx) + embed(count) <= embed(entries.length)
+            && embed(count) * embed(|idx_wire|::ENTRY_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        transition pos >= count {
+            true -> true,
+            false -> decode_one_entry(buf, entries, base_idx, pos, count)
+        }
+    }
+
+    machine decode_one_entry(
+        buf: @[u8],
+        entries: @mutable [|pidx|::PacketEntry],
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    ) -> bool8
+        requires pos < count
+            && count <= 1024
+            && embed(base_idx) + embed(count) <= embed(entries.length)
+            && embed(count) * embed(|idx_wire|::ENTRY_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        let off: u64 = pos * |idx_wire|::ENTRY_WIRE_SIZE;
+        let dec: |idx_wire|::DecodedEntry = |idx_wire|::decode_entry(@buf[off..off + |idx_wire|::ENTRY_WIRE_SIZE]);
+        match dec.ok {
+            true -> {
+                entries[base_idx + pos] = dec.entry;
+            },
+            false -> {}
+        };
+        transition !dec.ok {
+            true -> false,
+            false -> decode_entries_slice(buf, entries, base_idx, pos + 1, count)
+        }
+    }
+}
+
+machine load_flows_loop(
+    file: |fs|::File,
+    file_offset: u64,
+    idx: u64,
+    total: u64,
+    cs: @mutable |idx_wire|::Checksum,
+    flows_table: @mutable |flows|::Table,
+    io_buf: @mutable [u8]
+) -> bool8
+    requires idx <= total && total <= |flows|::CAPACITY && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by total - idx
+{
+    transition idx >= total {
+        true -> true,
+        false -> blocks? load_flows_batch(file, file_offset, idx, total, cs, flows_table, io_buf)
+    }
+
+    machine load_flows_batch(
+        file: |fs|::File,
+        file_offset: u64,
+        idx: u64,
+        total: u64,
+        cs: @mutable |idx_wire|::Checksum,
+        flows_table: @mutable |flows|::Table,
+        io_buf: @mutable [u8]
+    ) -> bool8
+        requires idx < total && total <= |flows|::CAPACITY && io_buf.length >= 65536
+        blocks?
+        reaches |files|::FilesystemContentRead
+        terminates by total - idx
+    {
+        let rem: u64 = total - idx;
+        let batch: u64 = match rem < 256 {
+            true -> rem,
+            false -> 256
+        };
+        let nbytes: u64 = batch * |idx_wire|::FLOW_WIRE_SIZE;
+        let read_ok: bool8 = match blocks? |file_checks|::fill(file, file_offset, @mutable io_buf[..nbytes], 0) {
+            |fs|::IoResult::Ok { count } -> count == nbytes,
+            _ -> false
+        };
+        let decoded_ok: bool8 = match read_ok {
+            false -> false,
+            true -> {
+                |idx_wire|::checksum_update(cs, @io_buf[..nbytes]);
+                decode_flows_slice(@io_buf[..nbytes], flows_table, idx, 0, batch)
+            }
+        };
+        transition !decoded_ok {
+            true -> false,
+            false -> blocks? load_flows_loop(file, file_offset +| nbytes, idx + batch, total, cs, flows_table, io_buf)
+        }
+    }
+
+    machine decode_flows_slice(
+        buf: @[u8],
+        flows_table: @mutable |flows|::Table,
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    ) -> bool8
+        requires pos <= count
+            && count <= 256
+            && embed(base_idx) + embed(count) <= embed(|flows|::CAPACITY)
+            && embed(count) * embed(|idx_wire|::FLOW_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        transition pos >= count {
+            true -> true,
+            false -> decode_one_flow(buf, flows_table, base_idx, pos, count)
+        }
+    }
+
+    machine decode_one_flow(
+        buf: @[u8],
+        flows_table: @mutable |flows|::Table,
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    ) -> bool8
+        requires pos < count
+            && count <= 256
+            && embed(base_idx) + embed(count) <= embed(|flows|::CAPACITY)
+            && embed(count) * embed(|idx_wire|::FLOW_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        let off: u64 = pos * |idx_wire|::FLOW_WIRE_SIZE;
+        let dec: |idx_wire|::DecodedFlow = |idx_wire|::decode_flow(@buf[off..off + |idx_wire|::FLOW_WIRE_SIZE]);
+        match dec.ok {
+            true -> {
+                flows_table.entries[base_idx + pos] = dec.flow;
+            },
+            false -> {}
+        };
+        transition !dec.ok {
+            true -> false,
+            false -> decode_flows_slice(buf, flows_table, base_idx, pos + 1, count)
+        }
+    }
+}
+
+machine write_exact(
+    file: |fs|::File,
+    bytes: @[u8],
+    written: u64
+) -> bool8
+    requires written <= bytes.length
+    blocks?
+    reaches |files|::FilesystemContentWrite
+    terminates by bytes.length - written
+{
+    transition written >= bytes.length {
+        true -> true,
+        false -> blocks? write_step(file, bytes, written)
+    }
+
+    machine write_step(
+        file: |fs|::File,
+        bytes: @[u8],
+        written: u64
+    ) -> bool8
+        requires written < bytes.length
+        blocks?
+        reaches |files|::FilesystemContentWrite
+        terminates by bytes.length - written
+    {
+        let count: u64 = match blocks? |fs|::Filesystem::write(file, @bytes[written..]) {
+            |fs|::IoResult::Ok { count } -> count,
+            _ -> 0
+        };
+        transition count == 0 || count > bytes.length - written {
+            true -> false,
+            false -> blocks? write_exact(file, bytes, written + count)
+        }
+    }
+}
+
+public machine save_index(
+    index_path: @[u8] in |paths|::Path,
+    capture_fp: @|idx_wire|::Fingerprint,
+    capacity: u64,
+    summary: @|pidx|::IndexSummary,
+    entries: @[|pidx|::PacketEntry],
+    flows_table: @|flows|::Table,
+    io_buf: @mutable [u8]
+) -> bool8
+    requires capacity >= 1 && capacity <= |pidx|::MAX_CAPACITY && entries.length == capacity && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let flows_count: u64 = match flows_table.count <= |flows|::CAPACITY {
+        true -> flows_table.count,
+        false -> |flows|::CAPACITY
+    };
+    let indexed: u64 = match summary.indexed <= capacity {
+        true -> summary.indexed,
+        false -> capacity
+    };
+    let hdr: |idx_wire|::IndexHeader = |idx_wire|::IndexHeader {
+        valid: true,
+        status: |idx_wire|::STATUS_OK,
+        fingerprint: $capture_fp,
+        capacity: capacity,
+        summary: $summary,
+        flows_count: flows_count,
+        tcp_streams: flows_table.tcp_streams,
+        udp_streams: flows_table.udp_streams,
+        flows_skipped: flows_table.skipped,
+        flows_limited: flows_table.limited
+    };
+    let hdr_ok: bool8 = |idx_wire|::encode_header(@hdr, @mutable io_buf[..|idx_wire|::HEADER_SIZE]);
+    let saved: bool8 = match !hdr_ok {
+        true -> false,
+        false ->
+            match blocks? |fs|::Filesystem::create(index_path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    mutable cs: |idx_wire|::Checksum = |idx_wire|::checksum_init();
+                    |idx_wire|::checksum_update(@mutable cs, @io_buf[..|idx_wire|::HEADER_SIZE]);
+                    let w_hdr: bool8 = blocks? write_exact(file, @io_buf[..|idx_wire|::HEADER_SIZE], 0);
+                    let w_entries: bool8 = match w_hdr {
+                        true -> blocks? write_entries_loop(file, 0, indexed, @mutable cs, entries, io_buf),
+                        false -> false
+                    };
+                    let w_flows: bool8 = match w_entries {
+                        true -> blocks? write_flows_loop(file, 0, flows_count, @mutable cs, flows_table, io_buf),
+                        false -> false
+                    };
+                    let w_trailer: bool8 = match w_flows {
+                        true -> {
+                            |idx_wire|::encode_trailer(@cs, @mutable io_buf[..|idx_wire|::TRAILER_SIZE]);
+                            blocks? write_exact(file, @io_buf[..|idx_wire|::TRAILER_SIZE], 0)
+                        },
+                        false -> false
+                    };
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    w_trailer && (closed in |fs|::UnitResult::Ok)
+                },
+                _ -> false
+            }
+    };
+    saved
+}
+
+machine write_entries_loop(
+    file: |fs|::File,
+    idx: u64,
+    total: u64,
+    cs: @mutable |idx_wire|::Checksum,
+    entries: @[|pidx|::PacketEntry],
+    io_buf: @mutable [u8]
+) -> bool8
+    requires idx <= total && total <= entries.length && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentWrite
+    terminates by total - idx
+{
+    transition idx >= total {
+        true -> true,
+        false -> blocks? write_entries_batch(file, idx, total, cs, entries, io_buf)
+    }
+
+    machine write_entries_batch(
+        file: |fs|::File,
+        idx: u64,
+        total: u64,
+        cs: @mutable |idx_wire|::Checksum,
+        entries: @[|pidx|::PacketEntry],
+        io_buf: @mutable [u8]
+    ) -> bool8
+        requires idx < total && total <= entries.length && io_buf.length >= 65536
+        blocks?
+        reaches |files|::FilesystemContentWrite
+        terminates by total - idx
+    {
+        let rem: u64 = total - idx;
+        let batch: u64 = match rem < 1024 {
+            true -> rem,
+            false -> 1024
+        };
+        let nbytes: u64 = batch * |idx_wire|::ENTRY_WIRE_SIZE;
+        encode_entries_slice(entries, @mutable io_buf[..nbytes], idx, 0, batch);
+        |idx_wire|::checksum_update(cs, @io_buf[..nbytes]);
+        let ok: bool8 = blocks? write_exact(file, @io_buf[..nbytes], 0);
+        transition !ok {
+            true -> false,
+            false -> blocks? write_entries_loop(file, idx + batch, total, cs, entries, io_buf)
+        }
+    }
+
+    machine encode_entries_slice(
+        entries: @[|pidx|::PacketEntry],
+        buf: @mutable [u8],
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    )
+        requires pos <= count
+            && count <= 1024
+            && embed(base_idx) + embed(count) <= embed(entries.length)
+            && embed(count) * embed(|idx_wire|::ENTRY_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        transition pos >= count {
+            true -> {},
+            false -> encode_one_entry(entries, buf, base_idx, pos, count)
+        }
+    }
+
+    machine encode_one_entry(
+        entries: @[|pidx|::PacketEntry],
+        buf: @mutable [u8],
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    )
+        requires pos < count
+            && count <= 1024
+            && embed(base_idx) + embed(count) <= embed(entries.length)
+            && embed(count) * embed(|idx_wire|::ENTRY_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        let off: u64 = pos * |idx_wire|::ENTRY_WIRE_SIZE;
+        |idx_wire|::encode_entry(@entries[base_idx + pos], @mutable buf[off..off + |idx_wire|::ENTRY_WIRE_SIZE]);
+        encode_entries_slice(entries, buf, base_idx, pos + 1, count)
+    }
+}
+
+machine write_flows_loop(
+    file: |fs|::File,
+    idx: u64,
+    total: u64,
+    cs: @mutable |idx_wire|::Checksum,
+    flows_table: @|flows|::Table,
+    io_buf: @mutable [u8]
+) -> bool8
+    requires idx <= total && total <= |flows|::CAPACITY && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentWrite
+    terminates by total - idx
+{
+    transition idx >= total {
+        true -> true,
+        false -> blocks? write_flows_batch(file, idx, total, cs, flows_table, io_buf)
+    }
+
+    machine write_flows_batch(
+        file: |fs|::File,
+        idx: u64,
+        total: u64,
+        cs: @mutable |idx_wire|::Checksum,
+        flows_table: @|flows|::Table,
+        io_buf: @mutable [u8]
+    ) -> bool8
+        requires idx < total && total <= |flows|::CAPACITY && io_buf.length >= 65536
+        blocks?
+        reaches |files|::FilesystemContentWrite
+        terminates by total - idx
+    {
+        let rem: u64 = total - idx;
+        let batch: u64 = match rem < 256 {
+            true -> rem,
+            false -> 256
+        };
+        let nbytes: u64 = batch * |idx_wire|::FLOW_WIRE_SIZE;
+        encode_flows_slice(flows_table, @mutable io_buf[..nbytes], idx, 0, batch);
+        |idx_wire|::checksum_update(cs, @io_buf[..nbytes]);
+        let ok: bool8 = blocks? write_exact(file, @io_buf[..nbytes], 0);
+        transition !ok {
+            true -> false,
+            false -> blocks? write_flows_loop(file, idx + batch, total, cs, flows_table, io_buf)
+        }
+    }
+
+    machine encode_flows_slice(
+        flows_table: @|flows|::Table,
+        buf: @mutable [u8],
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    )
+        requires pos <= count
+            && count <= 256
+            && embed(base_idx) + embed(count) <= embed(|flows|::CAPACITY)
+            && embed(count) * embed(|idx_wire|::FLOW_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        transition pos >= count {
+            true -> {},
+            false -> encode_one_flow(flows_table, buf, base_idx, pos, count)
+        }
+    }
+
+    machine encode_one_flow(
+        flows_table: @|flows|::Table,
+        buf: @mutable [u8],
+        base_idx: u64,
+        pos: u64,
+        count: u64
+    )
+        requires pos < count
+            && count <= 256
+            && embed(base_idx) + embed(count) <= embed(|flows|::CAPACITY)
+            && embed(count) * embed(|idx_wire|::FLOW_WIRE_SIZE) <= embed(buf.length)
+        terminates by count - pos
+        reaches none
+    {
+        let off: u64 = pos * |idx_wire|::FLOW_WIRE_SIZE;
+        |idx_wire|::encode_flow(@flows_table.entries[base_idx + pos], @mutable buf[off..off + |idx_wire|::FLOW_WIRE_SIZE]);
+        encode_flows_slice(flows_table, buf, base_idx, pos + 1, count)
+    }
+}
