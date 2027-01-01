@@ -1,0 +1,476 @@
+// Immediate length-delimited Protobuf framing for `inspect --stream --protobuf`
+// (cathedral.network.stream.v1.Stream) and `inspect --session --protobuf`
+// (cathedral.network.session.v1.Session).
+//
+// Each emitted record is a complete top-level field 1 (`events` or `responses`)
+// flushed immediately to stdout so streaming/interactive callers decode one
+// message at a time while `protoc --decode` decodes the full stream directly.
+use {omega}/language/core/authority/process_authority.omg as io;
+use {network_conversations}/observe.omg as flows;
+use {network_conversations}/packet_index.omg as pidx;
+use {network_dissector}/heuristic.omg as heur;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg as rec;
+use output.omg as out;
+use views/protobuf/trees.omg;
+use views/protobuf/wire.omg;
+
+// Flush a small submessage (<= 1000 bytes) wrapped as:
+//   outer field 1 -> envelope field `variant_field` -> `payload`.
+machine write_small_record(
+    line: @mutable |out|::Line,
+    variant_field: u64,
+    payload: @|wire|::Buffer
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable inner_hdr: |wire|::Buffer;
+    |wire|::key(@mutable inner_hdr, variant_field, 2);
+    |wire|::varint(@mutable inner_hdr, payload.length, 10);
+    let env_len: u64 = inner_hdr.length +| payload.length;
+    mutable outer_hdr: |wire|::Buffer;
+    |wire|::key(@mutable outer_hdr, 1, 2);
+    |wire|::varint(@mutable outer_hdr, env_len, 10);
+    line.size = 0;
+    line.overflow = payload.failed || inner_hdr.failed || outer_hdr.failed;
+    let o_len: u64 = outer_hdr.length;
+    let i_len: u64 = inner_hdr.length;
+    let p_len: u64 = payload.length;
+    match !line.overflow && o_len <= 1024 && i_len <= 1024 && p_len <= 1024 {
+        true -> {
+            |out|::text(line, @outer_hdr.bytes[..o_len]);
+            |out|::text(line, @inner_hdr.bytes[..i_len]);
+            |out|::text(line, @payload.bytes[..p_len]);
+        },
+        false -> {
+            line.overflow = true;
+        }
+    };
+    !line.overflow && |out|::write_line(line)
+}
+
+// Flush a large submessage already encoded into `body` (<= 16000 bytes) wrapped as:
+//   outer field 1 -> envelope field `variant_field` -> `body`.
+machine write_large_record(
+    line: @mutable |out|::Line,
+    variant_field: u64,
+    body: @|out|::Line
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let b_len: u64 = body.size;
+    mutable inner_hdr: |wire|::Buffer;
+    |wire|::key(@mutable inner_hdr, variant_field, 2);
+    |wire|::varint(@mutable inner_hdr, b_len, 10);
+    let env_len: u64 = inner_hdr.length +| b_len;
+    mutable outer_hdr: |wire|::Buffer;
+    |wire|::key(@mutable outer_hdr, 1, 2);
+    |wire|::varint(@mutable outer_hdr, env_len, 10);
+    line.size = 0;
+    line.overflow = body.overflow || inner_hdr.failed || outer_hdr.failed;
+    let o_len: u64 = outer_hdr.length;
+    let i_len: u64 = inner_hdr.length;
+    match !line.overflow && o_len <= 1024 && i_len <= 1024 && b_len <= 16384 {
+        true -> {
+            |out|::text(line, @outer_hdr.bytes[..o_len]);
+            |out|::text(line, @inner_hdr.bytes[..i_len]);
+            |out|::text(line, @body.bytes[..b_len]);
+        },
+        false -> {
+            line.overflow = true;
+        }
+    };
+    !line.overflow && |out|::write_line(line)
+}
+
+// ---- Stream (cathedral.network.stream.v1.Stream) ----
+
+public machine emit_stream_flow_open(
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    flow_first: u64,
+    stream_slot: u64,
+    interface_id: u64,
+    link_type: u64,
+    transport_label: @[u8],
+    src_port: u64,
+    dst_port: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, packet_number);
+    |wire|::integer(@mutable body, 2, flow_first);
+    |wire|::integer(@mutable body, 3, stream_slot);
+    |wire|::integer(@mutable body, 4, interface_id);
+    |wire|::integer(@mutable body, 5, link_type);
+    |wire|::label(@mutable body, 6, transport_label);
+    |wire|::integer(@mutable body, 7, src_port);
+    |wire|::integer(@mutable body, 8, dst_port);
+    write_small_record(line, 1, @body)
+}
+
+public machine emit_stream_detection(
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    flow_first: u64,
+    transport_label: @[u8],
+    src_port: u64,
+    dst_port: u64,
+    det: |heur|::Detection
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, packet_number);
+    |wire|::integer(@mutable body, 2, flow_first);
+    |wire|::label(@mutable body, 3, transport_label);
+    |wire|::integer(@mutable body, 4, src_port);
+    |wire|::integer(@mutable body, 5, dst_port);
+    |wire|::label(@mutable body, 6, |heur|::protocol_name(det.protocol));
+    |wire|::label(@mutable body, 7, |heur|::provenance_name(det.provenance));
+    match det.negotiated_protocol != |heur|::PROTO_UNKNOWN {
+        true -> |wire|::label(@mutable body, 8, |heur|::protocol_name(det.negotiated_protocol)),
+        false -> {}
+    };
+    write_small_record(line, 2, @body)
+}
+
+public machine emit_stream_packet_diagnostic(
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    interface_id: u64,
+    link_type: u64,
+    status: u8
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::label(@mutable body, 1, "packet_status");
+    |wire|::integer(@mutable body, 2, packet_number);
+    |wire|::integer(@mutable body, 3, interface_id);
+    |wire|::integer(@mutable body, 4, link_type);
+    |wire|::label(@mutable body, 5, |out|::status(status));
+    write_small_record(line, 3, @body)
+}
+
+public machine emit_stream_flow_full(
+    line: @mutable |out|::Line,
+    packet_number: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::label(@mutable body, 1, "flow_table_full");
+    |wire|::integer(@mutable body, 2, packet_number);
+    |wire|::integer(@mutable body, 6, |flows|::CAPACITY);
+    write_small_record(line, 3, @body)
+}
+
+public machine emit_stream_packet(
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    record: |rec|::Record,
+    report: @|packet|::Report,
+    item: |flows|::Observation,
+    transport_label: @[u8],
+    proto: u8,
+    prov: u8
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let tr: |packet|::Transport = report.transport;
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, packet_number);
+    |wire|::integer(@mutable body, 2, record.section);
+    |wire|::integer(@mutable body, 3, record.interface_id);
+    |wire|::integer(@mutable body, 4, record.link_type);
+    |wire|::integer(@mutable body, 5, record.captured);
+    |wire|::integer(@mutable body, 6, record.original);
+    |wire|::label(@mutable body, 7, |out|::status(report.status));
+    |wire|::integer(@mutable body, 8, item.first);
+    |wire|::integer(@mutable body, 9, item.slot);
+    |wire|::label(@mutable body, 10, transport_label);
+    |wire|::integer(@mutable body, 11, tr.source.port as u64);
+    |wire|::integer(@mutable body, 12, tr.destination.port as u64);
+    |wire|::label(@mutable body, 13, |heur|::protocol_name(proto));
+    |wire|::label(@mutable body, 14, |heur|::provenance_name(prov));
+    |wire|::integer(@mutable body, 15, report.count);
+    match record.has_time {
+        true -> {
+            mutable ts: |wire|::Buffer;
+            |wire|::integer(@mutable ts, 1, record.timestamp);
+            |wire|::integer(@mutable ts, 2, record.resolution);
+            |wire|::integer(@mutable ts, 3, |wire|::zigzag(record.offset_seconds));
+            |wire|::nested(@mutable body, 16, @ts);
+        },
+        false -> {}
+    };
+    write_small_record(line, 4, @body)
+}
+
+public machine emit_stream_summary(
+    line: @mutable |out|::Line,
+    reason: @[u8],
+    packets: u64,
+    matched: u64,
+    opened_flows: u64,
+    detections: u64,
+    diagnostics: u64,
+    flow_table_full: bool8,
+    total_bytes: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::label(@mutable body, 1, reason);
+    |wire|::integer(@mutable body, 2, packets);
+    |wire|::integer(@mutable body, 3, matched);
+    |wire|::integer(@mutable body, 4, opened_flows);
+    |wire|::integer(@mutable body, 5, detections);
+    |wire|::integer(@mutable body, 6, diagnostics);
+    |wire|::integer(@mutable body, 7, |wire|::boolean(flow_table_full));
+    |wire|::integer(@mutable body, 8, total_bytes);
+    |wire|::integer(@mutable body, 9, 1);
+    write_small_record(line, 5, @body)
+}
+
+// ---- Session (cathedral.network.session.v1.Session) ----
+
+public machine emit_session_meta(
+    line: @mutable |out|::Line,
+    is_ready: bool8,
+    summary: @|pidx|::IndexSummary,
+    capacity: u64,
+    flows_count: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, summary.indexed);
+    |wire|::integer(@mutable body, 2, summary.total_packets);
+    |wire|::integer(@mutable body, 3, capacity);
+    |wire|::integer(@mutable body, 4, |wire|::boolean(summary.truncated));
+    |wire|::integer(@mutable body, 5, flows_count);
+    |wire|::integer(@mutable body, 6, summary.captured_bytes);
+    |wire|::integer(@mutable body, 7, summary.original_bytes);
+    |wire|::integer(@mutable body, 8, summary.protocol_mask);
+    match summary.has_time {
+        true -> {
+            |wire|::integer(@mutable body, 9, summary.first_time);
+            |wire|::integer(@mutable body, 10, summary.last_time);
+        },
+        false -> {}
+    };
+    |wire|::integer(@mutable body, 11, 1);
+    let field_no: u64 = match is_ready {
+        true -> 1,
+        false -> 2
+    };
+    write_small_record(line, field_no, @body)
+}
+
+public machine emit_session_packet(
+    line: @mutable |out|::Line,
+    scratch: @mutable |out|::Line,
+    packet_number: u64,
+    record: @|rec|::Record,
+    report: @|packet|::Report
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    |trees|::encode(scratch, packet_number, record, report);
+    write_large_record(line, 3, scratch)
+}
+
+public machine emit_session_bytes(
+    line: @mutable |out|::Line,
+    scratch: @mutable |out|::Line,
+    packet_number: u64,
+    captured: u64,
+    byte_offset: u64,
+    raw_bytes: @[u8]
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable head: |wire|::Buffer;
+    |wire|::integer(@mutable head, 1, packet_number);
+    |wire|::integer(@mutable head, 2, captured);
+    |wire|::integer(@mutable head, 3, byte_offset);
+    |wire|::integer(@mutable head, 4, raw_bytes.length);
+    |wire|::key(@mutable head, 5, 2);
+    |wire|::varint(@mutable head, raw_bytes.length, 10);
+    scratch.size = 0;
+    scratch.overflow = head.failed;
+    let h_len: u64 = head.length;
+    match !scratch.overflow && h_len <= 1024 {
+        true -> {
+            |out|::text(scratch, @head.bytes[..h_len]);
+            |out|::text(scratch, raw_bytes);
+        },
+        false -> {
+            scratch.overflow = true;
+        }
+    };
+    write_large_record(line, 4, scratch)
+}
+
+public machine emit_session_query_done(
+    line: @mutable |out|::Line,
+    scanned: u64,
+    inspected: u64,
+    skipped: u64,
+    matched: u64,
+    emitted: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, scanned);
+    |wire|::integer(@mutable body, 2, inspected);
+    |wire|::integer(@mutable body, 3, skipped);
+    |wire|::integer(@mutable body, 4, matched);
+    |wire|::integer(@mutable body, 5, emitted);
+    write_small_record(line, 5, @body)
+}
+
+public machine emit_session_packet_ref(
+    line: @mutable |out|::Line,
+    number: u64,
+    entry: |pidx|::PacketEntry
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, number);
+    |wire|::integer(@mutable body, 2, entry.file_offset);
+    |wire|::integer(@mutable body, 3, entry.captured as u64);
+    |wire|::integer(@mutable body, 4, entry.original as u64);
+    |wire|::integer(@mutable body, 5, entry.flow_first as u64);
+    |wire|::integer(@mutable body, 6, entry.transport_protocol as u64);
+    |wire|::integer(@mutable body, 7, entry.src_port as u64);
+    |wire|::integer(@mutable body, 8, entry.dst_port as u64);
+    |wire|::integer(@mutable body, 9, entry.protocol_mask);
+    match (entry.flags & |pidx|::FLAG_HAS_TIME) != 0 {
+        true -> |wire|::integer(@mutable body, 10, entry.timestamp),
+        false -> {}
+    };
+    write_small_record(line, 6, @body)
+}
+
+public machine emit_session_timeline_done(
+    line: @mutable |out|::Line,
+    scanned: u64,
+    matched: u64,
+    emitted: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, scanned);
+    |wire|::integer(@mutable body, 2, matched);
+    |wire|::integer(@mutable body, 3, emitted);
+    write_small_record(line, 7, @body)
+}
+
+public machine emit_session_conversation(
+    line: @mutable |out|::Line,
+    c: |flows|::Conversation
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, c.first);
+    |wire|::integer(@mutable body, 2, c.last);
+    |wire|::integer(@mutable body, 3, c.stream);
+    |wire|::integer(@mutable body, 4, c.protocol as u64);
+    |wire|::integer(@mutable body, 5, c.a.port as u64);
+    |wire|::integer(@mutable body, 6, c.b.port as u64);
+    |wire|::integer(@mutable body, 7, c.forward.packets);
+    |wire|::integer(@mutable body, 8, c.reverse.packets);
+    |wire|::integer(@mutable body, 9, c.forward.captured);
+    |wire|::integer(@mutable body, 10, c.reverse.captured);
+    write_small_record(line, 8, @body)
+}
+
+public machine emit_session_conversations_done(
+    line: @mutable |out|::Line,
+    total: u64,
+    emitted: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, total);
+    |wire|::integer(@mutable body, 2, emitted);
+    write_small_record(line, 9, @body)
+}
+
+public machine emit_session_flow_done(
+    line: @mutable |out|::Line,
+    first: u64,
+    matched: u64,
+    emitted: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, first);
+    |wire|::integer(@mutable body, 2, matched);
+    |wire|::integer(@mutable body, 3, emitted);
+    write_small_record(line, 10, @body)
+}
+
+public machine emit_session_follow(
+    line: @mutable |out|::Line,
+    first: u64,
+    packets: u64,
+    bytes_a: u64,
+    bytes_b: u64,
+    status_a: u8,
+    status_b: u8,
+    complete_a: bool8,
+    complete_b: bool8,
+    preview_a: @[u8],
+    preview_b: @[u8]
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, first);
+    |wire|::integer(@mutable body, 2, packets);
+    |wire|::integer(@mutable body, 3, bytes_a);
+    |wire|::integer(@mutable body, 4, bytes_b);
+    |wire|::integer(@mutable body, 5, status_a as u64);
+    |wire|::integer(@mutable body, 6, status_b as u64);
+    |wire|::integer(@mutable body, 7, |wire|::boolean(complete_a));
+    |wire|::integer(@mutable body, 8, |wire|::boolean(complete_b));
+    |wire|::label(@mutable body, 9, preview_a);
+    |wire|::label(@mutable body, 10, preview_b);
+    write_small_record(line, 11, @body)
+}
+
+public machine emit_session_error(
+    line: @mutable |out|::Line,
+    code: u64,
+    message: @[u8]
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, code);
+    |wire|::label(@mutable body, 2, message);
+    write_small_record(line, 12, @body)
+}
+
+public machine emit_session_closed(
+    line: @mutable |out|::Line,
+    requests: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |wire|::Buffer;
+    |wire|::integer(@mutable body, 1, requests);
+    |wire|::integer(@mutable body, 2, 1);
+    write_small_record(line, 13, @body)
+}

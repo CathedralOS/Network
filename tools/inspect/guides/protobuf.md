@@ -202,3 +202,29 @@ partial evidence even when decoding succeeds. Inspect `evicted_queries`,
 report still counts all DNS inputs in the summary. Select one format per
 invocation. Use [capture export](joins.md#save-the-referenced-packets) for
 the actual packets.
+
+## Live streams and indexed sessions
+
+```sh
+cat tools/inspect/fixtures/application.pcap |
+  build/inspect/inspect /dev/stdin --stream --where 'tcp.stream=1' \
+    --flush-every 4 --protobuf >build/stream.pb &&
+protoc -Itools/inspect --decode=cathedral.network.stream.v1.Stream \
+  stream.proto <build/stream.pb
+
+printf 'summary\npacket 1\nbytes 1 0 14\nquery udp.dst_port=53\nquit\n' |
+  build/inspect/inspect tests/replay/dns.pcap --session --protobuf >build/session.pb &&
+protoc -Itools/inspect --decode=cathedral.network.session.v1.Session \
+  session.proto <build/session.pb
+```
+
+[Stream](../stream.proto) (`cathedral.network.stream.v1.Stream`) and
+[Session](../session.proto) (`cathedral.network.session.v1.Session`) emit
+each `Event` or `Response` immediately as a complete length-delimited field 1
+(tag `0x0a`, varint length, payload) with zero cross-record batching so
+interactive callers and live pipes decode one message as soon as it arrives
+while `protoc --decode` decodes the entire stream directly. `Session` reuses
+`cathedral.network.packets.v1.Packet` for `packet`, `tree` and `query` hits
+and sends raw `bytes` (not hex) for `BytesSlice.data` and
+`FollowResult.preview_a` / `preview_b`. Verify both schemas with
+`make -f tests/schema/session-stream.mk check`.

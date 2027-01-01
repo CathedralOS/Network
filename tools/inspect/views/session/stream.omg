@@ -6,6 +6,7 @@
 use command/diagnostic.omg;
 use input.omg;
 use output.omg as out;
+use views/protobuf/session_stream.omg as pb;
 use {network_conversations}/observe.omg as flows;
 use {network_dissector}/heuristic.omg as heur;
 use {network_packet}/inspect.omg as packet;
@@ -36,6 +37,7 @@ data StreamWork {
     diagnostics: u64;
     total_bytes: u64;
     flow_full_reported: bool8;
+    protobuf: bool8;
 }
 
 data StepResult [copy] {
@@ -49,7 +51,8 @@ public machine run(
     path: @[u8],
     predicate: |query|::Program,
     flush_every: u64,
-    allow_port_fallback: bool8
+    allow_port_fallback: bool8,
+    protobuf: bool8
 ) -> i32
     blocks?
     terminates?
@@ -59,7 +62,7 @@ public machine run(
         !predicate.valid || predicate.scope != 0 -> |diagnostic|::fail("inspect: invalid stream filter expression", 2),
         flush_every > MAX_FLUSH_EVERY -> |diagnostic|::usage(),
         !|obs|::no_nul(path) -> |diagnostic|::fail("inspect: invalid capture path", 3),
-        _ -> blocks? allocate_and_stream(path as + |paths|::Path, @predicate, flush_every, allow_port_fallback)
+        _ -> blocks? allocate_and_stream(path as + |paths|::Path, @predicate, flush_every, allow_port_fallback, protobuf)
     };
     code
 
@@ -67,7 +70,8 @@ public machine run(
         capture_path: @[u8] in |paths|::Path,
         predicate: @|query|::Program,
         flush_every: u64,
-        allow_port_fallback: bool8
+        allow_port_fallback: bool8,
+        protobuf: bool8
     ) -> i32
         blocks?
         terminates?
@@ -79,7 +83,10 @@ public machine run(
                 mutable work_pages: |pages|::PageBuffer<StreamWork> = move work_storage;
                 let slots: @mutable [StreamWork] = |pages|::as_mut_slice::<StreamWork>(@mutable work_pages);
                 let run_code: i32 = match slots.length == 1 {
-                    true -> blocks? open_and_stream(@mutable slots[0], capture_path, predicate, flush_every, allow_port_fallback),
+                    true -> {
+                        slots[0].protobuf = protobuf;
+                        blocks? open_and_stream(@mutable slots[0], capture_path, predicate, flush_every, allow_port_fallback)
+                    },
                     false -> |diagnostic|::fail("inspect: live stream allocation mismatch", 4)
                 };
                 |pages|::release_plain::<StreamWork>(move work_pages);
@@ -250,7 +257,7 @@ machine process_packet(
     let ok_flow: bool8 = match is_new_flow {
         true -> {
             work.opened_flows = work.opened_flows +| 1;
-            emit_flow_open(@mutable work.line, packet_number, item.first, item.slot, record.interface_id, record.link_type, tr)
+            emit_flow_open(@mutable work.line, work.protobuf, packet_number, item.first, item.slot, record.interface_id, record.link_type, tr)
         },
         false -> true
     };
@@ -259,7 +266,7 @@ machine process_packet(
         true -> {
             work.flow_full_reported = true;
             work.diagnostics = work.diagnostics +| 1;
-            emit_flow_full(@mutable work.line, packet_number)
+            emit_flow_full(@mutable work.line, work.protobuf, packet_number)
         },
         false -> ok_flow
     };
@@ -312,7 +319,7 @@ machine process_packet(
                 false -> {}
             };
             work.detections = work.detections +| 1;
-            emit_detection(@mutable work.line, packet_number, item.first, tr, det)
+            emit_detection(@mutable work.line, work.protobuf, packet_number, item.first, tr, det)
         },
         false -> ok_full
     };
@@ -327,7 +334,7 @@ machine process_packet(
     let ok_diag: bool8 = match ok_det && report.status != |packet|::OK {
         true -> {
             work.diagnostics = work.diagnostics +| 1;
-            emit_packet_diagnostic(@mutable work.line, packet_number, record.interface_id, record.link_type, report.status)
+            emit_packet_diagnostic(@mutable work.line, work.protobuf, packet_number, record.interface_id, record.link_type, report.status)
         },
         false -> ok_det
     };
@@ -343,7 +350,7 @@ machine process_packet(
     let ok_pkt: bool8 = match ok_diag && matched {
         true -> {
             work.matched_packets = work.matched_packets +| 1;
-            emit_packet(@mutable work.line, packet_number, record, @report, item, effective_proto, effective_prov)
+            emit_packet(@mutable work.line, work.protobuf, packet_number, record, @report, item, effective_proto, effective_prov)
         },
         false -> ok_diag
     };
@@ -369,6 +376,7 @@ machine finish_json(
 
 machine emit_flow_open(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     packet_number: u64,
     flow_first: u64,
     stream_slot: u64,
@@ -378,22 +386,40 @@ machine emit_flow_open(
 ) -> bool8
     reaches |io|::StandardOutput
 {
-    |out|::begin(line, "flow_open");
-    |out|::attribute(line, "packet", packet_number);
-    |out|::attribute(line, "flow", flow_first);
-    |out|::attribute(line, "stream", stream_slot);
-    |out|::attribute(line, "interface", interface_id);
-    |out|::attribute(line, "link_type", link_type);
-    |out|::text(line, ",\"transport\":\"");
-    |out|::text(line, transport_name(tr.protocol));
-    |out|::text(line, "\"");
-    |out|::attribute(line, "src_port", tr.source.port as u64);
-    |out|::attribute(line, "dst_port", tr.destination.port as u64);
-    finish_json(line)
+    let ok: bool8 = match protobuf {
+        true ->
+            |pb|::emit_stream_flow_open(
+                line,
+                packet_number,
+                flow_first,
+                stream_slot,
+                interface_id,
+                link_type,
+                transport_name(tr.protocol),
+                tr.source.port as u64,
+                tr.destination.port as u64
+            ),
+        false -> {
+            |out|::begin(line, "flow_open");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "flow", flow_first);
+            |out|::attribute(line, "stream", stream_slot);
+            |out|::attribute(line, "interface", interface_id);
+            |out|::attribute(line, "link_type", link_type);
+            |out|::text(line, ",\"transport\":\"");
+            |out|::text(line, transport_name(tr.protocol));
+            |out|::text(line, "\"");
+            |out|::attribute(line, "src_port", tr.source.port as u64);
+            |out|::attribute(line, "dst_port", tr.destination.port as u64);
+            finish_json(line)
+        }
+    };
+    ok
 }
 
 machine emit_detection(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     packet_number: u64,
     flow_first: u64,
     tr: |packet|::Transport,
@@ -401,32 +427,40 @@ machine emit_detection(
 ) -> bool8
     reaches |io|::StandardOutput
 {
-    |out|::begin(line, "heuristic_detection");
-    |out|::attribute(line, "packet", packet_number);
-    |out|::attribute(line, "flow", flow_first);
-    |out|::text(line, ",\"transport\":\"");
-    |out|::text(line, transport_name(tr.protocol));
-    |out|::text(line, "\"");
-    |out|::attribute(line, "src_port", tr.source.port as u64);
-    |out|::attribute(line, "dst_port", tr.destination.port as u64);
-    |out|::text(line, ",\"protocol\":\"");
-    |out|::text(line, |heur|::protocol_name(det.protocol));
-    |out|::text(line, "\",\"provenance\":\"");
-    |out|::text(line, |heur|::provenance_name(det.provenance));
-    |out|::text(line, "\"");
-    match det.negotiated_protocol != |heur|::PROTO_UNKNOWN {
-        true -> {
-            |out|::text(line, ",\"negotiated\":\"");
-            |out|::text(line, |heur|::protocol_name(det.negotiated_protocol));
+    let ok: bool8 = match protobuf {
+        true ->
+            |pb|::emit_stream_detection(line, packet_number, flow_first, transport_name(tr.protocol), tr.source.port as u64, tr.destination.port as u64, det),
+        false -> {
+            |out|::begin(line, "heuristic_detection");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "flow", flow_first);
+            |out|::text(line, ",\"transport\":\"");
+            |out|::text(line, transport_name(tr.protocol));
             |out|::text(line, "\"");
-        },
-        false -> {}
+            |out|::attribute(line, "src_port", tr.source.port as u64);
+            |out|::attribute(line, "dst_port", tr.destination.port as u64);
+            |out|::text(line, ",\"protocol\":\"");
+            |out|::text(line, |heur|::protocol_name(det.protocol));
+            |out|::text(line, "\",\"provenance\":\"");
+            |out|::text(line, |heur|::provenance_name(det.provenance));
+            |out|::text(line, "\"");
+            match det.negotiated_protocol != |heur|::PROTO_UNKNOWN {
+                true -> {
+                    |out|::text(line, ",\"negotiated\":\"");
+                    |out|::text(line, |heur|::protocol_name(det.negotiated_protocol));
+                    |out|::text(line, "\"");
+                },
+                false -> {}
+            };
+            finish_json(line)
+        }
     };
-    finish_json(line)
+    ok
 }
 
 machine emit_packet_diagnostic(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     packet_number: u64,
     interface_id: u64,
     link_type: u64,
@@ -434,32 +468,46 @@ machine emit_packet_diagnostic(
 ) -> bool8
     reaches |io|::StandardOutput
 {
-    |out|::begin(line, "diagnostic");
-    |out|::text(line, ",\"code\":\"packet_status\"");
-    |out|::attribute(line, "packet", packet_number);
-    |out|::attribute(line, "interface", interface_id);
-    |out|::attribute(line, "link_type", link_type);
-    |out|::text(line, ",\"status\":\"");
-    |out|::text(line, |out|::status(status));
-    |out|::text(line, "\"");
-    finish_json(line)
+    let ok: bool8 = match protobuf {
+        true -> |pb|::emit_stream_packet_diagnostic(line, packet_number, interface_id, link_type, status),
+        false -> {
+            |out|::begin(line, "diagnostic");
+            |out|::text(line, ",\"code\":\"packet_status\"");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "interface", interface_id);
+            |out|::attribute(line, "link_type", link_type);
+            |out|::text(line, ",\"status\":\"");
+            |out|::text(line, |out|::status(status));
+            |out|::text(line, "\"");
+            finish_json(line)
+        }
+    };
+    ok
 }
 
 machine emit_flow_full(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     packet_number: u64
 ) -> bool8
     reaches |io|::StandardOutput
 {
-    |out|::begin(line, "diagnostic");
-    |out|::text(line, ",\"code\":\"flow_table_full\"");
-    |out|::attribute(line, "packet", packet_number);
-    |out|::attribute(line, "capacity", |flows|::CAPACITY);
-    finish_json(line)
+    let ok: bool8 = match protobuf {
+        true -> |pb|::emit_stream_flow_full(line, packet_number),
+        false -> {
+            |out|::begin(line, "diagnostic");
+            |out|::text(line, ",\"code\":\"flow_table_full\"");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "capacity", |flows|::CAPACITY);
+            finish_json(line)
+        }
+    };
+    ok
 }
 
 machine emit_packet(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     packet_number: u64,
     record: |rec|::Record,
     report: @|packet|::Report,
@@ -470,43 +518,49 @@ machine emit_packet(
     reaches |io|::StandardOutput
 {
     let tr: |packet|::Transport = report.transport;
-    |out|::begin(line, "packet");
-    |out|::attribute(line, "packet", packet_number);
-    |out|::attribute(line, "section", record.section);
-    |out|::attribute(line, "interface", record.interface_id);
-    |out|::attribute(line, "link_type", record.link_type);
-    |out|::attribute(line, "captured", record.captured);
-    |out|::attribute(line, "original", record.original);
-    |out|::text(line, ",\"status\":\"");
-    |out|::text(line, |out|::status(report.status));
-    |out|::text(line, "\"");
-    |out|::attribute(line, "flow", item.first);
-    |out|::attribute(line, "stream", item.slot);
-    |out|::text(line, ",\"transport\":\"");
-    |out|::text(line, transport_name(tr.protocol));
-    |out|::text(line, "\"");
-    |out|::attribute(line, "src_port", tr.source.port as u64);
-    |out|::attribute(line, "dst_port", tr.destination.port as u64);
-    |out|::text(line, ",\"protocol\":\"");
-    |out|::text(line, |heur|::protocol_name(proto));
-    |out|::text(line, "\",\"provenance\":\"");
-    |out|::text(line, |heur|::provenance_name(prov));
-    |out|::text(line, "\"");
-    |out|::attribute(line, "fields", report.count);
-    |out|::text(line, ",\"time\":");
-    match record.has_time {
-        true -> {
-            |out|::text(line, "{\"ticks\":\"");
-            |out|::number(line, record.timestamp);
-            |out|::text(line, "\",\"resolution\":");
-            |out|::number(line, record.resolution);
-            |out|::text(line, ",\"offset_seconds\":\"");
-            |out|::signed(line, record.offset_seconds);
-            |out|::text(line, "\"}");
-        },
-        false -> |out|::text(line, "null")
+    let ok: bool8 = match protobuf {
+        true -> |pb|::emit_stream_packet(line, packet_number, record, report, item, transport_name(tr.protocol), proto, prov),
+        false -> {
+            |out|::begin(line, "packet");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "section", record.section);
+            |out|::attribute(line, "interface", record.interface_id);
+            |out|::attribute(line, "link_type", record.link_type);
+            |out|::attribute(line, "captured", record.captured);
+            |out|::attribute(line, "original", record.original);
+            |out|::text(line, ",\"status\":\"");
+            |out|::text(line, |out|::status(report.status));
+            |out|::text(line, "\"");
+            |out|::attribute(line, "flow", item.first);
+            |out|::attribute(line, "stream", item.slot);
+            |out|::text(line, ",\"transport\":\"");
+            |out|::text(line, transport_name(tr.protocol));
+            |out|::text(line, "\"");
+            |out|::attribute(line, "src_port", tr.source.port as u64);
+            |out|::attribute(line, "dst_port", tr.destination.port as u64);
+            |out|::text(line, ",\"protocol\":\"");
+            |out|::text(line, |heur|::protocol_name(proto));
+            |out|::text(line, "\",\"provenance\":\"");
+            |out|::text(line, |heur|::provenance_name(prov));
+            |out|::text(line, "\"");
+            |out|::attribute(line, "fields", report.count);
+            |out|::text(line, ",\"time\":");
+            match record.has_time {
+                true -> {
+                    |out|::text(line, "{\"ticks\":\"");
+                    |out|::number(line, record.timestamp);
+                    |out|::text(line, "\",\"resolution\":");
+                    |out|::number(line, record.resolution);
+                    |out|::text(line, ",\"offset_seconds\":\"");
+                    |out|::signed(line, record.offset_seconds);
+                    |out|::text(line, "\"}");
+                },
+                false -> |out|::text(line, "null")
+            };
+            finish_json(line)
+        }
     };
-    finish_json(line)
+    ok
 }
 
 machine emit_summary(
@@ -515,22 +569,39 @@ machine emit_summary(
 ) -> bool8
     reaches |io|::StandardOutput
 {
-    |out|::begin(@mutable work.line, "summary");
-    |out|::text(@mutable work.line, ",\"reason\":\"");
-    |out|::text(@mutable work.line, reason);
-    |out|::text(@mutable work.line, "\"");
-    |out|::attribute(@mutable work.line, "packets", work.total_packets);
-    |out|::attribute(@mutable work.line, "matched", work.matched_packets);
-    |out|::attribute(@mutable work.line, "flows", work.opened_flows);
-    |out|::attribute(@mutable work.line, "detections", work.detections);
-    |out|::attribute(@mutable work.line, "diagnostics", work.diagnostics);
-    |out|::text(
-        @mutable work.line,
-        match work.flows_table.limited != 0 {
-            true -> ",\"flow_table_full\":true",
-            false -> ",\"flow_table_full\":false"
+    let ok: bool8 = match work.protobuf {
+        true ->
+            |pb|::emit_stream_summary(
+                @mutable work.line,
+                reason,
+                work.total_packets,
+                work.matched_packets,
+                work.opened_flows,
+                work.detections,
+                work.diagnostics,
+                work.flows_table.limited != 0,
+                work.total_bytes
+            ),
+        false -> {
+            |out|::begin(@mutable work.line, "summary");
+            |out|::text(@mutable work.line, ",\"reason\":\"");
+            |out|::text(@mutable work.line, reason);
+            |out|::text(@mutable work.line, "\"");
+            |out|::attribute(@mutable work.line, "packets", work.total_packets);
+            |out|::attribute(@mutable work.line, "matched", work.matched_packets);
+            |out|::attribute(@mutable work.line, "flows", work.opened_flows);
+            |out|::attribute(@mutable work.line, "detections", work.detections);
+            |out|::attribute(@mutable work.line, "diagnostics", work.diagnostics);
+            |out|::text(
+                @mutable work.line,
+                match work.flows_table.limited != 0 {
+                    true -> ",\"flow_table_full\":true",
+                    false -> ",\"flow_table_full\":false"
+                }
+            );
+            |out|::attribute(@mutable work.line, "bytes", work.total_bytes);
+            finish_json(@mutable work.line)
         }
-    );
-    |out|::attribute(@mutable work.line, "bytes", work.total_bytes);
-    finish_json(@mutable work.line)
+    };
+    ok
 }

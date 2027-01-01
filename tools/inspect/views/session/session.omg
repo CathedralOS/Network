@@ -6,6 +6,7 @@ use command/diagnostic.omg;
 use file_checks.omg;
 use input.omg;
 use output.omg as out;
+use views/protobuf/session_stream.omg as pb;
 use views/session/session_commands.omg as cmd;
 use {network_conversations}/observe.omg as flows;
 use {network_conversations}/packet_index.omg as pidx;
@@ -40,6 +41,8 @@ data SessionWork {
     # 9 follow_b: [u8; 65536];
     # 10 raw_a: |raw|::Stream;
     # 11 raw_b: |raw|::Stream;
+    # 12 pb_scratch: |out|::Line;
+    # 13 protobuf: bool8;
 }
 
 data ScanStep [copy] {
@@ -51,7 +54,8 @@ data ScanStep [copy] {
 
 public machine run(
     path: @[u8],
-    capacity: u64
+    capacity: u64,
+    protobuf: bool8
 ) -> i32
     blocks?
     terminates?
@@ -60,13 +64,14 @@ public machine run(
     let result: i32 = match {
         capacity == 0 || capacity > |pidx|::MAX_CAPACITY -> |diagnostic|::usage(),
         !|obs|::no_nul(path) -> |diagnostic|::fail("inspect: invalid capture path", 3),
-        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity)
+        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf)
     };
     result
 
     machine allocate_and_run(
         capture_path: @[u8] in |paths|::Path,
-        capacity: u64
+        capacity: u64,
+        protobuf: bool8
     ) -> i32
         requires capacity > 0 && capacity <= |pidx|::MAX_CAPACITY
         blocks?
@@ -84,7 +89,10 @@ public machine run(
                         mutable idx_pages: |pages|::PageBuffer<|pidx|::PacketEntry> = move idx_storage;
                         let entries: @mutable [|pidx|::PacketEntry] = |pages|::as_mut_slice::<|pidx|::PacketEntry>(@mutable idx_pages);
                         let run_code: i32 = match work_slice.length == 1 && entries.length == capacity {
-                            true -> blocks? open_and_serve(@mutable work_slice[0], entries, capture_path),
+                            true -> {
+                                work_slice[0].protobuf = protobuf;
+                                blocks? open_and_serve(@mutable work_slice[0], entries, capture_path)
+                            },
                             false -> |diagnostic|::fail("inspect: session allocation mismatch", 4)
                         };
                         |pages|::release_plain::<|pidx|::PacketEntry>(move idx_pages);
@@ -122,7 +130,7 @@ machine open_and_serve(
                     match !seek_ok {
                         true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
                         false -> {
-                            emit_ready(@mutable work.line, @work.summary, entries.length, work.flows_table.count);
+                            emit_ready(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count);
                             blocks? serve_loop(work, @entries[..], file, 0)
                         }
                     }
@@ -312,7 +320,7 @@ machine serve_loop(
             },
         |console|::LineReadResult::Full { .. } -> {
             blocks? drain_until_newline();
-            emit_error(@mutable work.line, 4, "command line exceeds 4096 bytes");
+            emit_error(@mutable work.line, work.protobuf, 4, "command line exceeds 4096 bytes");
             1
         },
         _ -> 0
@@ -322,19 +330,27 @@ machine serve_loop(
         false -> requests +| 1
     };
     transition {
-        action == 0 -> finish_session(@mutable work.line, requests),
+        action == 0 -> finish_session(@mutable work.line, work.protobuf, requests),
         _ -> blocks? serve_loop(work, entries, file, next_reqs)
     }
 
     machine finish_session(
         line: @mutable |out|::Line,
+        protobuf: bool8,
         requests: u64
     ) -> i32
         reaches |io|::StandardOutput
     {
-        |out|::begin(line, "session_closed");
-        |out|::attribute(line, "requests", requests);
-        json_end(line);
+        match protobuf {
+            true -> {
+                _ = |pb|::emit_session_closed(line, requests);
+            },
+            false -> {
+                |out|::begin(line, "session_closed");
+                |out|::attribute(line, "requests", requests);
+                json_end(line);
+            }
+        };
         0
     }
 
@@ -372,7 +388,7 @@ machine dispatch_line(
         kind == |cmd|::KIND_EMPTY -> 2,
         kind == |cmd|::KIND_QUIT -> 0,
         kind == |cmd|::KIND_SUMMARY -> {
-            emit_summary(@mutable work.line, @work.summary, entries.length, work.flows_table.count);
+            emit_summary(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count);
             1
         },
         kind == |cmd|::KIND_PACKET -> {
@@ -408,7 +424,7 @@ machine dispatch_line(
             1
         },
         _ -> {
-            emit_error(@mutable work.line, 2, "invalid session command");
+            emit_error(@mutable work.line, work.protobuf, 2, "invalid session command");
             1
         }
     };
@@ -469,21 +485,29 @@ machine handle_packet_cmd(
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
     match !|pidx|::valid_packet_number(@work.summary, number) || number > entries.length {
-        true -> emit_error(@mutable work.line, 8, "packet number out of range"),
+        true -> emit_error(@mutable work.line, work.protobuf, 8, "packet number out of range"),
         false -> {
             let entry: |pidx|::PacketEntry = entries[number - 1];
             let cap: u64 = blocks? read_indexed_frame(work, file, entry);
             match cap == 0 && entry.captured > 0 {
-                true -> emit_error(@mutable work.line, 3, "failed to read packet bytes"),
+                true -> emit_error(@mutable work.line, work.protobuf, 3, "failed to read packet bytes"),
                 false -> {
                     let record: |rec|::Record = entry_to_record(entry);
-                    let report: |packet|::Report = match as_tree {
+                    let want_tree: bool8 = as_tree || work.protobuf;
+                    let report: |packet|::Report = match want_tree {
                         true -> |packet|::inspect_tree(@work.frame_buf[..cap], record.link_type, record.original),
                         false -> |packet|::inspect(@work.frame_buf[..cap], record.link_type, record.original)
                     };
-                    let all_cols: |proj|::Columns = |proj|::Columns { valid: true, .. };
-                    |out|::render(@mutable work.line, number, record, @report, @all_cols);
-                    _ = |out|::write_line(@work.line);
+                    match work.protobuf {
+                        true -> {
+                            _ = |pb|::emit_session_packet(@mutable work.line, @mutable work.pb_scratch, number, @record, @report);
+                        },
+                        false -> {
+                            let all_cols: |proj|::Columns = |proj|::Columns { valid: true, .. };
+                            |out|::render(@mutable work.line, number, record, @report, @all_cols);
+                            _ = |out|::write_line(@work.line);
+                        }
+                    };
                 }
             };
         }
@@ -502,13 +526,13 @@ machine handle_bytes_cmd(
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
     match !|pidx|::valid_packet_number(@work.summary, number) || number > entries.length {
-        true -> emit_error(@mutable work.line, 8, "packet number out of range"),
+        true -> emit_error(@mutable work.line, work.protobuf, 8, "packet number out of range"),
         false -> {
             let entry: |pidx|::PacketEntry = entries[number - 1];
             let cap: u64 = blocks? read_indexed_frame(work, file, entry);
             match {
-                cap == 0 && entry.captured > 0 -> emit_error(@mutable work.line, 3, "failed to read packet bytes"),
-                byte_offset > cap -> emit_error(@mutable work.line, 2, "byte offset exceeds captured length"),
+                cap == 0 && entry.captured > 0 -> emit_error(@mutable work.line, work.protobuf, 3, "failed to read packet bytes"),
+                byte_offset > cap -> emit_error(@mutable work.line, work.protobuf, 2, "byte offset exceeds captured length"),
                 _ -> {
                     let avail: u64 = cap - byte_offset;
                     let capped_req: u64 = match req_length > MAX_HEX_SLICE {
@@ -519,15 +543,29 @@ machine handle_bytes_cmd(
                         true -> capped_req,
                         false -> avail
                     };
-                    |out|::begin(@mutable work.line, "session_bytes");
-                    |out|::attribute(@mutable work.line, "packet", number);
-                    |out|::attribute(@mutable work.line, "captured", cap);
-                    |out|::attribute(@mutable work.line, "offset", byte_offset);
-                    |out|::attribute(@mutable work.line, "length", take);
-                    |out|::text(@mutable work.line, ",\"hex\":\"");
-                    append_hex(@mutable work.line, @work.frame_buf[byte_offset..byte_offset + take], 0);
-                    |out|::text(@mutable work.line, "\"");
-                    json_end(@mutable work.line);
+                    match work.protobuf {
+                        true -> {
+                            _ = |pb|::emit_session_bytes(
+                                @mutable work.line,
+                                @mutable work.pb_scratch,
+                                number,
+                                cap,
+                                byte_offset,
+                                @work.frame_buf[byte_offset..byte_offset + take]
+                            );
+                        },
+                        false -> {
+                            |out|::begin(@mutable work.line, "session_bytes");
+                            |out|::attribute(@mutable work.line, "packet", number);
+                            |out|::attribute(@mutable work.line, "captured", cap);
+                            |out|::attribute(@mutable work.line, "offset", byte_offset);
+                            |out|::attribute(@mutable work.line, "length", take);
+                            |out|::text(@mutable work.line, ",\"hex\":\"");
+                            append_hex(@mutable work.line, @work.frame_buf[byte_offset..byte_offset + take], 0);
+                            |out|::text(@mutable work.line, "\"");
+                            json_end(@mutable work.line);
+                        }
+                    };
                 }
             };
         }
@@ -573,7 +611,7 @@ machine handle_query_cmd(
 {
     let predicate: |query|::Program = |query|::parse(@work.cmd_buf[expr_start..expr_end]);
     match !predicate.valid || predicate.scope != 0 {
-        true -> emit_error(@mutable work.line, 2, "invalid packet query expression"),
+        true -> emit_error(@mutable work.line, work.protobuf, 2, "invalid packet query expression"),
         false -> {
             let indexed_count: u64 = match work.summary.indexed <= entries.length {
                 true -> work.summary.indexed,
@@ -581,15 +619,21 @@ machine handle_query_cmd(
             };
             let required_mask: u64 = |query|::required_protocol_mask(@predicate);
             match (work.summary.protocol_mask & required_mask) != required_mask {
-                true -> {
-                    |out|::begin(@mutable work.line, "query_done");
-                    |out|::attribute(@mutable work.line, "scanned", indexed_count);
-                    |out|::attribute(@mutable work.line, "inspected", 0);
-                    |out|::attribute(@mutable work.line, "skipped", indexed_count);
-                    |out|::attribute(@mutable work.line, "matched", 0);
-                    |out|::attribute(@mutable work.line, "emitted", 0);
-                    json_end(@mutable work.line);
-                },
+                true ->
+                    match work.protobuf {
+                        true -> {
+                            _ = |pb|::emit_session_query_done(@mutable work.line, indexed_count, 0, indexed_count, 0, 0);
+                        },
+                        false -> {
+                            |out|::begin(@mutable work.line, "query_done");
+                            |out|::attribute(@mutable work.line, "scanned", indexed_count);
+                            |out|::attribute(@mutable work.line, "inspected", 0);
+                            |out|::attribute(@mutable work.line, "skipped", indexed_count);
+                            |out|::attribute(@mutable work.line, "matched", 0);
+                            |out|::attribute(@mutable work.line, "emitted", 0);
+                            json_end(@mutable work.line);
+                        }
+                    },
                 false -> blocks? query_loop(work, entries, file, @predicate, required_mask, indexed_count, limit, skip_offset, 0, 0, 0, 0)
             };
         }
@@ -626,7 +670,10 @@ machine handle_query_cmd(
                 let entry: |pidx|::PacketEntry = entries[idx];
                 let cap: u64 = blocks? read_indexed_frame(work, file, entry);
                 let record: |rec|::Record = entry_to_record(entry);
-                let report: |packet|::Report = |packet|::inspect(@work.frame_buf[..cap], record.link_type, record.original);
+                let report: |packet|::Report = match work.protobuf {
+                    true -> |packet|::inspect_tree(@work.frame_buf[..cap], record.link_type, record.original),
+                    false -> |packet|::inspect(@work.frame_buf[..cap], record.link_type, record.original)
+                };
                 let ctx: |query|::Context = |query|::Context {
                     number: idx + 1,
                     record: record,
@@ -638,11 +685,17 @@ machine handle_query_cmd(
                 match |query|::matches_in(predicate, @report, @work.frame_buf[..cap], @ctx) {
                     true -> {
                         match matched >= skip_offset {
-                            true -> {
-                                let all_cols: |proj|::Columns = |proj|::Columns { valid: true, .. };
-                                |out|::render(@mutable work.line, idx + 1, record, @report, @all_cols);
-                                _ = |out|::write_line(@work.line);
-                            },
+                            true ->
+                                match work.protobuf {
+                                    true -> {
+                                        _ = |pb|::emit_session_packet(@mutable work.line, @mutable work.pb_scratch, idx + 1, @record, @report);
+                                    },
+                                    false -> {
+                                        let all_cols: |proj|::Columns = |proj|::Columns { valid: true, .. };
+                                        |out|::render(@mutable work.line, idx + 1, record, @report, @all_cols);
+                                        _ = |out|::write_line(@work.line);
+                                    }
+                                },
                             false -> {}
                         };
                         matched +| 1
@@ -658,13 +711,20 @@ machine handle_query_cmd(
         match done {
             true -> {
                 let skipped: u64 = idx - inspected;
-                |out|::begin(@mutable work.line, "query_done");
-                |out|::attribute(@mutable work.line, "scanned", idx);
-                |out|::attribute(@mutable work.line, "inspected", inspected);
-                |out|::attribute(@mutable work.line, "skipped", skipped);
-                |out|::attribute(@mutable work.line, "matched", matched);
-                |out|::attribute(@mutable work.line, "emitted", emitted);
-                json_end(@mutable work.line);
+                match work.protobuf {
+                    true -> {
+                        _ = |pb|::emit_session_query_done(@mutable work.line, idx, inspected, skipped, matched, emitted);
+                    },
+                    false -> {
+                        |out|::begin(@mutable work.line, "query_done");
+                        |out|::attribute(@mutable work.line, "scanned", idx);
+                        |out|::attribute(@mutable work.line, "inspected", inspected);
+                        |out|::attribute(@mutable work.line, "skipped", skipped);
+                        |out|::attribute(@mutable work.line, "matched", matched);
+                        |out|::attribute(@mutable work.line, "emitted", emitted);
+                        json_end(@mutable work.line);
+                    }
+                };
             },
             false -> {}
         };
@@ -703,10 +763,11 @@ machine handle_timeline_cmd(
         true -> work.summary.indexed,
         false -> entries.length
     };
-    timeline_loop(@mutable work.line, entries, indexed_count, start_ticks, end_ticks, limit, skip_offset, 0, 0, 0);
+    timeline_loop(@mutable work.line, work.protobuf, entries, indexed_count, start_ticks, end_ticks, limit, skip_offset, 0, 0, 0);
 
     machine timeline_loop(
         line: @mutable |out|::Line,
+        protobuf: bool8,
         entries: @[|pidx|::PacketEntry],
         total: u64,
         start_ticks: u64,
@@ -725,17 +786,23 @@ machine handle_timeline_cmd(
         let hit: bool8 = !done && |pidx|::in_time_range(@entries[idx], start_ticks, end_ticks);
         let should_emit: bool8 = hit && matched >= skip_offset;
         match should_emit {
-            true -> emit_packet_ref(line, idx + 1, entries[idx]),
+            true -> emit_packet_ref(line, protobuf, idx + 1, entries[idx]),
             false -> {}
         };
         match done {
-            true -> {
-                |out|::begin(line, "timeline_done");
-                |out|::attribute(line, "scanned", idx);
-                |out|::attribute(line, "matched", matched);
-                |out|::attribute(line, "emitted", emitted);
-                json_end(line);
-            },
+            true ->
+                match protobuf {
+                    true -> {
+                        _ = |pb|::emit_session_timeline_done(line, idx, matched, emitted);
+                    },
+                    false -> {
+                        |out|::begin(line, "timeline_done");
+                        |out|::attribute(line, "scanned", idx);
+                        |out|::attribute(line, "matched", matched);
+                        |out|::attribute(line, "emitted", emitted);
+                        json_end(line);
+                    }
+                },
             false -> {}
         };
         let next_matched: u64 = match hit {
@@ -748,7 +815,7 @@ machine handle_timeline_cmd(
         };
         transition done {
             true -> {},
-            false -> timeline_loop(line, entries, total, start_ticks, end_ticks, limit, skip_offset, idx + 1, next_matched, next_emitted)
+            false -> timeline_loop(line, protobuf, entries, total, start_ticks, end_ticks, limit, skip_offset, idx + 1, next_matched, next_emitted)
         }
     }
 }
@@ -764,10 +831,11 @@ machine handle_conversations_cmd(
         true -> work.flows_table.count,
         false -> |flows|::CAPACITY
     };
-    conv_loop(@mutable work.line, @work.flows_table, total, limit, skip_offset, 0, 0);
+    conv_loop(@mutable work.line, work.protobuf, @work.flows_table, total, limit, skip_offset, 0, 0);
 
     machine conv_loop(
         line: @mutable |out|::Line,
+        protobuf: bool8,
         table: @|flows|::Table,
         total: u64,
         limit: u64,
@@ -784,28 +852,41 @@ machine handle_conversations_cmd(
         match should_emit {
             true -> {
                 let c: |flows|::Conversation = table.entries[idx];
-                |out|::begin(line, "session_conversation");
-                |out|::attribute(line, "first", c.first);
-                |out|::attribute(line, "last", c.last);
-                |out|::attribute(line, "stream", c.stream);
-                |out|::attribute(line, "protocol", c.protocol as u64);
-                |out|::attribute(line, "src_port", c.a.port as u64);
-                |out|::attribute(line, "dst_port", c.b.port as u64);
-                |out|::attribute(line, "packets_a", c.forward.packets);
-                |out|::attribute(line, "packets_b", c.reverse.packets);
-                |out|::attribute(line, "bytes_a", c.forward.captured);
-                |out|::attribute(line, "bytes_b", c.reverse.captured);
-                json_end(line);
+                match protobuf {
+                    true -> {
+                        _ = |pb|::emit_session_conversation(line, c);
+                    },
+                    false -> {
+                        |out|::begin(line, "session_conversation");
+                        |out|::attribute(line, "first", c.first);
+                        |out|::attribute(line, "last", c.last);
+                        |out|::attribute(line, "stream", c.stream);
+                        |out|::attribute(line, "protocol", c.protocol as u64);
+                        |out|::attribute(line, "src_port", c.a.port as u64);
+                        |out|::attribute(line, "dst_port", c.b.port as u64);
+                        |out|::attribute(line, "packets_a", c.forward.packets);
+                        |out|::attribute(line, "packets_b", c.reverse.packets);
+                        |out|::attribute(line, "bytes_a", c.forward.captured);
+                        |out|::attribute(line, "bytes_b", c.reverse.captured);
+                        json_end(line);
+                    }
+                };
             },
             false -> {}
         };
         match done {
-            true -> {
-                |out|::begin(line, "conversations_done");
-                |out|::attribute(line, "total", total);
-                |out|::attribute(line, "emitted", emitted);
-                json_end(line);
-            },
+            true ->
+                match protobuf {
+                    true -> {
+                        _ = |pb|::emit_session_conversations_done(line, total, emitted);
+                    },
+                    false -> {
+                        |out|::begin(line, "conversations_done");
+                        |out|::attribute(line, "total", total);
+                        |out|::attribute(line, "emitted", emitted);
+                        json_end(line);
+                    }
+                },
             false -> {}
         };
         let next_emitted: u64 = match should_emit {
@@ -814,7 +895,7 @@ machine handle_conversations_cmd(
         };
         transition done {
             true -> {},
-            false -> conv_loop(line, table, total, limit, skip_offset, idx + 1, next_emitted)
+            false -> conv_loop(line, protobuf, table, total, limit, skip_offset, idx + 1, next_emitted)
         }
     }
 }
@@ -832,10 +913,11 @@ machine handle_flow_cmd(
         true -> work.summary.indexed,
         false -> entries.length
     };
-    flow_loop(@mutable work.line, entries, indexed_count, flow_first, limit, skip_offset, 0, 0, 0);
+    flow_loop(@mutable work.line, work.protobuf, entries, indexed_count, flow_first, limit, skip_offset, 0, 0, 0);
 
     machine flow_loop(
         line: @mutable |out|::Line,
+        protobuf: bool8,
         entries: @[|pidx|::PacketEntry],
         total: u64,
         flow_first: u64,
@@ -853,17 +935,23 @@ machine handle_flow_cmd(
         let hit: bool8 = !done && |pidx|::matches_flow(@entries[idx], flow_first);
         let should_emit: bool8 = hit && matched >= skip_offset;
         match should_emit {
-            true -> emit_packet_ref(line, idx + 1, entries[idx]),
+            true -> emit_packet_ref(line, protobuf, idx + 1, entries[idx]),
             false -> {}
         };
         match done {
-            true -> {
-                |out|::begin(line, "flow_done");
-                |out|::attribute(line, "first", flow_first);
-                |out|::attribute(line, "matched", matched);
-                |out|::attribute(line, "emitted", emitted);
-                json_end(line);
-            },
+            true ->
+                match protobuf {
+                    true -> {
+                        _ = |pb|::emit_session_flow_done(line, flow_first, matched, emitted);
+                    },
+                    false -> {
+                        |out|::begin(line, "flow_done");
+                        |out|::attribute(line, "first", flow_first);
+                        |out|::attribute(line, "matched", matched);
+                        |out|::attribute(line, "emitted", emitted);
+                        json_end(line);
+                    }
+                },
             false -> {}
         };
         let next_matched: u64 = match hit {
@@ -876,7 +964,7 @@ machine handle_flow_cmd(
         };
         transition done {
             true -> {},
-            false -> flow_loop(line, entries, total, flow_first, limit, skip_offset, idx + 1, next_matched, next_emitted)
+            false -> flow_loop(line, protobuf, entries, total, flow_first, limit, skip_offset, idx + 1, next_matched, next_emitted)
         }
     }
 }
@@ -920,7 +1008,7 @@ machine handle_follow_cmd(
     };
     let packets_read: u64 = blocks? follow_loop(work, entries, file, indexed_count, flow_first, 0, 0);
     match packets_read == 0 {
-        true -> emit_error(@mutable work.line, 8, "tcp flow not found in index"),
+        true -> emit_error(@mutable work.line, work.protobuf, 8, "tcp flow not found in index"),
         false -> {
             let status_a: u8 = |raw|::status(@work.raw_a);
             let status_b: u8 = |raw|::status(@work.raw_b);
@@ -943,33 +1031,52 @@ machine handle_follow_cmd(
                 true -> len_b,
                 false -> 256
             };
-            |out|::begin(@mutable work.line, "session_follow");
-            |out|::attribute(@mutable work.line, "first", flow_first);
-            |out|::attribute(@mutable work.line, "packets", packets_read);
-            |out|::attribute(@mutable work.line, "bytes_a", work.raw_a.covered);
-            |out|::attribute(@mutable work.line, "bytes_b", work.raw_b.covered);
-            |out|::attribute(@mutable work.line, "status_a", status_a as u64);
-            |out|::attribute(@mutable work.line, "status_b", status_b as u64);
-            |out|::text(
-                @mutable work.line,
-                match status_a == |raw|::COMPLETE {
-                    true -> ",\"complete_a\":true",
-                    false -> ",\"complete_a\":false"
+            match work.protobuf {
+                true -> {
+                    _ = |pb|::emit_session_follow(
+                        @mutable work.line,
+                        flow_first,
+                        packets_read,
+                        work.raw_a.covered,
+                        work.raw_b.covered,
+                        status_a,
+                        status_b,
+                        status_a == |raw|::COMPLETE,
+                        status_b == |raw|::COMPLETE,
+                        @work.follow_a[..prev_a],
+                        @work.follow_b[..prev_b]
+                    );
+                },
+                false -> {
+                    |out|::begin(@mutable work.line, "session_follow");
+                    |out|::attribute(@mutable work.line, "first", flow_first);
+                    |out|::attribute(@mutable work.line, "packets", packets_read);
+                    |out|::attribute(@mutable work.line, "bytes_a", work.raw_a.covered);
+                    |out|::attribute(@mutable work.line, "bytes_b", work.raw_b.covered);
+                    |out|::attribute(@mutable work.line, "status_a", status_a as u64);
+                    |out|::attribute(@mutable work.line, "status_b", status_b as u64);
+                    |out|::text(
+                        @mutable work.line,
+                        match status_a == |raw|::COMPLETE {
+                            true -> ",\"complete_a\":true",
+                            false -> ",\"complete_a\":false"
+                        }
+                    );
+                    |out|::text(
+                        @mutable work.line,
+                        match status_b == |raw|::COMPLETE {
+                            true -> ",\"complete_b\":true",
+                            false -> ",\"complete_b\":false"
+                        }
+                    );
+                    |out|::text(@mutable work.line, ",\"preview_a_hex\":\"");
+                    append_hex(@mutable work.line, @work.follow_a[..prev_a], 0);
+                    |out|::text(@mutable work.line, "\",\"preview_b_hex\":\"");
+                    append_hex(@mutable work.line, @work.follow_b[..prev_b], 0);
+                    |out|::text(@mutable work.line, "\"");
+                    json_end(@mutable work.line);
                 }
-            );
-            |out|::text(
-                @mutable work.line,
-                match status_b == |raw|::COMPLETE {
-                    true -> ",\"complete_b\":true",
-                    false -> ",\"complete_b\":false"
-                }
-            );
-            |out|::text(@mutable work.line, ",\"preview_a_hex\":\"");
-            append_hex(@mutable work.line, @work.follow_a[..prev_a], 0);
-            |out|::text(@mutable work.line, "\",\"preview_b_hex\":\"");
-            append_hex(@mutable work.line, @work.follow_b[..prev_b], 0);
-            |out|::text(@mutable work.line, "\"");
-            json_end(@mutable work.line);
+            };
         }
     };
 
@@ -1023,52 +1130,64 @@ machine handle_follow_cmd(
 
 machine emit_packet_ref(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     number: u64,
     entry: |pidx|::PacketEntry
 )
     reaches |io|::StandardOutput
 {
-    |out|::begin(line, "session_packet_ref");
-    |out|::attribute(line, "packet", number);
-    |out|::attribute(line, "offset", entry.file_offset);
-    |out|::attribute(line, "captured", entry.captured as u64);
-    |out|::attribute(line, "original", entry.original as u64);
-    |out|::attribute(line, "flow", entry.flow_first as u64);
-    |out|::attribute(line, "protocol", entry.transport_protocol as u64);
-    |out|::attribute(line, "src_port", entry.src_port as u64);
-    |out|::attribute(line, "dst_port", entry.dst_port as u64);
-    |out|::attribute(line, "protocol_mask", entry.protocol_mask);
-    match (entry.flags & |pidx|::FLAG_HAS_TIME) != 0 {
-        true -> |out|::quoted(line, "timestamp", entry.timestamp),
-        false -> |out|::text(line, ",\"timestamp\":null")
+    match protobuf {
+        true -> {
+            _ = |pb|::emit_session_packet_ref(line, number, entry);
+        },
+        false -> {
+            |out|::begin(line, "session_packet_ref");
+            |out|::attribute(line, "packet", number);
+            |out|::attribute(line, "offset", entry.file_offset);
+            |out|::attribute(line, "captured", entry.captured as u64);
+            |out|::attribute(line, "original", entry.original as u64);
+            |out|::attribute(line, "flow", entry.flow_first as u64);
+            |out|::attribute(line, "protocol", entry.transport_protocol as u64);
+            |out|::attribute(line, "src_port", entry.src_port as u64);
+            |out|::attribute(line, "dst_port", entry.dst_port as u64);
+            |out|::attribute(line, "protocol_mask", entry.protocol_mask);
+            match (entry.flags & |pidx|::FLAG_HAS_TIME) != 0 {
+                true -> |out|::quoted(line, "timestamp", entry.timestamp),
+                false -> |out|::text(line, ",\"timestamp\":null")
+            };
+            json_end(line);
+        }
     };
-    json_end(line);
 }
 
 machine emit_ready(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     summary: @|pidx|::IndexSummary,
     capacity: u64,
     flows_count: u64
 )
     reaches |io|::StandardOutput
 {
-    emit_meta(line, "session_ready", summary, capacity, flows_count);
+    emit_meta(line, protobuf, true, "session_ready", summary, capacity, flows_count);
 }
 
 machine emit_summary(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     summary: @|pidx|::IndexSummary,
     capacity: u64,
     flows_count: u64
 )
     reaches |io|::StandardOutput
 {
-    emit_meta(line, "session_summary", summary, capacity, flows_count);
+    emit_meta(line, protobuf, false, "session_summary", summary, capacity, flows_count);
 }
 
 machine emit_meta(
     line: @mutable |out|::Line,
+    protobuf: bool8,
+    is_ready: bool8,
     kind: @[u8],
     summary: @|pidx|::IndexSummary,
     capacity: u64,
@@ -1076,46 +1195,61 @@ machine emit_meta(
 )
     reaches |io|::StandardOutput
 {
-    |out|::begin(line, kind);
-    |out|::attribute(line, "indexed", summary.indexed);
-    |out|::attribute(line, "packets", summary.total_packets);
-    |out|::attribute(line, "capacity", capacity);
-    |out|::text(
-        line,
-        match summary.truncated {
-            true -> ",\"truncated\":true",
-            false -> ",\"truncated\":false"
-        }
-    );
-    |out|::attribute(line, "flows", flows_count);
-    |out|::attribute(line, "captured_bytes", summary.captured_bytes);
-    |out|::attribute(line, "original_bytes", summary.original_bytes);
-    |out|::attribute(line, "protocol_mask", summary.protocol_mask);
-    match summary.has_time {
+    match protobuf {
         true -> {
-            |out|::quoted(line, "first_time", summary.first_time);
-            |out|::quoted(line, "last_time", summary.last_time);
+            _ = |pb|::emit_session_meta(line, is_ready, summary, capacity, flows_count);
         },
         false -> {
-            |out|::text(line, ",\"first_time\":null,\"last_time\":null");
+            |out|::begin(line, kind);
+            |out|::attribute(line, "indexed", summary.indexed);
+            |out|::attribute(line, "packets", summary.total_packets);
+            |out|::attribute(line, "capacity", capacity);
+            |out|::text(
+                line,
+                match summary.truncated {
+                    true -> ",\"truncated\":true",
+                    false -> ",\"truncated\":false"
+                }
+            );
+            |out|::attribute(line, "flows", flows_count);
+            |out|::attribute(line, "captured_bytes", summary.captured_bytes);
+            |out|::attribute(line, "original_bytes", summary.original_bytes);
+            |out|::attribute(line, "protocol_mask", summary.protocol_mask);
+            match summary.has_time {
+                true -> {
+                    |out|::quoted(line, "first_time", summary.first_time);
+                    |out|::quoted(line, "last_time", summary.last_time);
+                },
+                false -> {
+                    |out|::text(line, ",\"first_time\":null,\"last_time\":null");
+                }
+            };
+            json_end(line);
         }
     };
-    json_end(line);
 }
 
 machine emit_error(
     line: @mutable |out|::Line,
+    protobuf: bool8,
     code: u64,
     message: @[u8]
 )
     reaches |io|::StandardOutput
 {
-    |out|::begin(line, "session_error");
-    |out|::attribute(line, "code", code);
-    |out|::text(line, ",\"message\":\"");
-    |out|::text(line, message);
-    |out|::text(line, "\"");
-    json_end(line);
+    match protobuf {
+        true -> {
+            _ = |pb|::emit_session_error(line, code, message);
+        },
+        false -> {
+            |out|::begin(line, "session_error");
+            |out|::attribute(line, "code", code);
+            |out|::text(line, ",\"message\":\"");
+            |out|::text(line, message);
+            |out|::text(line, "\"");
+            json_end(line);
+        }
+    };
 }
 
 machine json_end(
