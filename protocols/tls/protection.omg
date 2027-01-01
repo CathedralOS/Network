@@ -15,6 +15,8 @@ public const AEAD_CHACHA20_POLY1305: u8 = 3;
 
 public const VERSION_TLS12: u16 = 0x0303;
 public const VERSION_TLS13: u16 = 0x0304;
+public const VERSION_DTLS12: u16 = 0xfefd;
+public const VERSION_DTLS13: u16 = 0xfefc;
 
 public const TAG_LENGTH: u64 = 16;
 public const NONCE_LENGTH: u64 = 12;
@@ -232,6 +234,33 @@ public machine hkdf_expand_block1(
         buffer[info_length] = 1;
         info_length + 1
     }
+}
+
+// Build single-block RFC 9147 §5.9 DTLS 1.3 HKDF-Expand-Label input:
+//   uint16 length || uint8(6 + label.length) || "dtls13" || label || uint8(context.length) || context || 0x01
+// RFC 9147 §5.9 mandates the 6-byte prefix "dtls13" (no trailing space) in place of "tls13 ".
+public machine dtls13_hkdf_expand_block1(
+    output_length: u16,
+    label: @[u8],
+    context: @[u8],
+    buffer: @mutable [u8; 129]
+) -> u64
+    ensures result <= 129
+    reaches none
+{
+    let total: u64 = hkdf_expand_block1(output_length, label, context, buffer);
+    match total >= 11 {
+        true -> {
+            buffer[3] = 100; // 'd'
+            buffer[4] = 116; // 't'
+            buffer[5] = 108; // 'l'
+            buffer[6] = 115; // 's'
+            buffer[7] = 49; // '1'
+            buffer[8] = 51; // '3'
+        },
+        false -> {}
+    };
+    total
 }
 
 // RFC 8446 §5.3 and RFC 7905 §2: per-record nonce = base_iv XOR be64(sequence) in bytes 4..12.
@@ -529,5 +558,476 @@ public machine encrypted_extensions_alpn(
             is_h1 -> ALPN_HTTP11,
             _ -> ALPN_OTHER
         }
+    }
+}
+
+// Check if a decrypted TLS 1.3 EncryptedExtensions body carries RFC 8446 §4.2.10
+// extension `early_data` (0x002a = 42, empty payload).
+public machine encrypted_extensions_has_early_data(
+    body: @[u8]
+) -> bool8
+    reaches none
+{
+    transition body.length < 2 {
+        true -> false,
+        false -> parse_list(body)
+    }
+
+    machine parse_list(
+        body: @[u8]
+    ) -> bool8
+        requires body.length >= 2
+    {
+        let total: u64 = |be|::word(body, 0) as u64;
+        transition total > body.length - 2 {
+            true -> false,
+            false -> scan_extensions(body, 2, 2 + total)
+        }
+    }
+
+    machine scan_extensions(
+        body: @[u8],
+        offset: u64,
+        limit: u64
+    ) -> bool8
+        requires offset <= limit && limit <= body.length
+        terminates by limit - offset
+    {
+        transition limit - offset < 4 {
+            true -> false,
+            false -> read_extension(body, offset, limit)
+        }
+    }
+
+    machine read_extension(
+        body: @[u8],
+        offset: u64,
+        limit: u64
+    ) -> bool8
+        requires offset <= limit && limit <= body.length && limit - offset >= 4
+        terminates by limit - offset
+    {
+        let ext_type: u16 = |be|::word(body, offset);
+        let ext_length: u64 = |be|::word(body, offset + 2) as u64;
+        let data_offset: u64 = offset + 4;
+        transition {
+            ext_length > limit - data_offset -> false,
+            ext_type == 42u16 && ext_length == 0 -> true,
+            _ -> scan_extensions(body, data_offset + ext_length, limit)
+        }
+    }
+}
+
+// RFC 6347 §4.1.2.1: Combine 16-bit DTLS epoch and 48-bit sequence number into the
+// 64-bit seq_num used for DTLS 1.2 AEAD AAD and ChaCha20-Poly1305 nonces.
+public machine dtls12_epoch_seq(
+    epoch: u16,
+    sequence: u64
+) -> u64
+    ensures embed(result) == embed(epoch) * 281474976710656 + embed(sequence % 281474976710656u64)
+    reaches none
+{
+    let seq48: u64 = sequence % 281474976710656u64;
+    (epoch as u64) * 281474976710656u64 + seq48
+}
+
+public data Dtls13UnifiedHeader [copy] {
+    # 1 valid: bool8;
+    # 2 has_cid: bool8;
+    # 3 has_length: bool8;
+    # 4 epoch_bits: u8;
+    # 5 sn_length: u64;
+    # 6 header_length: u64;
+    # 7 ciphertext_offset: u64;
+    # 8 ciphertext_length: u64;
+    # 9 total_length: u64;
+}
+
+// RFC 9147 §4.2.3: Parse DTLS 1.3 DTLSCiphertext unified header (first byte 001C S L E E).
+// Rejects records with Connection ID (C=1) when CID length is unknown, and proves exact
+// containment of header, >=16-byte ciphertext (for sn mask sample + AEAD tag), and total extent.
+public machine dtls13_unified_header_info(
+    bytes: @[u8]
+) -> Dtls13UnifiedHeader
+    ensures !result.valid
+        || (!result.has_cid && (result.sn_length == 1 || result.sn_length == 2) && result.header_length >= 2 && result.header_length <= 5 && result.ciphertext_offset == result.header_length && result.ciphertext_offset <= bytes.length && result.ciphertext_length >= 16 && result.ciphertext_length <= 18432 && result.ciphertext_length <= bytes.length - result.ciphertext_offset && result.total_length == result.ciphertext_offset + result.ciphertext_length && result.total_length <= bytes.length && result.epoch_bits <= 3u8)
+    reaches none
+{
+    transition bytes.length < 2 {
+        true -> Dtls13UnifiedHeader { .. },
+        false -> parse_unified(bytes)
+    }
+
+    machine parse_unified(
+        bytes: @[u8]
+    ) -> Dtls13UnifiedHeader
+        requires bytes.length >= 2
+        ensures !result.valid
+            || (!result.has_cid && (result.sn_length == 1 || result.sn_length == 2) && result.header_length >= 2 && result.header_length <= 5 && result.ciphertext_offset == result.header_length && result.ciphertext_offset <= bytes.length && result.ciphertext_length >= 16 && result.ciphertext_length <= 18432 && result.ciphertext_length <= bytes.length - result.ciphertext_offset && result.total_length == result.ciphertext_offset + result.ciphertext_length && result.total_length <= bytes.length && result.epoch_bits <= 3u8)
+    {
+        let b0: u8 = bytes[0];
+        let is_unified: bool8 = (b0 & 0xe0u8) == 0x20u8;
+        let has_cid: bool8 = (b0 & 0x10u8) != 0u8;
+        let sn_length: u64 = match (b0 & 0x08u8) != 0u8 {
+            true -> 2,
+            false -> 1
+        };
+        let has_length: bool8 = (b0 & 0x04u8) != 0u8;
+        let epoch_bits: u8 = b0 & 0x03u8;
+        let len_bytes: u64 = match has_length {
+            true -> 2,
+            false -> 0
+        };
+        let hdr_len: u64 = 1 + sn_length + len_bytes;
+        transition {
+            !is_unified -> Dtls13UnifiedHeader { .. },
+            has_cid -> Dtls13UnifiedHeader { has_cid: true, epoch_bits: epoch_bits, .. },
+            hdr_len > bytes.length -> Dtls13UnifiedHeader { .. },
+            _ -> finish_unified(bytes, has_length, epoch_bits, sn_length, hdr_len)
+        }
+    }
+
+    machine finish_unified(
+        bytes: @[u8],
+        has_length: bool8,
+        epoch_bits: u8,
+        sn_length: u64,
+        hdr_len: u64
+    ) -> Dtls13UnifiedHeader
+        requires (sn_length == 1 || sn_length == 2)
+            && hdr_len >= 2
+            && hdr_len <= 5
+            && hdr_len <= bytes.length
+            && epoch_bits <= 3u8
+            && (!has_length || hdr_len == 3 + sn_length)
+        ensures !result.valid
+            || (!result.has_cid && (result.sn_length == 1 || result.sn_length == 2) && result.header_length >= 2 && result.header_length <= 5 && result.ciphertext_offset == result.header_length && result.ciphertext_offset <= bytes.length && result.ciphertext_length >= 16 && result.ciphertext_length <= 18432 && result.ciphertext_length <= bytes.length - result.ciphertext_offset && result.total_length == result.ciphertext_offset + result.ciphertext_length && result.total_length <= bytes.length && result.epoch_bits <= 3u8)
+    {
+        let avail: u64 = bytes.length - hdr_len;
+        let ct_len: u64 = match has_length {
+            true -> |be|::word(bytes, 1 + sn_length) as u64,
+            false -> avail
+        };
+        transition ct_len < 16 || ct_len > 18432 || ct_len > avail {
+            true -> Dtls13UnifiedHeader { .. },
+            false ->
+                Dtls13UnifiedHeader {
+                    valid: true,
+                    has_cid: false,
+                    has_length: has_length,
+                    epoch_bits: epoch_bits,
+                    sn_length: sn_length,
+                    header_length: hdr_len,
+                    ciphertext_offset: hdr_len,
+                    ciphertext_length: ct_len,
+                    total_length: hdr_len + ct_len
+                }
+        }
+    }
+}
+
+// RFC 9147 §4.2.2: Reconstruct full 48-bit DTLS 1.3 sequence number from an
+// 8-bit (sn_length=1) or 16-bit (sn_length=2) unmasked wire sequence number.
+public machine dtls13_reconstruct_seq(
+    largest_seq: u64,
+    has_largest: bool8,
+    truncated_seq: u64,
+    sn_length: u64
+) -> u64
+    requires (sn_length == 1 || sn_length == 2) && largest_seq <= 0xffffffffffffu64
+    ensures result <= 0xffffffffffffu64
+    reaches none
+{
+    transition sn_length == 1 {
+        true -> reconstruct_with_window(largest_seq, has_largest, truncated_seq, 256, 128),
+        false -> reconstruct_with_window(largest_seq, has_largest, truncated_seq, 65536, 32768)
+    }
+
+    machine reconstruct_with_window(
+        largest_seq: u64,
+        has_largest: bool8,
+        truncated_seq: u64,
+        win: u64,
+        half: u64
+    ) -> u64
+        requires largest_seq <= 0xffffffffffffu64 && ((win == 256 && half == 128) || (win == 65536 && half == 32768))
+        ensures result <= 0xffffffffffffu64
+    {
+        let trunc_masked: u64 = truncated_seq % win;
+        let expected: u64 = (largest_seq + 1) % 281474976710656u64;
+        let high_bits: u64 = (expected / win) * win;
+        let candidate: u64 = (high_bits + trunc_masked) % 281474976710656u64;
+        transition {
+            !has_largest -> trunc_masked,
+            candidate + half <= expected && candidate + win <= 0xffffffffffffu64 -> candidate + win,
+            candidate > expected + half && candidate >= win -> candidate - win,
+            _ -> candidate
+        }
+    }
+}
+
+public data DtlsHelloInfo [copy] {
+    # 1 valid: bool8;
+    # 2 msg_type: u8;
+    # 3 retry: bool8;
+    # 4 resumed: bool8;
+    # 5 legacy_version: u16;
+    # 6 selected_version: u16;
+    # 7 cipher_suite: u16;
+    # 8 random: [u8; 32];
+    # 9 consumed: u64;
+}
+
+// Parse an unfragmented DTLS 1.2/1.3 ClientHello (1) or ServerHello (2) handshake message
+// (starting at the 12-byte DTLS handshake header). Distinguishes DTLS 1.2 (0xfefd),
+// DTLS 1.3 (0xfefc via supported_versions 0x002b), HelloRetryRequest, and PSK resumption.
+public machine dtls_handshake_hello_info(
+    hs_bytes: @[u8]
+) -> DtlsHelloInfo
+    ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    reaches none
+{
+    transition hs_bytes.length < 47 {
+        true -> DtlsHelloInfo { .. },
+        false -> parse_dtls_hs_hdr(hs_bytes)
+    }
+
+    machine parse_dtls_hs_hdr(
+        hs_bytes: @[u8]
+    ) -> DtlsHelloInfo
+        requires hs_bytes.length >= 47
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    {
+        let msg_type: u8 = hs_bytes[0];
+        let total_len: u64 = (hs_bytes[1] as u64) * 65536 + (hs_bytes[2] as u64) * 256 + (hs_bytes[3] as u64);
+        let frag_off: u64 = (hs_bytes[6] as u64) * 65536 + (hs_bytes[7] as u64) * 256 + (hs_bytes[8] as u64);
+        let frag_len: u64 = (hs_bytes[9] as u64) * 65536 + (hs_bytes[10] as u64) * 256 + (hs_bytes[11] as u64);
+        let msg_end: u64 = 12 + frag_len;
+        transition {
+            (msg_type != 1u8 && msg_type != 2u8) || frag_off != 0 || frag_len != total_len -> DtlsHelloInfo { .. },
+            frag_len < 35 || frag_len > hs_bytes.length - 12 -> DtlsHelloInfo { .. },
+            _ -> parse_hello_body(hs_bytes, msg_type, msg_end)
+        }
+    }
+
+    machine parse_hello_body(
+        hs_bytes: @[u8],
+        msg_type: u8,
+        msg_end: u64
+    ) -> DtlsHelloInfo
+        requires (msg_type == 1u8 || msg_type == 2u8) && msg_end >= 47 && msg_end <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    {
+        let legacy: u16 = |be|::word(hs_bytes, 12);
+        mutable rnd: [u8; 32];
+        _ = |slice|::copy_bytes_range(hs_bytes, @mutable rnd[..], 14, 0, 32);
+        let sid_len: u64 = hs_bytes[46] as u64;
+        let after_sid: u64 = 47 + sid_len;
+        transition {
+            sid_len > 32 || after_sid > msg_end -> DtlsHelloInfo { .. },
+            msg_type == 1u8 -> finish_client_hello(hs_bytes, legacy, rnd, after_sid, msg_end),
+            _ -> finish_server_hello(hs_bytes, legacy, rnd, after_sid, msg_end)
+        }
+    }
+
+    machine finish_client_hello(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        after_sid: u64,
+        msg_end: u64
+    ) -> DtlsHelloInfo
+        requires after_sid <= msg_end && msg_end <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    {
+        transition after_sid >= msg_end {
+            true -> DtlsHelloInfo { .. },
+            false -> check_cookie(hs_bytes, legacy, rnd, after_sid, msg_end)
+        }
+    }
+
+    machine check_cookie(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        after_sid: u64,
+        msg_end: u64
+    ) -> DtlsHelloInfo
+        requires after_sid < msg_end && msg_end <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    {
+        let cookie_len: u64 = hs_bytes[after_sid] as u64;
+        transition cookie_len > msg_end - (after_sid + 1) {
+            true -> DtlsHelloInfo { .. },
+            false ->
+                DtlsHelloInfo {
+                    valid: true,
+                    msg_type: 1u8,
+                    retry: false,
+                    resumed: false,
+                    legacy_version: legacy,
+                    selected_version: legacy,
+                    cipher_suite: 0u16,
+                    random: rnd,
+                    consumed: msg_end
+                }
+        }
+    }
+
+    machine finish_server_hello(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        after_sid: u64,
+        msg_end: u64
+    ) -> DtlsHelloInfo
+        requires after_sid <= msg_end && msg_end <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    {
+        transition msg_end - after_sid < 3 {
+            true -> DtlsHelloInfo { .. },
+            false -> parse_sh_fields(hs_bytes, legacy, rnd, after_sid, msg_end)
+        }
+    }
+
+    machine parse_sh_fields(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        after_sid: u64,
+        msg_end: u64
+    ) -> DtlsHelloInfo
+        requires after_sid <= msg_end && msg_end - after_sid >= 3 && msg_end <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    {
+        let hrr: [u8; 32] = [
+            207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156
+        ];
+        let is_hrr: bool8 = |slice|::bytes_equal(@rnd[..], @hrr[..]);
+        let suite: u16 = |be|::word(hs_bytes, after_sid);
+        let comp: u8 = hs_bytes[after_sid + 2];
+        let ext_start: u64 = after_sid + 3;
+        transition {
+            comp != 0u8 -> DtlsHelloInfo { .. },
+            ext_start == msg_end ->
+                DtlsHelloInfo {
+                    valid: true,
+                    msg_type: 2u8,
+                    retry: is_hrr,
+                    resumed: false,
+                    legacy_version: legacy,
+                    selected_version: legacy,
+                    cipher_suite: suite,
+                    random: rnd,
+                    consumed: msg_end
+                },
+            msg_end - ext_start < 2 -> DtlsHelloInfo { .. },
+            _ -> parse_sh_exts(hs_bytes, legacy, rnd, is_hrr, suite, ext_start, msg_end)
+        }
+    }
+
+    machine parse_sh_exts(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        is_hrr: bool8,
+        suite: u16,
+        ext_start: u64,
+        msg_end: u64
+    ) -> DtlsHelloInfo
+        requires ext_start <= msg_end && msg_end - ext_start >= 2 && msg_end <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+    {
+        let ext_total: u64 = |be|::word(hs_bytes, ext_start) as u64;
+        let list_start: u64 = ext_start + 2;
+        transition ext_total > msg_end - list_start {
+            true -> DtlsHelloInfo { .. },
+            false -> scan_sh_exts(hs_bytes, legacy, rnd, is_hrr, suite, list_start, list_start + ext_total, msg_end, legacy, false)
+        }
+    }
+
+    machine scan_sh_exts(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        is_hrr: bool8,
+        suite: u16,
+        pos: u64,
+        limit: u64,
+        msg_end: u64,
+        sel_ver: u16,
+        resumed: bool8
+    ) -> DtlsHelloInfo
+        requires pos <= limit && limit <= msg_end && msg_end <= hs_bytes.length && limit <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+        terminates by limit - pos
+    {
+        transition {
+            pos == limit ->
+                DtlsHelloInfo {
+                    valid: true,
+                    msg_type: 2u8,
+                    retry: is_hrr,
+                    resumed: resumed,
+                    legacy_version: legacy,
+                    selected_version: sel_ver,
+                    cipher_suite: suite,
+                    random: rnd,
+                    consumed: msg_end
+                },
+            limit - pos < 4 -> DtlsHelloInfo { .. },
+            _ -> step_sh_ext(hs_bytes, legacy, rnd, is_hrr, suite, pos, limit, msg_end, sel_ver, resumed)
+        }
+    }
+
+    machine step_sh_ext(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        is_hrr: bool8,
+        suite: u16,
+        pos: u64,
+        limit: u64,
+        msg_end: u64,
+        sel_ver: u16,
+        resumed: bool8
+    ) -> DtlsHelloInfo
+        requires pos <= limit && limit - pos >= 4 && limit <= msg_end && msg_end <= hs_bytes.length && limit <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+        terminates by limit - pos
+    {
+        let etype: u16 = |be|::word(hs_bytes, pos);
+        let elen: u64 = |be|::word(hs_bytes, pos + 2) as u64;
+        let data_pos: u64 = pos + 4;
+        transition elen > limit - data_pos {
+            true -> DtlsHelloInfo { .. },
+            false -> advance_sh_ext(hs_bytes, legacy, rnd, is_hrr, suite, etype, data_pos, elen, limit, msg_end, sel_ver, resumed)
+        }
+    }
+
+    machine advance_sh_ext(
+        hs_bytes: @[u8],
+        legacy: u16,
+        rnd: [u8; 32],
+        is_hrr: bool8,
+        suite: u16,
+        etype: u16,
+        data_pos: u64,
+        elen: u64,
+        limit: u64,
+        msg_end: u64,
+        sel_ver: u16,
+        resumed: bool8
+    ) -> DtlsHelloInfo
+        requires data_pos >= 4 && data_pos <= limit && elen <= limit - data_pos && limit <= msg_end && msg_end <= hs_bytes.length && limit <= hs_bytes.length
+        ensures !result.valid || ((result.msg_type == 1u8 || result.msg_type == 2u8) && result.consumed <= hs_bytes.length)
+        terminates by limit - (data_pos - 4)
+    {
+        let next_ver: u16 = match etype == 43u16 && elen == 2 {
+            true -> |be|::word(hs_bytes, data_pos),
+            false -> sel_ver
+        };
+        let next_res: bool8 = resumed || (etype == 41u16 && elen == 2);
+        scan_sh_exts(hs_bytes, legacy, rnd, is_hrr, suite, data_pos + elen, limit, msg_end, next_ver, next_res)
     }
 }

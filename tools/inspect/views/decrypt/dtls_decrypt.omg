@@ -1,0 +1,1361 @@
+// Opt-in DTLS 1.2 (RFC 6347) and DTLS 1.3 (RFC 9147) record decryption view.
+// Pure default `inspect` selects `decryption::Unavailable` and refuses with exit 15.
+// Keys come solely from explicit caller `--keylog FILE` or PCAPNG `--dsb`
+// (`TLS_KEY_LOG = 0x544c534b`); never reads environment variables.
+// Zero unauthenticated plaintext is ever emitted or copied out (exit 19 on tamper/missing key).
+use command/diagnostic.omg;
+use decryption.omg;
+use input.omg;
+use output.omg as out;
+use views/capture.omg;
+use {network_app_wire}/media_dtls.omg as media;
+use {network_conversations}/observe.omg as flows;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/fields.omg;
+use {network_pcap}/record.omg as rec;
+use {network_pcapng}/blocks.omg as ng_blocks;
+use {network_pcapng}/secrets.omg as ng_secrets;
+use {network_tls_records}/keylog.omg;
+use {network_tls_records}/protection.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+public const MODE_RECORDS: u8 = 0;
+public const MODE_RAW_A: u8 = 1;
+public const MODE_RAW_B: u8 = 2;
+
+const MAX_KEYLOG_BYTES: u64 = 65536;
+const MAX_CONNS: u64 = 8;
+const MAX_PLAIN_BYTES: u64 = 524288;
+const MAX_SCAN_STEPS: u64 = 262144;
+const MAX_RECORDS_PER_DGRAM: u64 = 32;
+
+data Dtls13EpochKeys [copy] {
+    ready: bool8;
+    key: [u8; 32];
+    iv: [u8; 12];
+    sn_key: [u8; 32];
+    secret: [u8; 64];
+    secret_len: u64;
+    epoch_num: u64;
+    has_max_seq: bool8;
+    max_seq: u64;
+}
+
+data DtlsConn [copy] {
+    active: bool8;
+    id: u64;
+    flow_first: u64;
+    have_client_random: bool8;
+    client_random: [u8; 32];
+    have_server_random: bool8;
+    server_random: [u8; 32];
+    have_cipher: bool8;
+    dtls_version: u16;
+    cipher_suite: u16;
+    info: |protection|::CipherInfo;
+    resumed: bool8;
+    keys_derived: bool8;
+    tls12_keys: |protection|::Tls12Keys;
+    c_early: Dtls13EpochKeys;
+    c_hs: Dtls13EpochKeys;
+    s_hs: Dtls13EpochKeys;
+    c_app: Dtls13EpochKeys;
+    s_app: Dtls13EpochKeys;
+}
+
+data DtlsSummary [copy] {
+    connections: u64;
+    last_version: u16;
+    last_suite: u16;
+    resumed: bool8;
+    client_records: u64;
+    server_records: u64;
+    early_records: u64;
+    client_bytes: u64;
+    server_bytes: u64;
+}
+
+data DtlsWork {
+    window: |input|::Window;
+    cursor: |input|::Cursor;
+    flows_table: |flows|::Table;
+    keylog_buf: [u8; 65536];
+    table: |keylog|::Table;
+    dsb_seen: u64;
+    conns: [DtlsConn; 8];
+    conn_count: u64;
+    plain_a: [u8; 524288];
+    plain_a_len: u64;
+    plain_b: [u8; 524288];
+    plain_b_len: u64;
+    dec_buf: [u8; 18432];
+    line: |out|::Line;
+    summary: DtlsSummary;
+}
+
+data ScanStep [copy] {
+    action: u8;
+    code: i32;
+    next_number: u64;
+    position: u64;
+}
+
+public machine run(
+    capture_path: @[u8],
+    port: u16,
+    keylog_path: @[u8],
+    use_dsb: bool8,
+    mode: u8
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let available: bool8 = |decryption|::Engine::available();
+    transition !available {
+        true -> |diagnostic|::fail("inspect: DTLS decryption requires the optional inspect_decoded build", 15),
+        false -> blocks? allocate_and_run(capture_path, port, keylog_path, use_dsb, mode)
+    }
+}
+
+machine allocate_and_run(
+    capture_path: @[u8],
+    port: u16,
+    keylog_path: @[u8],
+    use_dsb: bool8,
+    mode: u8
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let status: i32 = match |pages|::allocate_zeroed::<DtlsWork>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable buf: |pages|::PageBuffer<DtlsWork> = move storage;
+            let slots: @mutable [DtlsWork] = |pages|::as_mut_slice::<DtlsWork>(@mutable buf);
+            let code: i32 = match slots.length == 1 {
+                true -> blocks? execute(@mutable slots[0], capture_path, port, keylog_path, use_dsb, mode),
+                false -> 4
+            };
+            |pages|::release_plain::<DtlsWork>(move buf);
+            code
+        }
+    };
+    transition status {
+        0 -> 0,
+        3 -> |diagnostic|::fail("inspect: cannot read capture or keylog file", 3),
+        4 -> |diagnostic|::fail("inspect: DTLS decryption resource limit reached", 4),
+        5 -> |diagnostic|::fail("inspect: invalid or incomplete capture or keylog", 5),
+        6 -> |diagnostic|::fail("inspect: cannot write decrypted DTLS output", 6),
+        8 -> |diagnostic|::fail("inspect: no DTLS traffic found on selected port", 8),
+        18 -> |diagnostic|::fail("inspect: unsupported or malformed DTLS record", 18),
+        19 -> |diagnostic|::fail("inspect: DTLS decryption authentication or key lookup failed", 19),
+        _ -> status
+    }
+}
+
+machine execute(
+    work: @mutable DtlsWork,
+    capture_path: @[u8],
+    port: u16,
+    keylog_path: @[u8],
+    use_dsb: bool8,
+    mode: u8
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let keys_code: i32 = match use_dsb {
+        true -> 0,
+        false -> blocks? load_keylog_file(work, keylog_path)
+    };
+    let code: i32 = match {
+        keys_code != 0 -> keys_code,
+        !|obs|::no_nul(capture_path) -> 3,
+        _ -> blocks? open_and_scan(work, capture_path as + |paths|::Path, port, use_dsb, mode)
+    };
+    code
+}
+
+machine load_keylog_file(
+    work: @mutable DtlsWork,
+    keylog_path: @[u8]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match |obs|::no_nul(keylog_path) {
+        false -> 3,
+        true ->
+            match blocks? |fs|::Filesystem::open(keylog_path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let read_code: i32 = blocks? read_keylog_all(work, file, 0);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match {
+                        !(closed in |fs|::UnitResult::Ok) -> 3,
+                        _ -> read_code
+                    }
+                },
+                _ -> 3
+            }
+    };
+    result
+}
+
+machine read_keylog_all(
+    work: @mutable DtlsWork,
+    file: |fs|::File,
+    used: u64
+) -> i32
+    blocks?
+    requires used <= MAX_KEYLOG_BYTES
+    reaches |files|::FilesystemContentRead
+    terminates by MAX_KEYLOG_BYTES - used + 1
+{
+    let remaining: u64 = MAX_KEYLOG_BYTES - used;
+    let outcome: i32 = match remaining == 0 {
+        true -> {
+            mutable probe: [u8; 1];
+            match blocks? |fs|::Filesystem::read(file, @mutable probe[..], 1) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 0 {
+                        true -> 0,
+                        false -> 4
+                    },
+                _ -> 3
+            }
+        },
+        false -> -1
+    };
+    let read_count: u64 = match outcome == -1 {
+        true ->
+            match blocks? |fs|::Filesystem::read(file, @mutable work.keylog_buf[used..], remaining) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> MAX_KEYLOG_BYTES + 1
+            },
+        false -> 0
+    };
+    transition {
+        outcome == 0 -> ingest_keylog(work, used),
+        outcome > 0 -> outcome,
+        read_count == 0 -> ingest_keylog(work, used),
+        read_count > remaining -> 3,
+        _ -> blocks? read_keylog_all(work, file, used + read_count)
+    }
+}
+
+machine ingest_keylog(
+    work: @mutable DtlsWork,
+    used: u64
+) -> i32
+    requires used <= MAX_KEYLOG_BYTES
+{
+    let result: i32 = match work.table.count > |keylog|::MAX_ENTRIES {
+        true -> 4,
+        false ->
+            match |keylog|::ingest(@mutable work.table, @work.keylog_buf[..used]) {
+                |keylog|::Status::Ok -> 0,
+                |keylog|::Status::Limit -> 4,
+                _ -> 5
+            }
+    };
+    result
+}
+
+machine open_and_scan(
+    work: @mutable DtlsWork,
+    capture_path: @[u8] in |paths|::Path,
+    port: u16,
+    use_dsb: bool8,
+    mode: u8
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let scan_code: i32 = blocks? scan_packets(work, file, port, use_dsb, mode, 0, MAX_SCAN_STEPS);
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match {
+                !(closed in |fs|::UnitResult::Ok) -> 3,
+                scan_code != 0 -> scan_code,
+                work.summary.connections == 0 -> 8,
+                _ -> emit_final(work, mode)
+            }
+        },
+        _ -> 3
+    };
+    result
+}
+
+machine scan_packets(
+    work: @mutable DtlsWork,
+    file: |fs|::File,
+    port: u16,
+    use_dsb: bool8,
+    mode: u8,
+    packet_number: u64,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by budget
+{
+    let used: u64 = work.window.used;
+    let base: u64 = work.window.base;
+    let pos_before: u64 = |input|::position(@work.cursor);
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
+        true -> |input|::read(@mutable work.cursor, @work.window.bytes[..used], base),
+        false -> |rec|::Record { status: |rec|::Status::Invalid, .. }
+    };
+    let pos_after: u64 = |input|::position(@work.cursor);
+    let step: ScanStep = match budget == 0 {
+        true -> ScanStep { action: 0, code: 4, .. },
+        false ->
+            match record.status {
+                |rec|::Status::Packet -> {
+                    let next_number: u64 = packet_number +| 1;
+                    let start: u64 = record.offset -| base;
+                    let stop: u64 = start +| record.captured;
+                    let pkt_code: i32 = match {
+                        record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY -> 5,
+                        _ -> handle_packet(work, port, mode, next_number, record, start, stop)
+                    };
+                    match pkt_code == 0 {
+                        true -> ScanStep { action: 1, next_number: next_number, .. },
+                        false -> ScanStep { action: 0, code: pkt_code, .. }
+                    }
+                },
+                |rec|::Status::Metadata -> {
+                    let dsb_code: i32 = match use_dsb && work.cursor.next_generation {
+                        true ->
+                            try_ingest_dsb(
+                                @mutable work.table,
+                                @mutable work.dsb_seen,
+                                @work.window.bytes[..],
+                                pos_before,
+                                pos_after,
+                                base,
+                                used,
+                                work.cursor.pcapng.little
+                            ),
+                        false -> 0
+                    };
+                    match dsb_code == 0 {
+                        true -> ScanStep { action: 1, next_number: packet_number, .. },
+                        false -> ScanStep { action: 0, code: dsb_code, .. }
+                    }
+                },
+                |rec|::Status::End ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 0, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Truncated ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 5, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Limit -> ScanStep { action: 0, code: 4, .. },
+                _ -> ScanStep { action: 0, code: 5, .. }
+            }
+    };
+    transition {
+        budget == 0 -> 4,
+        step.action == 1 -> blocks? scan_packets(work, file, port, use_dsb, mode, step.next_number, budget - 1),
+        step.action == 2 -> blocks? refill_and_continue(work, file, port, use_dsb, mode, step.next_number, step.position, budget - 1),
+        _ -> step.code
+    }
+}
+
+machine refill_and_continue(
+    work: @mutable DtlsWork,
+    file: |fs|::File,
+    port: u16,
+    use_dsb: bool8,
+    mode: u8,
+    packet_number: u64,
+    position: u64,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by budget
+{
+    let status: i32 = blocks? |input|::refill(@mutable work.window, file, position);
+    transition {
+        budget == 0 -> 4,
+        status == 0 -> blocks? scan_packets(work, file, port, use_dsb, mode, packet_number, budget - 1),
+        _ -> status
+    }
+}
+
+machine try_ingest_dsb(
+    table: @mutable |keylog|::Table,
+    dsb_seen: @mutable u64,
+    window_bytes: @[u8],
+    pos_before: u64,
+    pos_after: u64,
+    base: u64,
+    used: u64,
+    little: bool8
+) -> i32 {
+    transition {
+        used > window_bytes.length || pos_before < base || pos_after < pos_before -> 0,
+        pos_after - base > used || pos_after - pos_before < 20 -> 0,
+        _ -> check_dsb_kind(table, dsb_seen, @window_bytes[pos_before - base..pos_after - base], little)
+    }
+
+    machine check_dsb_kind(
+        table: @mutable |keylog|::Table,
+        dsb_seen: @mutable u64,
+        block_bytes: @[u8],
+        little: bool8
+    ) -> i32
+        requires block_bytes.length >= 20
+    {
+        let kind: u64 = |fields|::word(block_bytes, 0, little);
+        transition kind != |ng_blocks|::SECRETS {
+            true -> 0,
+            false -> parse_dsb(table, dsb_seen, block_bytes, little)
+        }
+    }
+
+    machine parse_dsb(
+        table: @mutable |keylog|::Table,
+        dsb_seen: @mutable u64,
+        block_bytes: @[u8],
+        little: bool8
+    ) -> i32
+        requires block_bytes.length >= 20
+    {
+        mutable block: |ng_blocks|::Block;
+        let blk_status: |rec|::Status = |ng_blocks|::inspect_window(@mutable block, block_bytes, 0, little, false);
+        transition blk_status != |rec|::Status::Metadata {
+            true -> 5,
+            false -> inspect_dsb(table, dsb_seen, block_bytes, block)
+        }
+    }
+
+    machine inspect_dsb(
+        table: @mutable |keylog|::Table,
+        dsb_seen: @mutable u64,
+        block_bytes: @[u8],
+        block: |ng_blocks|::Block
+    ) -> i32 {
+        let info: |ng_secrets|::SecretsBlock = |ng_secrets|::inspect(block_bytes, block);
+        let result: i32 = match info.status {
+            |rec|::Status::Metadata -> {
+                $dsb_seen = $dsb_seen +| 1;
+                match info.secrets_type == |ng_secrets|::TLS_KEY_LOG {
+                    true -> ingest_dsb_payload(table, block_bytes, info.offset, info.length),
+                    false -> 0
+                }
+            },
+            |rec|::Status::Limit -> 4,
+            _ -> 5
+        };
+        result
+    }
+
+    machine ingest_dsb_payload(
+        table: @mutable |keylog|::Table,
+        block_bytes: @[u8],
+        offset: u64,
+        length: u64
+    ) -> i32 {
+        let result: i32 = match {
+            table.count > |keylog|::MAX_ENTRIES -> 4,
+            offset > block_bytes.length || length > block_bytes.length - offset -> 5,
+            _ ->
+                match |keylog|::ingest(table, @block_bytes[offset..offset + length]) {
+                    |keylog|::Status::Ok -> 0,
+                    |keylog|::Status::Limit -> 4,
+                    _ -> 5
+                }
+        };
+        result
+    }
+}
+
+machine find_or_alloc_conn(
+    work: @mutable DtlsWork,
+    flow_first: u64
+) -> u64
+    ensures result <= MAX_CONNS
+{
+    search_conn(work, flow_first, 0)
+
+    machine search_conn(
+        work: @mutable DtlsWork,
+        flow_first: u64,
+        idx: u64
+    ) -> u64
+        requires idx <= MAX_CONNS
+        ensures result <= MAX_CONNS
+        terminates by MAX_CONNS - idx
+    {
+        transition {
+            idx >= MAX_CONNS -> alloc_new(work, flow_first),
+            work.conns[idx].active && work.conns[idx].flow_first == flow_first -> idx,
+            _ -> search_conn(work, flow_first, idx + 1)
+        }
+    }
+
+    machine alloc_new(
+        work: @mutable DtlsWork,
+        flow_first: u64
+    ) -> u64
+        ensures result <= MAX_CONNS
+    {
+        let idx: u64 = work.conn_count;
+        transition idx >= MAX_CONNS {
+            true -> MAX_CONNS,
+            false -> init_conn(work, idx, flow_first)
+        }
+    }
+
+    machine init_conn(
+        work: @mutable DtlsWork,
+        idx: u64,
+        flow_first: u64
+    ) -> u64
+        requires idx < MAX_CONNS
+        ensures result == idx && result < MAX_CONNS
+    {
+        work.conns[idx] = DtlsConn { active: true, id: idx + 1, flow_first: flow_first, .. };
+        work.conn_count = idx + 1;
+        work.summary.connections = work.summary.connections +| 1;
+        idx
+    }
+}
+
+machine handle_packet(
+    work: @mutable DtlsWork,
+    port: u16,
+    mode: u8,
+    packet_number: u64,
+    record: |rec|::Record,
+    start: u64,
+    stop: u64
+) -> i32
+    requires start <= stop && stop <= |input|::CAPACITY
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let report: |packet|::Report = |packet|::inspect(@work.window.bytes[start..stop], record.link_type, record.original);
+    let tr: |packet|::Transport = report.transport;
+    let matches_port: bool8 = tr.protocol == 17u8 && !report.fragmented && (tr.source.port == port || tr.destination.port == port) && tr.captured > tr.header;
+    transition !matches_port {
+        true -> 0,
+        false -> dispatch_udp(work, port, mode, packet_number, record, @report, start, stop)
+    }
+
+    machine dispatch_udp(
+        work: @mutable DtlsWork,
+        port: u16,
+        mode: u8,
+        packet_number: u64,
+        record: |rec|::Record,
+        report: @|packet|::Report,
+        start: u64,
+        stop: u64
+    ) -> i32
+        requires start <= stop && stop <= |input|::CAPACITY
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let tr: |packet|::Transport = report.transport;
+        let scope: |flows|::Scope = |flows|::Scope { section: record.section, interface_id: record.interface_id };
+        let item: |flows|::Observation = |flows|::observe(@mutable work.flows_table, scope, packet_number, report);
+        let from_client: bool8 = match tr.destination.port == port && tr.source.port != port {
+            true -> true,
+            false ->
+                match tr.source.port == port && tr.destination.port != port {
+                    true -> false,
+                    false -> !item.reverse
+                }
+        };
+        let payload_start: u64 = start +| tr.offset +| tr.header;
+        let payload_stop: u64 = start +| tr.offset +| tr.captured;
+        let ok_hdr: bool8 = tr.captured > tr.header && tr.declared >= tr.captured;
+        transition {
+            !ok_hdr -> 0,
+            payload_start >= payload_stop || payload_stop > stop -> 0,
+            _ -> check_dtls_first_byte(work, item.first, from_client, mode, packet_number, payload_start, payload_stop)
+        }
+    }
+
+    machine check_dtls_first_byte(
+        work: @mutable DtlsWork,
+        flow_first: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        payload_start: u64,
+        payload_stop: u64
+    ) -> i32
+        requires payload_start < payload_stop && payload_stop <= |input|::CAPACITY
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let b0: u8 = work.window.bytes[payload_start];
+        // RFC 5764 / RFC 7983 DTLS demux range is 20..63; ignore non-DTLS packets on muxed ports.
+        let is_dtls_byte: bool8 = b0 >= 20u8 && b0 <= 63u8;
+        transition !is_dtls_byte {
+            true -> 0,
+            false -> process_dtls_flow(work, flow_first, from_client, mode, packet_number, payload_start, payload_stop)
+        }
+    }
+
+    machine process_dtls_flow(
+        work: @mutable DtlsWork,
+        flow_first: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        payload_start: u64,
+        payload_stop: u64
+    ) -> i32
+        requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let conn_idx: u64 = find_or_alloc_conn(work, flow_first);
+        transition conn_idx >= MAX_CONNS {
+            true -> 4,
+            false -> process_records_loop(work, conn_idx, from_client, mode, packet_number, payload_start, payload_stop, MAX_RECORDS_PER_DGRAM)
+        }
+    }
+}
+
+machine derive_dtls13_epoch_keys(
+    info: |protection|::CipherInfo,
+    secret: @[u8],
+    epoch_num: u64,
+    out_keys: @mutable Dtls13EpochKeys
+)
+    reaches |decryption|::Decryption
+{
+    let klen: u64 = info.key_length;
+    let hlen: u64 = info.hash_length;
+    match klen < 16 || klen > 32 || hlen < 32 || hlen > 48 || secret.length != hlen {
+        true -> {},
+        false -> {
+            let key_u16: u16 = klen as u16;
+            let k_ok: bool8 = |decryption|::dtls13_expand_label(info.hash, secret, "key", "", key_u16, @mutable out_keys.key[..]);
+            let iv_ok: bool8 = |decryption|::dtls13_expand_label(info.hash, secret, "iv", "", 12, @mutable out_keys.iv[..]);
+            let sn_ok: bool8 = |decryption|::dtls13_expand_label(info.hash, secret, "sn", "", key_u16, @mutable out_keys.sn_key[..]);
+            match k_ok && iv_ok && sn_ok {
+                true -> {
+                    _ = |slice|::copy_bytes_range(secret, @mutable out_keys.secret[..], 0, 0, hlen);
+                    out_keys.secret_len = hlen;
+                    out_keys.epoch_num = epoch_num;
+                    out_keys.has_max_seq = false;
+                    out_keys.max_seq = 0;
+                    out_keys.ready = true;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine ratchet_dtls13_epoch_keys(
+    info: |protection|::CipherInfo,
+    cur: @Dtls13EpochKeys,
+    next_out: @mutable Dtls13EpochKeys
+) -> bool8
+    reaches |decryption|::Decryption
+{
+    let klen: u64 = info.key_length;
+    let slen: u64 = cur.secret_len;
+    let ok: bool8 = match !cur.ready || klen < 16 || klen > 32 || slen != info.hash_length || slen > 64 {
+        true -> false,
+        false -> {
+            mutable next_secret: [u8; 64];
+            let s_ok: bool8 = |decryption|::dtls13_expand_label(info.hash, @cur.secret[..slen], "traffic upd", "", slen as u16, @mutable next_secret[..]);
+            match s_ok {
+                true -> {
+                    $next_out = Dtls13EpochKeys { .. };
+                    derive_dtls13_epoch_keys(info, @next_secret[..slen], cur.epoch_num +| 1, next_out);
+                    next_out.ready
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine try_derive_conn_keys(
+    work: @mutable DtlsWork,
+    conn_idx: u64
+) -> bool8
+    requires conn_idx < MAX_CONNS
+    reaches |decryption|::Decryption
+{
+    let ready_already: bool8 = work.conns[conn_idx].keys_derived;
+    let can_derive: bool8 = work.conns[conn_idx].have_client_random && work.conns[conn_idx].have_cipher && work.table.count <= |keylog|::MAX_ENTRIES;
+    transition {
+        ready_already -> true,
+        !can_derive -> false,
+        work.conns[conn_idx].info.tls13 -> derive_conn_dtls13(work, conn_idx),
+        _ -> derive_conn_dtls12(work, conn_idx)
+    }
+
+    machine derive_conn_dtls12(
+        work: @mutable DtlsWork,
+        conn_idx: u64
+    ) -> bool8
+        requires conn_idx < MAX_CONNS && work.table.count <= |keylog|::MAX_ENTRIES
+        reaches |decryption|::Decryption
+    {
+        let info: |protection|::CipherInfo = work.conns[conn_idx].info;
+        let klen: u64 = info.key_length;
+        let ivlen: u64 = info.iv_length;
+        let cr: [u8; 32] = work.conns[conn_idx].client_random;
+        let sr: [u8; 32] = work.conns[conn_idx].server_random;
+        let hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientRandom, @cr[..]);
+        let needed: u64 = match klen <= 32 && ivlen <= 12 {
+            true -> klen + klen + ivlen + ivlen,
+            false -> 0
+        };
+        let ok: bool8 = match !hit.found || hit.entry_index >= |keylog|::MAX_ENTRIES || hit.secret_length != 48 || needed == 0 || needed > 96 {
+            true -> false,
+            false -> {
+                let seed: [u8; 77] = |protection|::tls12_key_expansion_seed(@sr, @cr);
+                mutable key_block: [u8; 96];
+                let prf_ok: bool8 = |decryption|::tls12_prf(info.hash, @work.table.entries[hit.entry_index].secret[..48], @seed[..], needed, @mutable key_block);
+                let keys: |protection|::Tls12Keys = match prf_ok {
+                    true -> |protection|::tls12_split_key_block(info, @key_block[..needed]),
+                    false -> |protection|::Tls12Keys { .. }
+                };
+                match prf_ok && keys.valid {
+                    true -> {
+                        work.conns[conn_idx].tls12_keys = keys;
+                        work.conns[conn_idx].keys_derived = true;
+                        true
+                    },
+                    false -> false
+                }
+            }
+        };
+        ok
+    }
+
+    machine derive_conn_dtls13(
+        work: @mutable DtlsWork,
+        conn_idx: u64
+    ) -> bool8
+        requires conn_idx < MAX_CONNS && work.table.count <= |keylog|::MAX_ENTRIES
+        reaches |decryption|::Decryption
+    {
+        let info: |protection|::CipherInfo = work.conns[conn_idx].info;
+        let hlen: u64 = info.hash_length;
+        let cr: [u8; 32] = work.conns[conn_idx].client_random;
+        let early_hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientEarlyTrafficSecret, @cr[..]);
+        match early_hit.found && early_hit.entry_index < |keylog|::MAX_ENTRIES && early_hit.secret_length == hlen {
+            true -> {
+                let sec: [u8; 64] = work.table.entries[early_hit.entry_index].secret;
+                derive_dtls13_epoch_keys(info, @sec[..hlen], 1, @mutable work.conns[conn_idx].c_early);
+            },
+            false -> {}
+        };
+        let chs_hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientHandshakeTrafficSecret, @cr[..]);
+        match chs_hit.found && chs_hit.entry_index < |keylog|::MAX_ENTRIES && chs_hit.secret_length == hlen {
+            true -> {
+                let sec: [u8; 64] = work.table.entries[chs_hit.entry_index].secret;
+                derive_dtls13_epoch_keys(info, @sec[..hlen], 2, @mutable work.conns[conn_idx].c_hs);
+            },
+            false -> {}
+        };
+        let shs_hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ServerHandshakeTrafficSecret, @cr[..]);
+        match shs_hit.found && shs_hit.entry_index < |keylog|::MAX_ENTRIES && shs_hit.secret_length == hlen {
+            true -> {
+                let sec: [u8; 64] = work.table.entries[shs_hit.entry_index].secret;
+                derive_dtls13_epoch_keys(info, @sec[..hlen], 2, @mutable work.conns[conn_idx].s_hs);
+            },
+            false -> {}
+        };
+        let capp_hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientTrafficSecret0, @cr[..]);
+        match capp_hit.found && capp_hit.entry_index < |keylog|::MAX_ENTRIES && capp_hit.secret_length == hlen {
+            true -> {
+                let sec: [u8; 64] = work.table.entries[capp_hit.entry_index].secret;
+                derive_dtls13_epoch_keys(info, @sec[..hlen], 3, @mutable work.conns[conn_idx].c_app);
+            },
+            false -> {}
+        };
+        let sapp_hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ServerTrafficSecret0, @cr[..]);
+        match sapp_hit.found && sapp_hit.entry_index < |keylog|::MAX_ENTRIES && sapp_hit.secret_length == hlen {
+            true -> {
+                let sec: [u8; 64] = work.table.entries[sapp_hit.entry_index].secret;
+                derive_dtls13_epoch_keys(info, @sec[..hlen], 3, @mutable work.conns[conn_idx].s_app);
+            },
+            false -> {}
+        };
+        let any_ready: bool8 = work.conns[conn_idx].c_early.ready || work.conns[conn_idx].c_hs.ready || work.conns[conn_idx].s_hs.ready || work.conns[conn_idx].c_app.ready
+            || work.conns[conn_idx].s_app.ready;
+        work.conns[conn_idx].keys_derived = any_ready;
+        any_ready
+    }
+}
+
+data RecordStep [copy] {
+    code: i32;
+    next_offset: u64;
+}
+
+machine process_records_loop(
+    work: @mutable DtlsWork,
+    conn_idx: u64,
+    from_client: bool8,
+    mode: u8,
+    packet_number: u64,
+    offset: u64,
+    stop: u64,
+    fuel: u64
+) -> i32
+    requires conn_idx < MAX_CONNS && offset <= stop && stop <= |input|::CAPACITY
+    reaches |decryption|::Decryption + |io|::StandardOutput
+    terminates by fuel
+{
+    transition {
+        offset >= stop -> 0,
+        fuel == 0 -> 4,
+        _ -> step_one_record(work, conn_idx, from_client, mode, packet_number, offset, stop, fuel)
+    }
+
+    machine step_one_record(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        offset: u64,
+        stop: u64,
+        fuel: u64
+    ) -> i32
+        requires conn_idx < MAX_CONNS && offset < stop && stop <= |input|::CAPACITY && fuel > 0
+        reaches |decryption|::Decryption + |io|::StandardOutput
+        terminates by fuel
+    {
+        let b0: u8 = work.window.bytes[offset];
+        let step: RecordStep = match {
+            b0 >= 20u8 && b0 <= 23u8 -> handle_plaintext_or_dtls12(work, conn_idx, from_client, mode, packet_number, offset, stop),
+            (b0 & 0xe0u8) == 0x20u8 -> handle_dtls13_unified(work, conn_idx, from_client, mode, packet_number, offset, stop),
+            _ -> RecordStep { code: 18, next_offset: stop }
+        };
+        transition {
+            step.code != 0 -> step.code,
+            step.next_offset <= offset || step.next_offset > stop -> 18,
+            _ -> process_records_loop(work, conn_idx, from_client, mode, packet_number, step.next_offset, stop, fuel - 1)
+        }
+    }
+}
+
+machine handle_plaintext_or_dtls12(
+    work: @mutable DtlsWork,
+    conn_idx: u64,
+    from_client: bool8,
+    mode: u8,
+    packet_number: u64,
+    offset: u64,
+    stop: u64
+) -> RecordStep
+    requires conn_idx < MAX_CONNS && offset < stop && stop <= |input|::CAPACITY
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let dr: |media|::DtlsRecord = |media|::decode_dtls(@work.window.bytes[offset..stop]);
+    transition {
+        dr.status != |media|::OK || dr.total_length == 0 || dr.total_length > stop - offset -> RecordStep { code: 18, next_offset: stop },
+        dr.epoch == 0u16 -> handle_cleartext_epoch0(work, conn_idx, offset, dr),
+        _ -> decrypt_dtls12_record(work, conn_idx, from_client, mode, packet_number, offset, dr)
+    }
+
+    machine handle_cleartext_epoch0(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        offset: u64,
+        dr: |media|::DtlsRecord
+    ) -> RecordStep
+        requires conn_idx < MAX_CONNS && offset <= |input|::CAPACITY && dr.total_length >= 13 && dr.total_length <= |input|::CAPACITY - offset
+        reaches |decryption|::Decryption
+    {
+        let body_start: u64 = offset + 13;
+        let body_end: u64 = offset + dr.total_length;
+        let code: i32 = match dr.content_type == 22u8 {
+            false -> 0,
+            true -> {
+                let hi: |protection|::DtlsHelloInfo = |protection|::dtls_handshake_hello_info(@work.window.bytes[body_start..body_end]);
+                match {
+                    !hi.valid -> 0,
+                    hi.msg_type == 1u8 -> {
+                        work.conns[conn_idx].client_random = hi.random;
+                        work.conns[conn_idx].have_client_random = true;
+                        _ = try_derive_conn_keys(work, conn_idx);
+                        0
+                    },
+                    hi.msg_type == 2u8 && !hi.retry -> {
+                        let info: |protection|::CipherInfo = |protection|::cipher_info(hi.cipher_suite);
+                        let ver: u16 = hi.selected_version;
+                        let ver_ok: bool8 = (info.tls13 && ver == |protection|::VERSION_DTLS13) || (!info.tls13 && ver == |protection|::VERSION_DTLS12);
+                        match !info.supported || !ver_ok {
+                            true -> 18,
+                            false -> {
+                                work.conns[conn_idx].server_random = hi.random;
+                                work.conns[conn_idx].have_server_random = true;
+                                work.conns[conn_idx].dtls_version = ver;
+                                work.conns[conn_idx].cipher_suite = hi.cipher_suite;
+                                work.conns[conn_idx].info = info;
+                                work.conns[conn_idx].resumed = hi.resumed;
+                                work.conns[conn_idx].have_cipher = true;
+                                work.summary.last_version = ver;
+                                work.summary.last_suite = hi.cipher_suite;
+                                work.summary.resumed = work.summary.resumed || hi.resumed;
+                                _ = try_derive_conn_keys(work, conn_idx);
+                                0
+                            }
+                        }
+                    },
+                    _ -> 0
+                }
+            }
+        };
+        RecordStep { code: code, next_offset: body_end }
+    }
+
+    machine decrypt_dtls12_record(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        offset: u64,
+        dr: |media|::DtlsRecord
+    ) -> RecordStep
+        requires conn_idx < MAX_CONNS && offset <= |input|::CAPACITY && dr.total_length >= 13 && dr.total_length <= |input|::CAPACITY - offset
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let next_offset: u64 = offset + dr.total_length;
+        let derived: bool8 = try_derive_conn_keys(work, conn_idx);
+        let info: |protection|::CipherInfo = work.conns[conn_idx].info;
+        let exp_iv: u64 = info.explicit_iv_length;
+        let klen: u64 = info.key_length;
+        let frag_len: u64 = dr.length as u64;
+        transition {
+            !work.conns[conn_idx].have_cipher || info.tls13 || !derived -> RecordStep { code: 19, next_offset: next_offset },
+            exp_iv > 8 || klen < 16 || klen > 32 || frag_len > 18432 -> RecordStep { code: 18, next_offset: next_offset },
+            frag_len < exp_iv + 16 || offset + 13 + frag_len > |input|::CAPACITY -> RecordStep { code: 18, next_offset: next_offset },
+            _ -> open_dtls12_aead(work, conn_idx, from_client, mode, packet_number, offset, dr, info, klen, exp_iv, frag_len - exp_iv - 16, next_offset)
+        }
+    }
+
+    machine open_dtls12_aead(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        offset: u64,
+        dr: |media|::DtlsRecord,
+        info: |protection|::CipherInfo,
+        klen: u64,
+        exp_iv: u64,
+        ct_len: u64,
+        next_offset: u64
+    ) -> RecordStep
+        requires conn_idx < MAX_CONNS
+            && offset <= |input|::CAPACITY
+            && klen >= 16
+            && klen <= 32
+            && exp_iv <= 8
+            && ct_len <= 18432
+            && offset + 13 + exp_iv + ct_len + 16 <= |input|::CAPACITY
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let payload_start: u64 = offset + 13;
+        let ct_start: u64 = payload_start + exp_iv;
+        let tag_start: u64 = ct_start + ct_len;
+        let epoch_seq: u64 = |protection|::dtls12_epoch_seq(dr.epoch, dr.sequence_number);
+        let key: [u8; 32] = match from_client {
+            true -> work.conns[conn_idx].tls12_keys.client_key,
+            false -> work.conns[conn_idx].tls12_keys.server_key
+        };
+        let iv: [u8; 12] = match from_client {
+            true -> work.conns[conn_idx].tls12_keys.client_iv,
+            false -> work.conns[conn_idx].tls12_keys.server_iv
+        };
+        let nonce: [u8; 12] = match exp_iv == 8 {
+            true -> |protection|::tls12_gcm_nonce(@iv, @work.window.bytes[payload_start..ct_start]),
+            false -> |protection|::xor_nonce(@iv, epoch_seq)
+        };
+        let aad: [u8; 13] = |protection|::tls12_aad(epoch_seq, dr.content_type, dr.version, ct_len as u16);
+        mutable tag: [u8; 16];
+        _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable tag[..], tag_start, 0, 16);
+        let open_status: i32 = |decryption|::Engine::aead_open(
+            info.aead,
+            @key[..klen],
+            @nonce,
+            @aad[..],
+            @work.window.bytes[ct_start..tag_start],
+            @tag,
+            @mutable work.dec_buf[..ct_len]
+        );
+        let code: i32 = match open_status != |decryption|::OPEN_OK {
+            true -> 19,
+            false ->
+                commit_decrypted_record(
+                    work,
+                    conn_idx,
+                    from_client,
+                    mode,
+                    packet_number,
+                    dr.version,
+                    dr.epoch as u64,
+                    dr.sequence_number,
+                    dr.content_type,
+                    ct_len
+                )
+        };
+        RecordStep { code: code, next_offset: next_offset }
+    }
+}
+
+machine handle_dtls13_unified(
+    work: @mutable DtlsWork,
+    conn_idx: u64,
+    from_client: bool8,
+    mode: u8,
+    packet_number: u64,
+    offset: u64,
+    stop: u64
+) -> RecordStep
+    requires conn_idx < MAX_CONNS && offset < stop && stop <= |input|::CAPACITY
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let uh: |protection|::Dtls13UnifiedHeader = |protection|::dtls13_unified_header_info(@work.window.bytes[offset..stop]);
+    transition {
+        !uh.valid || uh.total_length == 0 || uh.total_length > stop - offset -> RecordStep { code: 18, next_offset: stop },
+        _ -> open_dtls13_unified(work, conn_idx, from_client, mode, packet_number, offset, uh)
+    }
+
+    machine open_dtls13_unified(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        offset: u64,
+        uh: |protection|::Dtls13UnifiedHeader
+    ) -> RecordStep
+        requires conn_idx < MAX_CONNS
+            && offset <= |input|::CAPACITY
+            && uh.valid
+            && (uh.sn_length == 1 || uh.sn_length == 2)
+            && uh.header_length >= 2
+            && uh.header_length <= 5
+            && uh.ciphertext_offset == uh.header_length
+            && uh.ciphertext_length >= 16
+            && uh.ciphertext_length <= 18432
+            && uh.total_length == uh.ciphertext_offset + uh.ciphertext_length
+            && uh.total_length <= |input|::CAPACITY - offset
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let next_offset: u64 = offset + uh.total_length;
+        let derived: bool8 = try_derive_conn_keys(work, conn_idx);
+        let info: |protection|::CipherInfo = work.conns[conn_idx].info;
+        let klen: u64 = info.key_length;
+        let is_early: bool8 = from_client && uh.epoch_bits == 1u8;
+        let is_hs: bool8 = uh.epoch_bits == 2u8;
+        let is_app: bool8 = !is_early && !is_hs;
+        let base_ek: Dtls13EpochKeys = match {
+            is_early -> work.conns[conn_idx].c_early,
+            is_hs && from_client -> work.conns[conn_idx].c_hs,
+            is_hs -> work.conns[conn_idx].s_hs,
+            from_client -> work.conns[conn_idx].c_app,
+            _ -> work.conns[conn_idx].s_app
+        };
+        let need_ratchet: bool8 = is_app && base_ek.ready && (base_ek.epoch_num % 4) != (uh.epoch_bits as u64);
+        mutable active_ek: Dtls13EpochKeys = base_ek;
+        let ratchet_ok: bool8 = match need_ratchet {
+            true -> ratchet_dtls13_epoch_keys(info, @base_ek, @mutable active_ek),
+            false -> base_ek.ready
+        };
+        transition {
+            !work.conns[conn_idx].have_cipher || !info.tls13 || !derived -> RecordStep { code: 19, next_offset: next_offset },
+            klen < 16 || klen > 32 || !ratchet_ok || !active_ek.ready -> RecordStep { code: 19, next_offset: next_offset },
+            uh.ciphertext_length < 17 -> RecordStep { code: 18, next_offset: next_offset },
+            _ -> unmask_and_open_dtls13(work, conn_idx, from_client, mode, packet_number, offset, uh, info, klen, active_ek, is_early, is_hs, next_offset)
+        }
+    }
+
+    machine unmask_and_open_dtls13(
+        work: @mutable DtlsWork,
+        conn_idx: u64,
+        from_client: bool8,
+        mode: u8,
+        packet_number: u64,
+        offset: u64,
+        uh: |protection|::Dtls13UnifiedHeader,
+        info: |protection|::CipherInfo,
+        klen: u64,
+        ek_in: Dtls13EpochKeys,
+        is_early: bool8,
+        is_hs: bool8,
+        next_offset: u64
+    ) -> RecordStep
+        requires conn_idx < MAX_CONNS
+            && offset <= |input|::CAPACITY
+            && klen >= 16
+            && klen <= 32
+            && (uh.sn_length == 1 || uh.sn_length == 2)
+            && uh.header_length >= 2
+            && uh.header_length <= 5
+            && uh.ciphertext_offset == uh.header_length
+            && uh.ciphertext_length >= 17
+            && uh.ciphertext_length <= 18432
+            && offset + uh.ciphertext_offset + uh.ciphertext_length <= |input|::CAPACITY
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let ct_start: u64 = offset + uh.ciphertext_offset;
+        let ct_payload_len: u64 = uh.ciphertext_length - 16;
+        let tag_start: u64 = ct_start + ct_payload_len;
+        mutable sample: [u8; 16];
+        _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable sample[..], ct_start, 0, 16);
+        mutable mask: [u8; 5];
+        let mask_ok: bool8 = |decryption|::Engine::hp_mask(info.aead, @ek_in.sn_key[..klen], @sample, @mutable mask);
+        // Copy header into AAD buffer and unmask 1-byte or 2-byte sequence number.
+        mutable aad: [u8; 5];
+        _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable aad[..], offset, 0, uh.header_length);
+        let sn0: u8 = aad[1] ^ mask[0];
+        aad[1] = sn0;
+        let sn1: u8 = match uh.sn_length == 2 {
+            true -> aad[2] ^ mask[1],
+            false -> 0u8
+        };
+        match uh.sn_length == 2 {
+            true -> {
+                aad[2] = sn1;
+            },
+            false -> {}
+        };
+        let trunc_sn: u64 = match uh.sn_length == 2 {
+            true -> (sn0 as u64) * 256 + (sn1 as u64),
+            false -> sn0 as u64
+        };
+        let clamped_max: u64 = ek_in.max_seq % 281474976710656u64;
+        let seq48: u64 = |protection|::dtls13_reconstruct_seq(clamped_max, ek_in.has_max_seq, trunc_sn, uh.sn_length);
+        let nonce: [u8; 12] = |protection|::xor_nonce(@ek_in.iv, seq48);
+        mutable tag: [u8; 16];
+        _ = |slice|::copy_bytes_range(@work.window.bytes[..], @mutable tag[..], tag_start, 0, 16);
+        let open_status: i32 = match !mask_ok {
+            true -> |decryption|::OPEN_AUTH_FAILED,
+            false ->
+                |decryption|::Engine::aead_open(
+                    info.aead,
+                    @ek_in.key[..klen],
+                    @nonce,
+                    @aad[..uh.header_length],
+                    @work.window.bytes[ct_start..tag_start],
+                    @tag,
+                    @mutable work.dec_buf[..ct_payload_len]
+                )
+        };
+        let code: i32 = match open_status != |decryption|::OPEN_OK {
+            true -> 19,
+            false -> {
+                let inner: |protection|::InnerPlaintext = |protection|::tls13_unpad(@work.dec_buf[..ct_payload_len]);
+                match !inner.valid {
+                    true -> 19,
+                    false -> {
+                        mutable ek_updated: Dtls13EpochKeys = ek_in;
+                        match !ek_updated.has_max_seq || seq48 > ek_updated.max_seq {
+                            true -> {
+                                ek_updated.has_max_seq = true;
+                                ek_updated.max_seq = seq48;
+                            },
+                            false -> {}
+                        };
+                        match {
+                            is_early -> {
+                                work.conns[conn_idx].c_early = ek_updated;
+                                work.summary.early_records = work.summary.early_records +| 1;
+                            },
+                            is_hs && from_client -> {
+                                work.conns[conn_idx].c_hs = ek_updated;
+                            },
+                            is_hs -> {
+                                work.conns[conn_idx].s_hs = ek_updated;
+                            },
+                            from_client -> {
+                                work.conns[conn_idx].c_app = ek_updated;
+                            },
+                            _ -> {
+                                work.conns[conn_idx].s_app = ek_updated;
+                            }
+                        };
+                        commit_decrypted_record(
+                            work,
+                            conn_idx,
+                            from_client,
+                            mode,
+                            packet_number,
+                            |protection|::VERSION_DTLS13,
+                            ek_updated.epoch_num,
+                            seq48,
+                            inner.content_type,
+                            inner.length
+                        )
+                    }
+                }
+            }
+        };
+        RecordStep { code: code, next_offset: next_offset }
+    }
+}
+
+machine commit_decrypted_record(
+    work: @mutable DtlsWork,
+    conn_idx: u64,
+    from_client: bool8,
+    mode: u8,
+    packet_number: u64,
+    dtls_version: u16,
+    epoch: u64,
+    sequence: u64,
+    content_type: u8,
+    plain_len: u64
+) -> i32
+    requires conn_idx < MAX_CONNS && plain_len <= 18432
+    reaches |io|::StandardOutput
+{
+    match from_client {
+        true -> {
+            work.summary.client_records = work.summary.client_records +| 1;
+        },
+        false -> {
+            work.summary.server_records = work.summary.server_records +| 1;
+        }
+    };
+    let is_app: bool8 = content_type == 23u8;
+    let overflow: bool8 = match {
+        !is_app -> false,
+        from_client ->
+            match work.plain_a_len <= MAX_PLAIN_BYTES && plain_len <= MAX_PLAIN_BYTES - work.plain_a_len {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@work.dec_buf[..], @mutable work.plain_a[..], 0, work.plain_a_len, plain_len);
+                    work.plain_a_len = work.plain_a_len + plain_len;
+                    work.summary.client_bytes = work.summary.client_bytes +| plain_len;
+                    false
+                },
+                false -> true
+            },
+        _ ->
+            match work.plain_b_len <= MAX_PLAIN_BYTES && plain_len <= MAX_PLAIN_BYTES - work.plain_b_len {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@work.dec_buf[..], @mutable work.plain_b[..], 0, work.plain_b_len, plain_len);
+                    work.plain_b_len = work.plain_b_len + plain_len;
+                    work.summary.server_bytes = work.summary.server_bytes +| plain_len;
+                    false
+                },
+                false -> true
+            }
+    };
+    let emit_ok: bool8 = match mode == MODE_RECORDS {
+        false -> true,
+        true -> emit_dtls_row(@mutable work.line, packet_number, work.conns[conn_idx].id, from_client, dtls_version, epoch, sequence, content_type, plain_len)
+    };
+    transition {
+        overflow -> 4,
+        !emit_ok -> 6,
+        _ -> 0
+    }
+}
+
+machine emit_dtls_row(
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    conn_id: u64,
+    from_client: bool8,
+    dtls_version: u16,
+    epoch: u64,
+    sequence: u64,
+    content_type: u8,
+    plain_len: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    |out|::begin(line, "dtls_decrypted");
+    |out|::attribute(line, "packet", packet_number);
+    |out|::attribute(line, "connection", conn_id);
+    match from_client {
+        true -> |out|::text(line, ",\"from\":\"a\""),
+        false -> |out|::text(line, ",\"from\":\"b\"")
+    };
+    |out|::attribute(line, "dtls_version", dtls_version as u64);
+    |out|::attribute(line, "epoch", epoch);
+    |out|::attribute(line, "sequence", sequence);
+    |out|::attribute(line, "content_type", content_type as u64);
+    |out|::attribute(line, "plaintext_length", plain_len);
+    |out|::text(line, "}\n");
+    |out|::write_line(line)
+}
+
+machine emit_final(
+    work: @mutable DtlsWork,
+    mode: u8
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let code: i32 = match {
+        mode == MODE_RAW_A && work.plain_a_len <= MAX_PLAIN_BYTES ->
+            match |capture|::send(@work.plain_a[..work.plain_a_len]) {
+                true -> 0,
+                false -> 6
+            },
+        mode == MODE_RAW_B && work.plain_b_len <= MAX_PLAIN_BYTES ->
+            match |capture|::send(@work.plain_b[..work.plain_b_len]) {
+                true -> 0,
+                false -> 6
+            },
+        mode == MODE_RECORDS -> {
+            let line: @mutable |out|::Line = @mutable work.line;
+            |out|::begin(line, "dtls_decrypted_summary");
+            |out|::attribute(line, "connections", work.summary.connections);
+            |out|::attribute(line, "dtls_version", work.summary.last_version as u64);
+            |out|::attribute(line, "cipher_suite", work.summary.last_suite as u64);
+            |out|::text(line, ",\"cipher\":\"");
+            |out|::text(line, |protection|::cipher_name(work.summary.last_suite));
+            |out|::text(line, "\"");
+            |out|::attribute(line, "client_records", work.summary.client_records);
+            |out|::attribute(line, "server_records", work.summary.server_records);
+            |out|::attribute(line, "early_records", work.summary.early_records);
+            |out|::attribute(line, "client_bytes", work.summary.client_bytes);
+            |out|::attribute(line, "server_bytes", work.summary.server_bytes);
+            match work.summary.resumed {
+                true -> |out|::text(line, ",\"resumed\":true"),
+                false -> |out|::text(line, ",\"resumed\":false")
+            };
+            |out|::text(line, ",\"status\":\"ok\"}\n");
+            match |out|::write_line(line) {
+                true -> 0,
+                false -> 6
+            }
+        },
+        _ -> 4
+    };
+    code
+}
