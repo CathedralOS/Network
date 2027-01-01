@@ -1,5 +1,6 @@
 // The caller supplies a validated Target from url.prepare and separately
 // authorizes the connection. Header values never enter the dynamic table.
+use {omega}/language/core/collections/slice.omg;
 use {network_http2}/literal.omg;
 use {network_http2}/frame.omg;
 use {network_http2}/write.omg;
@@ -10,6 +11,8 @@ public data Request {
     bytes: [u8; 8704];
     size: u64;
     charge: u64;
+    has_body: bool8;
+    head_request: bool8;
 }
 
 machine add(
@@ -26,6 +29,275 @@ public machine valid_cookie(
     value: @[u8]
 ) -> bool8 {
     value.length == 0 || (value.length <= 4096 && value[0] != 32 && value[value.length - 1] != 32 && |request_fields|::clean(value, 0))
+}
+
+public machine valid_method(
+    method: @[u8]
+) -> bool8
+    reaches none
+{
+    transition method.length == 0 || method.length > 16 {
+        true -> false,
+        false -> walk(method, 0)
+    }
+
+    machine walk(
+        bytes: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= bytes.length
+        terminates by bytes.length - offset
+    {
+        let bad: bool8 = offset < bytes.length && !(bytes[offset] >= 65u8 && bytes[offset] <= 90u8);
+        transition {
+            offset == bytes.length -> true,
+            bad -> false,
+            _ -> walk(bytes, offset + 1)
+        }
+    }
+}
+
+machine is_header_token(
+    ch: u8
+) -> bool8
+    reaches none
+{
+    (ch >= 97u8 && ch <= 122u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 95u8 || ch == 46u8 || ch == 33u8
+        || ch == 35u8 || ch == 36u8 || ch == 37u8 || ch == 38u8 || ch == 39u8 || ch == 42u8 || ch == 43u8 || ch == 94u8 || ch == 96u8 || ch == 124u8
+        || ch == 126u8
+}
+
+machine to_lower(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition ch >= 65u8 && ch <= 90u8 {
+        true -> ch + 32u8,
+        false -> ch
+    }
+}
+
+// Reject RFC 9113 §8.2.2 connection-specific headers, host, and caller content-length (managed automatically).
+machine forbidden_h2_header(
+    name: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(name, "connection") || |slice|::bytes_equal(name, "keep-alive") || |slice|::bytes_equal(name, "proxy-connection") || |slice|::bytes_equal(
+        name,
+        "transfer-encoding"
+    ) || |slice|::bytes_equal(name, "upgrade") || |slice|::bytes_equal(name, "te") || |slice|::bytes_equal(name, "host") || |slice|::bytes_equal(
+        name,
+        "content-length"
+    )
+}
+
+machine format_u64_dec(
+    value: u64,
+    out: @mutable [u8; 20]
+) -> u64
+    ensures result >= 1 && result <= 20
+    reaches none
+{
+    transition value == 0 {
+        true -> write_zero(out),
+        false -> write_digits(value, out)
+    }
+
+    machine write_zero(
+        dst: @mutable [u8; 20]
+    ) -> u64
+        ensures result == 1
+    {
+        dst[0] = 48u8;
+        1
+    }
+
+    machine write_digits(
+        v: u64,
+        dst: @mutable [u8; 20]
+    ) -> u64
+        requires v > 0
+        ensures result >= 1 && result <= 20
+    {
+        mutable rev: [u8; 20];
+        let count: u64 = extract(v, @mutable rev, 0);
+        reverse(@rev, dst, count, 0);
+        count
+    }
+
+    machine extract(
+        rem: u64,
+        buf: @mutable [u8; 20],
+        idx: u64
+    ) -> u64
+        requires idx <= 20 && (rem > 0 || idx > 0)
+        ensures result >= 1 && result <= 20
+        terminates by 20u64 - idx
+    {
+        let put: bool8 = rem > 0 && idx < 20;
+        match put {
+            true -> {
+                buf[idx] = (48 + (rem % 10)) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !put -> idx,
+            _ -> extract(rem / 10, buf, idx + 1)
+        }
+    }
+
+    machine reverse(
+        src: @[u8; 20],
+        dst: @mutable [u8; 20],
+        count: u64,
+        idx: u64
+    )
+        requires count >= 1 && count <= 20 && idx <= count
+        terminates by count - idx
+    {
+        match idx < count {
+            true -> {
+                dst[idx] = src[(count - 1) - idx];
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> {},
+            false -> reverse(src, dst, count, idx + 1)
+        }
+    }
+}
+
+machine find_byte(
+    bytes: @[u8],
+    start: u64,
+    limit: u64,
+    target: u8
+) -> u64
+    requires start <= limit && limit <= bytes.length
+    ensures result >= start && result <= limit
+    terminates by limit - start
+    reaches none
+{
+    let hit: bool8 = start < limit && bytes[start] == target;
+    transition {
+        start >= limit -> limit,
+        hit -> start,
+        _ -> find_byte(bytes, start + 1, limit, target)
+    }
+}
+
+machine copy_lower_name(
+    src: @[u8],
+    dst: @mutable [u8; 128],
+    idx: u64
+) -> bool8
+    requires src.length <= 128 && idx <= src.length
+    terminates by src.length - idx
+    reaches none
+{
+    let bad: bool8 = idx < src.length && !is_header_token(src[idx]);
+    match idx < src.length && !bad {
+        true -> {
+            dst[idx] = to_lower(src[idx]);
+        },
+        false -> {}
+    };
+    transition {
+        idx >= src.length -> true,
+        bad -> false,
+        _ -> copy_lower_name(src, dst, idx + 1)
+    }
+}
+
+machine trim_left_sp(
+    bytes: @[u8],
+    pos: u64,
+    end: u64
+) -> u64
+    requires pos <= end && end <= bytes.length
+    ensures result >= pos && result <= end
+    terminates by end - pos
+    reaches none
+{
+    let is_sp: bool8 = pos < end && bytes[pos] == 32u8;
+    transition {
+        !is_sp -> pos,
+        _ -> trim_left_sp(bytes, pos + 1, end)
+    }
+}
+
+machine trim_right_sp(
+    bytes: @[u8],
+    start: u64,
+    end: u64
+) -> u64
+    requires start <= end && end <= bytes.length
+    ensures result >= start && result <= end
+    terminates by end - start
+    reaches none
+{
+    let is_sp: bool8 = end > start && bytes[end - 1] == 32u8;
+    transition {
+        !is_sp -> end,
+        _ -> trim_right_sp(bytes, start, end - 1)
+    }
+}
+
+// Parse `Name: Value\r\n` extra-header lines into RFC 9113 lowercase HPACK literal fields.
+machine add_extra_headers(
+    request: @mutable Request,
+    extra: @[u8],
+    offset: u64,
+    budget: u64
+) -> bool8
+    requires offset <= extra.length
+    terminates by budget
+    reaches none
+{
+    let at_end: bool8 = offset == extra.length;
+    let cr_pos: u64 = match !at_end && budget > 0 {
+        true -> find_byte(extra, offset, extra.length, 13u8),
+        false -> extra.length
+    };
+    let has_crlf: bool8 = !at_end && budget > 0 && cr_pos < extra.length && cr_pos + 1 < extra.length && extra[cr_pos + 1] == 10u8;
+    let colon_pos: u64 = match has_crlf {
+        true -> find_byte(extra, offset, cr_pos, 58u8),
+        false -> offset
+    };
+    let line_ok: bool8 = has_crlf && colon_pos >= offset && colon_pos < cr_pos && colon_pos - offset > 0 && colon_pos - offset <= 128;
+    let name_len: u64 = match line_ok {
+        true -> colon_pos - offset,
+        false -> 0
+    };
+    mutable lower_name: [u8; 128];
+    let name_ok: bool8 = line_ok && copy_lower_name(@extra[offset..colon_pos], @mutable lower_name, 0) && !forbidden_h2_header(@lower_name[..name_len]);
+    let val_start_raw: u64 = match name_ok {
+        true -> colon_pos + 1,
+        false -> offset
+    };
+    let val_start: u64 = match name_ok {
+        true -> trim_left_sp(extra, val_start_raw, cr_pos),
+        false -> offset
+    };
+    let val_end: u64 = match name_ok {
+        true -> trim_right_sp(extra, val_start, cr_pos),
+        false -> offset
+    };
+    let val_len: u64 = val_end -| val_start;
+    let added: bool8 = name_ok && val_len <= 1024 && |request_fields|::clean(@extra[val_start..val_end], 0) && add(
+        request,
+        @lower_name[..name_len],
+        @extra[val_start..val_end]
+    );
+    transition {
+        at_end -> true,
+        !added || budget == 0 -> false,
+        _ -> add_extra_headers(request, extra, cr_pos + 2, budget - 1)
+    }
 }
 
 machine prepare(
@@ -46,6 +318,8 @@ machine prepare_for(
     let authority: u64 = target.authority_length;
     request.size = 9;
     request.charge = 0;
+    request.has_body = false;
+    request.head_request = false;
     target.status == |url|::OK && target.tls && target.host_kind == |url|::DOMAIN && authority > 0 && authority <= 259 && path > 0 && path <= 4096
         && valid_cookie(cookie) && add(request, ":method", "GET") && add(request, ":scheme", "https") && add(
         request,
@@ -53,4 +327,64 @@ machine prepare_for(
         @target.authority[..authority]
     ) && add(request, ":path", @target.path[..path]) && add(request, "accept-encoding", "identity") && (cookie.length == 0 || add(request, "cookie", cookie))
         && |write|::header(@mutable request.bytes[..], |frame|::HEADERS, 5, stream, request.size -| 9)
+}
+
+// Prepare an arbitrary-method HTTP/2 request (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS)
+// with optional caller extra headers and optional flow-controlled request body.
+machine prepare_request(
+    request: @mutable Request,
+    target: @|url|::Target,
+    method: @[u8],
+    extra_headers: @[u8],
+    has_body: bool8,
+    content_length: u64,
+    stream: u64
+) -> bool8
+    ensures !result || (request.size >= 9 && request.size <= 8704)
+    reaches none
+{
+    let path: u64 = target.path_length;
+    let authority: u64 = target.authority_length;
+    let is_head: bool8 = |slice|::bytes_equal(method, "HEAD");
+    request.size = 9;
+    request.charge = 0;
+    request.has_body = has_body;
+    request.head_request = is_head;
+    mutable cl_buf: [u8; 20];
+    let cl_len: u64 = format_u64_dec(content_length, @mutable cl_buf);
+    let flags: u8 = match has_body {
+        true -> 4u8,
+        false -> 5u8
+    };
+    let base_ok: bool8 = target.status == |url|::OK && target.tls && target.host_kind == |url|::DOMAIN && authority > 0 && authority <= 259 && path > 0
+        && path <= 4096 && valid_method(method) && !(has_body && is_head) && content_length <= 16777216 && extra_headers.length <= 2048;
+    let encoded: bool8 = base_ok && add(request, ":method", method) && add(request, ":scheme", "https") && add(
+        request,
+        ":authority",
+        @target.authority[..authority]
+    ) && add(request, ":path", @target.path[..path]) && add(request, "accept-encoding", "identity") && (!has_body || add(
+        request,
+        "content-length",
+        @cl_buf[..cl_len]
+    )) && add_extra_headers(request, extra_headers, 0, 32);
+    let sz: u64 = request.size;
+    transition encoded && sz >= 9 && sz <= 8704 {
+        false -> false,
+        true -> finish_header(request, flags, stream, sz)
+    }
+
+    machine finish_header(
+        req: @mutable Request,
+        fl: u8,
+        st: u64,
+        sz: u64
+    ) -> bool8
+        requires sz >= 9 && sz <= 8704 && req.size == sz
+        ensures !result || (req.size >= 9 && req.size <= 8704)
+        reaches none
+    {
+        let ok: bool8 = |write|::header(@mutable req.bytes[..], |frame|::HEADERS, fl, st, sz - 9);
+        req.size = sz;
+        ok
+    }
 }
