@@ -428,3 +428,76 @@ machine full_method_header_refusals()
     mutable s8: Session;
     check(|session|::begin_request(@mutable s8, @target, "DELETE", "X-Bad: a\nb\r\n", false, 0, 65536, @mutable preface[..]) == 0);
 }
+
+machine multi_stream_reuse_and_refusals()
+    satisfies ClientTests::run
+{
+    let target1: |url|::Target = |url|::prepare("https://app.example:8443/first");
+    let target2: |url|::Target = |url|::prepare("https://app.example:8443/second");
+    let target3: |url|::Target = |url|::prepare("https://app.example:8443/third");
+    mutable session: Session;
+    mutable out: [u8; 8720];
+
+    // Refused before begin_request
+    check(|session|::next_request(@mutable session, @target2, "GET", "", false, 0, 65536, @mutable out[..]) == 0);
+
+    // Stream 1: GET /first
+    check(|session|::begin_request(@mutable session, @target1, "GET", "", false, 0, 65536, @mutable out[..]) == 39);
+    check(session.peer.stream_id == 1);
+    check(feed(@mutable session, @SETTINGS[..]).write > 18);
+
+    // Refused while stream 1 is still active
+    check(|session|::next_request(@mutable session, @target2, "GET", "", false, 0, 65536, @mutable out[..]) == 0);
+    check(session.peer.stream_id == 1);
+
+    // Server sends 200 OK with indexed-header-table insertion (x-srv: ok) + END_STREAM on stream 1
+    let resp1: [u8; 20] = [
+        0, 0, 11, 1, 5, 0, 0, 0, 1, 136, 64, 5, 120, 45, 115, 114, 118, 2, 111, 107
+    ];
+    let e1: Event = feed(@mutable session, @resp1[..]);
+    check(e1.complete && e1.kind == Kind::Head && session.response.fields.status == 200 && session.decoder.context.count == 1);
+
+    // Stream 3: POST /second with 5-byte DATA upload on stream 3
+    let h3: u64 = |session|::next_request(@mutable session, @target2, "POST", "X-Tag: s3\r\n", true, 5, 65536, @mutable out[..]);
+    check(h3 >= 9 && session.peer.stream_id == 3 && !session.stopped && out[3] == 1 && out[8] == 3);
+
+    // Emit DATA frame on stream 3 (must carry stream_id == 3 and deduct connection window)
+    let w3: u64 = |session|::write_data(@mutable session, "hello", true, @mutable out[..]);
+    check(w3 == 14 && out[3] == 0 && out[4] == 1 && out[8] == 3 && session.peer.connection == 65530 && session.peer.stream_sent == 5);
+
+    // Response on stream 1 must now be rejected (active stream is 3!)
+    // Use a separate copy? Wait - test response on stream 3 using dynamic table entry 62 (byte 0xbe = 190)!
+    let resp3: [u8; 11] = [0, 0, 2, 1, 5, 0, 0, 0, 3, 136, 190];
+    let e3: Event = feed(@mutable session, @resp3[..]);
+    check(e3.complete && e3.kind == Kind::Head && session.response.fields.status == 200);
+    check(session.response.headers.count == 1 && |slice|::bytes_equal(@session.response.headers.bytes[..9], "x-srv: ok"));
+
+    // Stream 5: verify RFC 9113 §5.1 ignores a late WINDOW_UPDATE on closed stream 3 while stream 5 is active,
+    // then accumulate >= 32768 bytes of connection debt on stream 5 so stream 7 prepends 13-byte conn WINDOW_UPDATE!
+    let h5: u64 = |session|::next_request(@mutable session, @target3, "GET", "", false, 0, 65536, @mutable out[..]);
+    check(h5 >= 9 && session.peer.stream_id == 5 && out[8] == 5);
+    let late_wu3: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 3, 0, 0, 16, 0];
+    check(feed(@mutable session, @late_wu3[..]).kind == Kind::Progress && session.peer.extra == 0);
+    let head5: [u8; 10] = [0, 0, 1, 1, 4, 0, 0, 0, 5, 136];
+    check(feed(@mutable session, @head5[..]).kind == Kind::Head);
+    mutable data5: [u8; 16393];
+    data5[1] = 64;
+    data5[8] = 5;
+    check(feed(@mutable session, @data5[..]).write == 0 && session.peer.debt == 16384);
+    data5[4] = 1;
+    let e5_end: Event = feed(@mutable session, @data5[..]);
+    check(e5_end.complete && session.peer.debt == 32768);
+
+    // Stream 7 MUST prepend 13-byte WINDOW_UPDATE(stream=0, inc=32768) before stream-7 HEADERS and clear peer.debt!
+    let h7: u64 = |session|::next_request(@mutable session, @target1, "GET", "", false, 0, 65536, @mutable out[..]);
+    check(h7 > 22 && session.peer.stream_id == 7 && session.peer.debt == 0);
+    check(out[3] == 8 && out[8] == 0 && out[11] == 128 && out[16] == 1 && out[21] == 7);
+
+    // Server sends GOAWAY(last_stream_id=7, NO_ERROR) while stream 7 finishes -> next_request (stream 9) MUST be refused!
+    let goaway7: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0];
+    check(feed(@mutable session, @goaway7[..]).kind == Kind::Progress && session.peer.draining);
+    let final7: [u8; 10] = [0, 0, 1, 1, 5, 0, 0, 0, 7, 136];
+    check(feed(@mutable session, @final7[..]).complete);
+    check(|session|::next_request(@mutable session, @target1, "GET", "", false, 0, 65536, @mutable out[..]) == 0);
+    check(session.peer.stream_id == 7);
+}

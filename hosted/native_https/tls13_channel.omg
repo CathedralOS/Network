@@ -20,7 +20,7 @@ public const TIMEOUT: u8 = 10;
 
 const RX_CAPACITY: u64 = 32768;
 const MAX_RECORD_PLAIN: u64 = 16384;
-const WIRE_LIMIT: u64 = 524288;
+const WIRE_LIMIT: u64 = 4194304;
 
 public data TrustAnchor [copy] {
     kind: u8;
@@ -70,7 +70,7 @@ data TxCounter [copy] {
     sent: u64;
 }
 
-data ChannelBuffers {
+public data ChannelBuffers {
     conn: |tls|::Connection;
     rx: [u8; 32768];
     rx_pos: u64;
@@ -351,25 +351,43 @@ machine send_close(
     };
 }
 
-// Execute a complete, formally verified pure-Omega TLS 1.3 handshake and drive `Handler`
-// over the authenticated application-data stream.
-// Zero plaintext is ever passed to `Handler` before STATE_ESTABLISHED + CA + SAN + UTC + CertificateVerify.
-public machine run_conversation<State, Context, const Handler: Conversation<State, Context>>(
+// Send a TLS 1.3 close_notify alert if the session is established and within deadline.
+public machine close(
+    buf: @mutable ChannelBuffers,
+    flow: @|net|::ConnectedFlow,
+    deadline: u64
+)
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+{
+    match buf.conn.state == |tls|::STATE_ESTABLISHED {
+        true -> {
+            blocks? send_close(buf, flow, deadline);
+        },
+        false -> {}
+    };
+}
+
+// Execute a complete, formally verified pure-Omega TLS 1.3 handshake over `flow`
+// and leave the authenticated session state in `buf` for one or more `exchange` calls.
+public machine handshake(
+    buf: @mutable ChannelBuffers,
     flow: @|net|::ConnectedFlow,
     host: @[u8],
     alpn: @[u8],
     require_alpn: bool8,
     policy: @SecurityPolicy,
-    initial_write: @[u8],
-    deadline: u64,
-    state: @mutable State,
-    context: @mutable Context
+    deadline: u64
 ) -> SessionResult
     blocks?
     terminates?
     reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
 {
-    mutable buf: ChannelBuffers;
+    buf.rx_pos = 0;
+    buf.rx_len = 0;
+    buf.tx.sent = 0;
+    buf.received = 0;
     let ch_len: u64 = |tls|::client_begin_dual_ecdh(
         @mutable buf.conn,
         @policy.entropy.client_random,
@@ -396,20 +414,10 @@ public machine run_conversation<State, Context, const Handler: Conversation<Stat
         }
     };
     let hs_st: u8 = match init_st == OK {
-        true -> blocks? drive_handshake(@mutable buf, flow, alpn, require_alpn, policy.has_utc_time, deadline, 256),
+        true -> blocks? drive_handshake(buf, flow, alpn, require_alpn, policy.has_utc_time, deadline, 256),
         false -> init_st
     };
-    let final_st: u8 = match hs_st == OK {
-        true -> blocks? start_app_plane(@mutable buf, flow, initial_write, deadline, state, context),
-        false -> hs_st
-    };
-    match final_st == OK {
-        true -> {
-            blocks? send_close(@mutable buf, flow, deadline);
-        },
-        false -> {}
-    };
-    finish_result(@buf, final_st)
+    finish_result(@$buf, hs_st)
 
     machine drive_handshake(
         b: @mutable ChannelBuffers,
@@ -484,6 +492,30 @@ public machine run_conversation<State, Context, const Handler: Conversation<Stat
             false -> step_rc
         }
     }
+}
+
+// Drive one request/response `Handler` exchange over an ALREADY-ESTABLISHED pure-Omega
+// TLS 1.3 session (`buf` + `flow`). Preserves any buffered unread TLS records across calls.
+// Fails closed with REFUSED if the TLS 1.3 session is not authenticated and established.
+public machine exchange<State, Context, const Handler: Conversation<State, Context>>(
+    buf: @mutable ChannelBuffers,
+    flow: @|net|::ConnectedFlow,
+    initial_write: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    context: @mutable Context
+) -> SessionResult
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let ready: bool8 = buf.conn.state == |tls|::STATE_ESTABLISHED && buf.conn.cert_verified == 1u8 && buf.conn.cv_verified == 1u8;
+    let rc: u8 = match {
+        !ready -> REFUSED,
+        now() >= deadline -> TIMEOUT,
+        _ -> blocks? start_app_plane(buf, flow, initial_write, deadline, state, context)
+    };
+    finish_result(@$buf, rc)
 
     // Pump write-ack turns until Handler stops requesting immediate outbound writes.
     machine flush_handler_writes(
@@ -569,7 +601,6 @@ public machine run_conversation<State, Context, const Handler: Conversation<Stat
                 match {
                     rr == MORE -> MORE,
                     rr == OK -> {
-                        // Unauthenticated TCP FIN before close_notify: notify handler with eof=true.
                         let heof: Step = Handler(st_arg, ctx_arg, b.conn.cipher_suite, dl, "", true, @mutable b.out[..]);
                         heof.status
                     },
@@ -637,4 +668,35 @@ public machine run_conversation<State, Context, const Handler: Conversation<Stat
             false -> step_rc
         }
     }
+}
+
+// Execute a single-shot TLS 1.3 handshake + conversation + close_notify over `flow`.
+public machine run_conversation<State, Context, const Handler: Conversation<State, Context>>(
+    flow: @|net|::ConnectedFlow,
+    host: @[u8],
+    alpn: @[u8],
+    require_alpn: bool8,
+    policy: @SecurityPolicy,
+    initial_write: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    context: @mutable Context
+) -> SessionResult
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable buf: ChannelBuffers;
+    let hs: SessionResult = blocks? handshake(@mutable buf, flow, host, alpn, require_alpn, policy, deadline);
+    let res: SessionResult = match hs.status == OK {
+        true -> blocks? exchange::<State,
+        Context, Handler>(@mutable buf, flow, initial_write, deadline, state, context), false -> hs
+    };
+    match res.status == OK {
+        true -> {
+            blocks? close(@mutable buf, flow, deadline);
+        },
+        false -> {}
+    };
+    res
 }
