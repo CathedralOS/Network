@@ -144,3 +144,10 @@ caller-supplied slice (`DEFAULT_CAPACITY` 65,536 up to `MAX_CAPACITY`
 preserves total packet/byte accounting and marks `IndexSummary.truncated`
 when a capture exceeds caller capacity instead of evicting earlier entries.
 
+[packet_index_wire.omg](packet_index_wire.omg) defines the pure, formally
+verified `OMGIDX01` persistent wire format (`192`-byte header with capture
+size and head/tail 4 KiB SHA-256 fingerprint, fixed `64`-byte `PacketEntry`
+records, fixed `192`-byte `Conversation` records, and a `16`-byte streaming
+two-lane integrity trailer) used by `inspect --session --index-file PATH`.
+
+

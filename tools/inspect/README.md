@@ -237,7 +237,7 @@ native and Psi checks and command examples. Use the
 
 ## Headless indexed session
 
-Use `inspect FILE --session [--capacity N] [--protobuf] [--protobuf-in]` to
+Use `inspect FILE --session [--capacity N] [--index-file PATH] [--protobuf] [--protobuf-in]` to
 index a seekable PCAP or PCAPNG capture once into a bounded OS-paged
 `PacketEntry` table (default 65,536 packets, configurable up to 4,194,304 via
 `--capacity`) and serve line-oriented text commands or length-delimited binary
@@ -245,7 +245,13 @@ Protobuf requests (`--protobuf-in`, [session.proto](session.proto),
 `cathedral.network.session.v1.RequestStream`) with JSONL or immediate
 length-delimited Protobuf (`--protobuf`, `cathedral.network.session.v1.Session`)
 responses over standard input/output without re-scanning the file on every
-request. Supported commands ([session_commands.omg](views/session/session_commands.omg),
+request. When `--index-file PATH` is passed, `inspect` persists and reuses the
+verified `OMGIDX01` index ([packet_index_wire.omg](../../analysis/conversations/packet_index_wire.omg),
+[index_store.omg](views/session/index_store.omg)) across restarts with SHA-256
+capture fingerprinting (size + head/tail 4 KiB) and a 128-bit streaming file
+checksum, reporting `index_source` (`"built"`, `"loaded"`, or `"rebuilt"`) in
+`session_ready` / `Meta` and refusing corrupted or non-index files with exit
+code 5 without overwriting them. Supported commands ([session_commands.omg](views/session/session_commands.omg),
 [session.omg](views/session/session.omg)) include `summary`, `packet N`, `tree N`,
 `bytes N [OFFSET [LENGTH]]`, `query [--limit L] [--offset O] EXPR`,
 `timeline START END [--limit L] [--offset O]`, `conversations [--limit L] [--offset O]`,

@@ -186,4 +186,29 @@ check:
 	$(DECODE_SESSION) <$(D)/bad-trunc.pb >$(D)/bad-trunc.txt
 	grep -qx '    code: 2' $(D)/bad-trunc.txt
 	grep -qx '  closed {' $(D)/bad-trunc.txt
+
+	# 9. Persistent --index-file with full-duplex binary Protobuf (`built` -> `loaded`), canonical protoc round-trip verified.
+	rm -f $(D)/app-pb.idx
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) $(FIXTURES)/application.pcap --session --capacity 64 --index-file $(D)/app-pb.idx --protobuf --protobuf-in >$(D)/pb-idx-1.pb
+	requests { summary {} }
+	requests { query { expression: "dns" } }
+	requests { conversations { limit: 10 offset: 0 } }
+	requests { flow { first: 9 limit: 10 offset: 0 } }
+	requests { quit {} }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-idx-1.pb >$(D)/pb-idx-1.txt
+	$(ENCODE_SESSION) <$(D)/pb-idx-1.txt | cmp - $(D)/pb-idx-1.pb
+	grep -qx '    index_source: "built"' $(D)/pb-idx-1.txt
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) $(FIXTURES)/application.pcap --session --capacity 64 --index-file $(D)/app-pb.idx --protobuf --protobuf-in >$(D)/pb-idx-2.pb
+	requests { summary {} }
+	requests { query { expression: "dns" } }
+	requests { conversations { limit: 10 offset: 0 } }
+	requests { flow { first: 9 limit: 10 offset: 0 } }
+	requests { quit {} }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-idx-2.pb >$(D)/pb-idx-2.txt
+	$(ENCODE_SESSION) <$(D)/pb-idx-2.txt | cmp - $(D)/pb-idx-2.pb
+	grep -qx '    index_source: "loaded"' $(D)/pb-idx-2.txt
+	# Every decoded field except `index_source` matches identically across built vs loaded!
+	grep -v 'index_source:' $(D)/pb-idx-1.txt | cmp - <(grep -v 'index_source:' $(D)/pb-idx-2.txt)
 	@echo "session-stream protobuf schema suite passed"

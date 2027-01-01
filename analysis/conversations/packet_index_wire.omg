@@ -1,0 +1,717 @@
+// Pure, formally verified wire codec for persistent capture index files (`OMGIDX01`).
+// Fixed-size little-endian records with SHA-256 capture fingerprinting and a
+// streaming 128-bit two-lane integrity trailer. Zero file or host I/O (`reaches none`).
+use observe.omg;
+use packet_index.omg as pidx;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/cryptography/sha256.omg;
+
+public const FORMAT_VERSION: u32 = 1;
+public const HEADER_SIZE: u64 = 192;
+public const ENTRY_WIRE_SIZE: u64 = 64;
+public const FLOW_WIRE_SIZE: u64 = 192;
+public const TRAILER_SIZE: u64 = 16;
+public const FINGERPRINT_SAMPLE: u64 = 4096;
+public const MAX_FILE_BYTES: u64 = 269222096;
+
+public const HDR_FLAG_HAS_TIME: u32 = 1;
+public const HDR_FLAG_TRUNCATED: u32 = 2;
+
+const FLOW_FLAG_RESET: u8 = 1;
+const FLOW_FLAG_SUPERSEDED: u8 = 2;
+const FLOW_FLAG_FWD_SYN: u8 = 4;
+const FLOW_FLAG_FWD_FIN: u8 = 8;
+const FLOW_FLAG_REV_SYN: u8 = 16;
+const FLOW_FLAG_REV_FIN: u8 = 32;
+
+public const STATUS_OK: u8 = 0;
+public const STATUS_BAD_MAGIC: u8 = 1;
+public const STATUS_BAD_VERSION: u8 = 2;
+public const STATUS_BAD_HEADER: u8 = 3;
+public const STATUS_BAD_ENTRY: u8 = 4;
+public const STATUS_BAD_FLOW: u8 = 5;
+public const STATUS_BAD_CHECKSUM: u8 = 6;
+public const STATUS_BAD_SIZE: u8 = 7;
+
+public const SOURCE_NONE: u8 = 0;
+public const SOURCE_BUILT: u8 = 1;
+public const SOURCE_LOADED: u8 = 2;
+public const SOURCE_REBUILT: u8 = 3;
+
+public data Fingerprint [copy] {
+    # 1 file_size: u64;
+    # 2 head_sha256: [u8; 32];
+    # 3 tail_sha256: [u8; 32];
+}
+
+public data IndexHeader [copy] {
+    # 1 valid: bool8;
+    # 2 status: u8;
+    # 3 fingerprint: Fingerprint;
+    # 4 capacity: u64;
+    # 5 summary: |pidx|::IndexSummary;
+    # 6 flows_count: u64;
+    # 7 tcp_streams: u64;
+    # 8 udp_streams: u64;
+    # 9 flows_skipped: u64;
+    # 10 flows_limited: u64;
+}
+
+public data Checksum [copy] {
+    # 1 lane_a: u64;
+    # 2 lane_b: u64;
+}
+
+public data DecodedEntry [copy] {
+    # 1 ok: bool8;
+    # 2 entry: |pidx|::PacketEntry;
+}
+
+public data DecodedFlow [copy] {
+    # 1 ok: bool8;
+    # 2 flow: |observe|::Conversation;
+}
+
+public machine source_label(
+    source: u8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        source == SOURCE_BUILT -> "built",
+        source == SOURCE_LOADED -> "loaded",
+        source == SOURCE_REBUILT -> "rebuilt",
+        _ -> ""
+    }
+}
+
+public machine expected_file_size(
+    indexed: u64,
+    flows_count: u64
+) -> u64
+    requires indexed <= |pidx|::MAX_CAPACITY && flows_count <= |observe|::CAPACITY
+    ensures embed(result) == embed(HEADER_SIZE) + embed(indexed) * embed(ENTRY_WIRE_SIZE) + embed(flows_count) * embed(FLOW_WIRE_SIZE) + embed(TRAILER_SIZE)
+    ensures result <= MAX_FILE_BYTES
+    reaches none
+{
+    HEADER_SIZE + indexed * ENTRY_WIRE_SIZE + flows_count * FLOW_WIRE_SIZE + TRAILER_SIZE
+}
+
+public machine compute_fingerprint(
+    file_size: u64,
+    head_bytes: @[u8],
+    tail_bytes: @[u8]
+) -> Fingerprint
+    requires head_bytes.length <= FINGERPRINT_SAMPLE && tail_bytes.length <= FINGERPRINT_SAMPLE
+    reaches none
+{
+    mutable head_hash: |sha256|::Sha256;
+    |sha256|::digest_slice(@mutable head_hash, head_bytes);
+    mutable tail_hash: |sha256|::Sha256;
+    |sha256|::digest_slice(@mutable tail_hash, tail_bytes);
+    Fingerprint {
+        file_size: file_size,
+        head_sha256: head_hash.out32,
+        tail_sha256: tail_hash.out32
+    }
+}
+
+public machine fingerprint_equal(
+    left: @Fingerprint,
+    right: @Fingerprint
+) -> bool8
+    ensures !result || left.file_size == right.file_size
+    reaches none
+{
+    let head_eq: bool8 = |slice|::bytes_equal(@left.head_sha256[..], @right.head_sha256[..]);
+    let tail_eq: bool8 = |slice|::bytes_equal(@left.tail_sha256[..], @right.tail_sha256[..]);
+    transition left.file_size == right.file_size && head_eq && tail_eq {
+        true -> true,
+        false -> false
+    }
+}
+
+public machine header_satisfies_request(
+    header: @IndexHeader,
+    capture_fp: @Fingerprint,
+    requested_capacity: u64
+) -> bool8
+    requires requested_capacity >= 1 && requested_capacity <= |pidx|::MAX_CAPACITY
+    ensures !result
+        || (header.valid && header.summary.indexed <= requested_capacity && header.flows_count <= |observe|::CAPACITY && header.summary.indexed <= header.summary.total_packets && (!header.summary.truncated || header.capacity >= requested_capacity))
+    reaches none
+{
+    let fp_eq: bool8 = fingerprint_equal(@header.fingerprint, capture_fp);
+    transition header.valid && header.capacity >= 1 && header.capacity <= |pidx|::MAX_CAPACITY && header.summary.indexed <= requested_capacity
+            && header.summary.indexed <= header.summary.total_packets && header.flows_count <= |observe|::CAPACITY && (!header.summary.truncated
+            || header.capacity >= requested_capacity) && fp_eq {
+        true -> true,
+        false -> false
+    }
+}
+
+public machine checksum_init(
+) -> Checksum
+    reaches none
+{
+    Checksum { lane_a: 0xcbf29ce484222325u64, lane_b: 0x6a09e667f3bcc908u64 }
+}
+
+public machine checksum_update(
+    state: @mutable Checksum,
+    bytes: @[u8]
+)
+    reaches none
+{
+    step(state, bytes, 0);
+
+    machine step(
+        state: @mutable Checksum,
+        bytes: @[u8],
+        idx: u64
+    )
+        requires idx <= bytes.length
+        terminates by bytes.length - idx
+        reaches none
+    {
+        transition idx < bytes.length {
+            true -> advance(state, bytes, idx),
+            false -> {}
+        }
+    }
+
+    machine advance(
+        state: @mutable Checksum,
+        bytes: @[u8],
+        idx: u64
+    )
+        requires idx < bytes.length
+        terminates by bytes.length - idx
+        reaches none
+    {
+        let b: u64 = bytes[idx] as u64;
+        state.lane_a = (state.lane_a ^ b) *% 0x00000100000001b3u64;
+        let mixed: u64 = ((state.lane_b ^ b) +% 0x9e3779b97f4a7c15u64) *% 0xbf58476d1ce4e5b9u64;
+        state.lane_b = (mixed >> 27u64) | (mixed <<% 37u64);
+        step(state, bytes, idx + 1)
+    }
+}
+
+public machine encode_trailer(
+    state: @Checksum,
+    dst: @mutable [u8]
+)
+    requires dst.length == TRAILER_SIZE
+    reaches none
+{
+    |obs|::store_u64_le(dst, 0, state.lane_a);
+    |obs|::store_u64_le(dst, 8, state.lane_b);
+}
+
+public machine trailer_matches(
+    state: @Checksum,
+    bytes: @[u8]
+) -> bool8
+    requires bytes.length == TRAILER_SIZE
+    reaches none
+{
+    |obs|::load_u64_le(bytes, 0) == state.lane_a && |obs|::load_u64_le(bytes, 8) == state.lane_b
+}
+
+machine store_u16_le(
+    dst: @mutable [u8],
+    offset: u64,
+    value: u16
+)
+    requires embed(offset) + 2 <= embed(dst.length)
+    reaches none
+{
+    dst[offset] = (value & 255u16) as u8;
+    dst[offset + 1] = (value >> 8u16) as u8;
+}
+
+machine load_u16_le(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    requires embed(offset) + 2 <= embed(bytes.length)
+    ensures embed(result) == embed(bytes[offset]) + embed(bytes[offset + 1]) * 256
+    reaches none
+{
+    (bytes[offset] as u16) + (bytes[offset + 1] as u16) * 256u16
+}
+
+public machine encode_header(
+    header: @IndexHeader,
+    dst: @mutable [u8]
+) -> bool8
+    requires dst.length == HEADER_SIZE
+    reaches none
+{
+    transition header.capacity >= 1 && header.capacity <= |pidx|::MAX_CAPACITY && header.summary.indexed <= header.capacity && header.summary.indexed <= header.summary.total_packets
+            && header.flows_count <= |observe|::CAPACITY && (!header.summary.has_time || header.summary.first_time <= header.summary.last_time) {
+        true -> write_valid_header(header, dst),
+        false -> fail_header(dst)
+    }
+
+    machine fail_header(
+        dst: @mutable [u8]
+    ) -> bool8
+        requires dst.length == HEADER_SIZE
+        reaches none
+    {
+        |slice|::fill_bytes(dst, 0u8);
+        false
+    }
+
+    machine write_valid_header(
+        header: @IndexHeader,
+        dst: @mutable [u8]
+    ) -> bool8
+        requires dst.length == HEADER_SIZE
+        reaches none
+    {
+        // Magic "OMGIDX01"
+        dst[0] = 0x4fu8;
+        dst[1] = 0x4du8;
+        dst[2] = 0x47u8;
+        dst[3] = 0x49u8;
+        dst[4] = 0x44u8;
+        dst[5] = 0x58u8;
+        dst[6] = 0x30u8;
+        dst[7] = 0x31u8;
+        |obs|::store_u32_le(dst, 8, FORMAT_VERSION);
+        let f_time: u32 = match header.summary.has_time {
+            true -> HDR_FLAG_HAS_TIME,
+            false -> 0u32
+        };
+        let f_trunc: u32 = match header.summary.truncated {
+            true -> HDR_FLAG_TRUNCATED,
+            false -> 0u32
+        };
+        |obs|::store_u32_le(dst, 12, f_time | f_trunc);
+        |obs|::store_u64_le(dst, 16, header.fingerprint.file_size);
+        _ = |slice|::copy_bytes_range(@header.fingerprint.head_sha256[..], dst, 0, 24, 32);
+        _ = |slice|::copy_bytes_range(@header.fingerprint.tail_sha256[..], dst, 0, 56, 32);
+        |obs|::store_u64_le(dst, 88, header.capacity);
+        |obs|::store_u64_le(dst, 96, header.summary.indexed);
+        |obs|::store_u64_le(dst, 104, header.summary.total_packets);
+        |obs|::store_u64_le(dst, 112, header.summary.captured_bytes);
+        |obs|::store_u64_le(dst, 120, header.summary.original_bytes);
+        |obs|::store_u64_le(dst, 128, header.summary.protocol_mask);
+        |obs|::store_u64_le(dst, 136, header.summary.first_time);
+        |obs|::store_u64_le(dst, 144, header.summary.last_time);
+        |obs|::store_u64_le(dst, 152, header.flows_count);
+        |obs|::store_u64_le(dst, 160, header.tcp_streams);
+        |obs|::store_u64_le(dst, 168, header.udp_streams);
+        |obs|::store_u64_le(dst, 176, header.flows_skipped);
+        |obs|::store_u64_le(dst, 184, header.flows_limited);
+        true
+    }
+}
+
+public machine decode_header(
+    bytes: @[u8]
+) -> IndexHeader
+    requires bytes.length == HEADER_SIZE
+    ensures !result.valid
+        || (result.status == STATUS_OK && result.capacity >= 1 && result.capacity <= |pidx|::MAX_CAPACITY && result.summary.indexed <= result.capacity && result.summary.indexed <= result.summary.total_packets && result.flows_count <= |observe|::CAPACITY && (!result.summary.has_time || result.summary.first_time <= result.summary.last_time))
+    ensures result.valid || result.status != STATUS_OK
+    reaches none
+{
+    let magic_ok: bool8 = bytes[0] == 0x4fu8 && bytes[1] == 0x4du8 && bytes[2] == 0x47u8 && bytes[3] == 0x49u8 && bytes[4] == 0x44u8 && bytes[5] == 0x58u8
+        && bytes[6] == 0x30u8 && bytes[7] == 0x31u8;
+    transition magic_ok {
+        false -> IndexHeader { valid: false, status: STATUS_BAD_MAGIC, .. },
+        true -> decode_version(bytes)
+    }
+
+    machine decode_version(
+        bytes: @[u8]
+    ) -> IndexHeader
+        requires bytes.length == HEADER_SIZE
+        ensures !result.valid
+            || (result.status == STATUS_OK && result.capacity >= 1 && result.capacity <= |pidx|::MAX_CAPACITY && result.summary.indexed <= result.capacity && result.summary.indexed <= result.summary.total_packets && result.flows_count <= |observe|::CAPACITY && (!result.summary.has_time || result.summary.first_time <= result.summary.last_time))
+        ensures result.valid || result.status != STATUS_OK
+        reaches none
+    {
+        let version: u32 = |obs|::load_u32_le(bytes, 8);
+        transition version == FORMAT_VERSION {
+            false -> IndexHeader { valid: false, status: STATUS_BAD_VERSION, .. },
+            true -> decode_body(bytes)
+        }
+    }
+
+    machine decode_body(
+        bytes: @[u8]
+    ) -> IndexHeader
+        requires bytes.length == HEADER_SIZE
+        ensures !result.valid
+            || (result.status == STATUS_OK && result.capacity >= 1 && result.capacity <= |pidx|::MAX_CAPACITY && result.summary.indexed <= result.capacity && result.summary.indexed <= result.summary.total_packets && result.flows_count <= |observe|::CAPACITY && (!result.summary.has_time || result.summary.first_time <= result.summary.last_time))
+        ensures result.valid || result.status != STATUS_OK
+        reaches none
+    {
+        let flags: u32 = |obs|::load_u32_le(bytes, 12);
+        let file_size: u64 = |obs|::load_u64_le(bytes, 16);
+        let capacity: u64 = |obs|::load_u64_le(bytes, 88);
+        let indexed: u64 = |obs|::load_u64_le(bytes, 96);
+        let total_packets: u64 = |obs|::load_u64_le(bytes, 104);
+        let captured_bytes: u64 = |obs|::load_u64_le(bytes, 112);
+        let original_bytes: u64 = |obs|::load_u64_le(bytes, 120);
+        let protocol_mask: u64 = |obs|::load_u64_le(bytes, 128);
+        let first_time: u64 = |obs|::load_u64_le(bytes, 136);
+        let last_time: u64 = |obs|::load_u64_le(bytes, 144);
+        let flows_count: u64 = |obs|::load_u64_le(bytes, 152);
+        let tcp_streams: u64 = |obs|::load_u64_le(bytes, 160);
+        let udp_streams: u64 = |obs|::load_u64_le(bytes, 168);
+        let flows_skipped: u64 = |obs|::load_u64_le(bytes, 176);
+        let flows_limited: u64 = |obs|::load_u64_le(bytes, 184);
+        let has_time: bool8 = (flags & HDR_FLAG_HAS_TIME) != 0u32;
+        let truncated: bool8 = (flags & HDR_FLAG_TRUNCATED) != 0u32;
+        transition (flags & 0xfffffffcu32) == 0u32 && capacity >= 1 && capacity <= |pidx|::MAX_CAPACITY && indexed <= capacity && indexed <= total_packets
+                && flows_count <= |observe|::CAPACITY && (!has_time || first_time <= last_time) {
+            false -> IndexHeader { valid: false, status: STATUS_BAD_HEADER, .. },
+            true ->
+                build_valid_header(
+                    bytes,
+                    file_size,
+                    capacity,
+                    indexed,
+                    total_packets,
+                    captured_bytes,
+                    original_bytes,
+                    protocol_mask,
+                    has_time,
+                    first_time,
+                    last_time,
+                    truncated,
+                    flows_count,
+                    tcp_streams,
+                    udp_streams,
+                    flows_skipped,
+                    flows_limited
+                )
+        }
+    }
+
+    machine build_valid_header(
+        bytes: @[u8],
+        file_size: u64,
+        capacity: u64,
+        indexed: u64,
+        total_packets: u64,
+        captured_bytes: u64,
+        original_bytes: u64,
+        protocol_mask: u64,
+        has_time: bool8,
+        first_time: u64,
+        last_time: u64,
+        truncated: bool8,
+        flows_count: u64,
+        tcp_streams: u64,
+        udp_streams: u64,
+        flows_skipped: u64,
+        flows_limited: u64
+    ) -> IndexHeader
+        requires bytes.length == HEADER_SIZE
+            && capacity >= 1
+            && capacity <= |pidx|::MAX_CAPACITY
+            && indexed <= capacity
+            && indexed <= total_packets
+            && flows_count <= |observe|::CAPACITY
+            && (!has_time || first_time <= last_time)
+        ensures result.valid
+            && result.status == STATUS_OK
+            && result.capacity == capacity
+            && result.summary.indexed == indexed
+            && result.summary.total_packets == total_packets
+            && result.flows_count == flows_count
+            && result.summary.has_time == has_time
+            && result.summary.first_time == first_time
+            && result.summary.last_time == last_time
+        reaches none
+    {
+        mutable head_sha: [u8; 32];
+        mutable tail_sha: [u8; 32];
+        _ = |slice|::copy_bytes_range(bytes, @mutable head_sha[..], 24, 0, 32);
+        _ = |slice|::copy_bytes_range(bytes, @mutable tail_sha[..], 56, 0, 32);
+        IndexHeader {
+            valid: true,
+            status: STATUS_OK,
+            fingerprint: Fingerprint {
+                file_size: file_size,
+                head_sha256: head_sha,
+                tail_sha256: tail_sha
+            },
+            capacity: capacity,
+            summary: |pidx|::IndexSummary {
+                indexed: indexed,
+                total_packets: total_packets,
+                captured_bytes: captured_bytes,
+                original_bytes: original_bytes,
+                protocol_mask: protocol_mask,
+                has_time: has_time,
+                first_time: first_time,
+                last_time: last_time,
+                truncated: truncated
+            },
+            flows_count: flows_count,
+            tcp_streams: tcp_streams,
+            udp_streams: udp_streams,
+            flows_skipped: flows_skipped,
+            flows_limited: flows_limited
+        }
+    }
+}
+
+machine encode_i64_ordered(
+    value: i64
+) -> u64
+    reaches none
+{
+    transition value >= 0i64 {
+        true -> (value as u64) + 0x8000000000000000u64,
+        false -> encode_neg(value)
+    }
+
+    machine encode_neg(
+        value: i64
+    ) -> u64
+        requires value < 0i64
+        reaches none
+    {
+        let shifted: i64 = value + 1i64;
+        let mag: u64 = (-shifted) as u64;
+        0x7fffffffffffffffu64 - mag
+    }
+}
+
+machine decode_i64_ordered(
+    word: u64
+) -> i64
+    reaches none
+{
+    transition word >= 0x8000000000000000u64 {
+        true -> (word - 0x8000000000000000u64) as i64,
+        false -> decode_neg(word)
+    }
+
+    machine decode_neg(
+        word: u64
+    ) -> i64
+        requires word < 0x8000000000000000u64
+        reaches none
+    {
+        let mag: i64 = (0x7fffffffffffffffu64 - word) as i64;
+        -mag - 1i64
+    }
+}
+
+public machine encode_entry(
+    entry: @|pidx|::PacketEntry,
+    dst: @mutable [u8]
+)
+    requires dst.length == ENTRY_WIRE_SIZE
+    reaches none
+{
+    |obs|::store_u64_le(dst, 0, entry.file_offset);
+    |obs|::store_u64_le(dst, 8, entry.timestamp);
+    |obs|::store_u64_le(dst, 16, entry.protocol_mask);
+    |obs|::store_u64_le(dst, 24, encode_i64_ordered(entry.offset_seconds));
+    |obs|::store_u32_le(dst, 32, entry.captured);
+    |obs|::store_u32_le(dst, 36, entry.original);
+    |obs|::store_u32_le(dst, 40, entry.flow_first);
+    |obs|::store_u32_le(dst, 44, entry.section);
+    |obs|::store_u32_le(dst, 48, entry.interface_id);
+    store_u16_le(dst, 52, entry.link_type);
+    store_u16_le(dst, 54, entry.src_port);
+    store_u16_le(dst, 56, entry.dst_port);
+    store_u16_le(dst, 58, entry.flow_stream);
+    dst[60] = entry.transport_protocol;
+    dst[61] = entry.flags & 0x0fu8;
+    dst[62] = entry.resolution;
+    dst[63] = 0u8;
+}
+
+public machine decode_entry(
+    bytes: @[u8]
+) -> DecodedEntry
+    requires bytes.length == ENTRY_WIRE_SIZE
+    ensures !result.ok || (result.entry.flags & 0xf0u8) == 0u8
+    reaches none
+{
+    let flags: u8 = bytes[61];
+    transition (flags & 0xf0u8) == 0u8 && bytes[63] == 0u8 {
+        false -> DecodedEntry { ok: false, .. },
+        true -> build_entry(bytes, flags)
+    }
+
+    machine build_entry(
+        bytes: @[u8],
+        flags: u8
+    ) -> DecodedEntry
+        requires bytes.length == ENTRY_WIRE_SIZE && (flags & 0xf0u8) == 0u8
+        ensures result.ok && (result.entry.flags & 0xf0u8) == 0u8
+        reaches none
+    {
+        DecodedEntry {
+            ok: true,
+            entry: |pidx|::PacketEntry {
+                file_offset: |obs|::load_u64_le(bytes, 0),
+                timestamp: |obs|::load_u64_le(bytes, 8),
+                protocol_mask: |obs|::load_u64_le(bytes, 16),
+                offset_seconds: decode_i64_ordered(|obs|::load_u64_le(bytes, 24)),
+                captured: |obs|::load_u32_le(bytes, 32),
+                original: |obs|::load_u32_le(bytes, 36),
+                flow_first: |obs|::load_u32_le(bytes, 40),
+                section: |obs|::load_u32_le(bytes, 44),
+                interface_id: |obs|::load_u32_le(bytes, 48),
+                link_type: load_u16_le(bytes, 52),
+                src_port: load_u16_le(bytes, 54),
+                dst_port: load_u16_le(bytes, 56),
+                flow_stream: load_u16_le(bytes, 58),
+                transport_protocol: bytes[60],
+                flags: flags,
+                resolution: bytes[62]
+            }
+        }
+    }
+}
+
+public machine encode_flow(
+    flow: @|observe|::Conversation,
+    dst: @mutable [u8]
+)
+    requires dst.length == FLOW_WIRE_SIZE
+    reaches none
+{
+    |obs|::store_u64_le(dst, 0, flow.stream);
+    |obs|::store_u64_le(dst, 8, flow.first);
+    |obs|::store_u64_le(dst, 16, flow.last);
+    |obs|::store_u64_le(dst, 24, flow.scope.section);
+    |obs|::store_u64_le(dst, 32, flow.scope.interface_id);
+    |obs|::store_u64_le(dst, 40, flow.vlan_stack);
+    |obs|::store_u32_le(dst, 48, flow.device_index);
+    dst[52] = flow.version;
+    dst[53] = flow.protocol;
+    let f0: u8 = match flow.reset {
+        true -> FLOW_FLAG_RESET,
+        false -> 0u8
+    };
+    let f1: u8 = match flow.superseded {
+        true -> FLOW_FLAG_SUPERSEDED,
+        false -> 0u8
+    };
+    let f2: u8 = match flow.forward.syn {
+        true -> FLOW_FLAG_FWD_SYN,
+        false -> 0u8
+    };
+    let f3: u8 = match flow.forward.fin {
+        true -> FLOW_FLAG_FWD_FIN,
+        false -> 0u8
+    };
+    let f4: u8 = match flow.reverse.syn {
+        true -> FLOW_FLAG_REV_SYN,
+        false -> 0u8
+    };
+    let f5: u8 = match flow.reverse.fin {
+        true -> FLOW_FLAG_REV_FIN,
+        false -> 0u8
+    };
+    dst[54] = f0 | f1 | f2 | f3 | f4 | f5;
+    dst[55] = 0u8;
+    |obs|::store_u64_le(dst, 56, flow.a.high);
+    |obs|::store_u64_le(dst, 64, flow.a.low);
+    store_u16_le(dst, 72, flow.a.port);
+    store_u16_le(dst, 74, flow.b.port);
+    |obs|::store_u32_le(dst, 76, flow.forward.initial);
+    |obs|::store_u64_le(dst, 80, flow.b.high);
+    |obs|::store_u64_le(dst, 88, flow.b.low);
+    |obs|::store_u32_le(dst, 96, flow.reverse.initial);
+    |obs|::store_u32_le(dst, 100, 0u32);
+    |obs|::store_u64_le(dst, 104, flow.forward.packets);
+    |obs|::store_u64_le(dst, 112, flow.forward.captured);
+    |obs|::store_u64_le(dst, 120, flow.forward.original);
+    |obs|::store_u64_le(dst, 128, flow.forward.payload);
+    |obs|::store_u64_le(dst, 136, flow.forward.truncated);
+    |obs|::store_u64_le(dst, 144, flow.reverse.packets);
+    |obs|::store_u64_le(dst, 152, flow.reverse.captured);
+    |obs|::store_u64_le(dst, 160, flow.reverse.original);
+    |obs|::store_u64_le(dst, 168, flow.reverse.payload);
+    |obs|::store_u64_le(dst, 176, flow.reverse.truncated);
+    |obs|::store_u64_le(dst, 184, 0u64);
+}
+
+public machine decode_flow(
+    bytes: @[u8]
+) -> DecodedFlow
+    requires bytes.length == FLOW_WIRE_SIZE
+    reaches none
+{
+    let flags: u8 = bytes[54];
+    let pad32: u32 = |obs|::load_u32_le(bytes, 100);
+    let pad64: u64 = |obs|::load_u64_le(bytes, 184);
+    transition (flags & 0xc0u8) == 0u8 && bytes[55] == 0u8 && pad32 == 0u32 && pad64 == 0u64 {
+        false -> DecodedFlow { ok: false, .. },
+        true -> build_flow(bytes, flags)
+    }
+
+    machine build_flow(
+        bytes: @[u8],
+        flags: u8
+    ) -> DecodedFlow
+        requires bytes.length == FLOW_WIRE_SIZE
+        reaches none
+    {
+        DecodedFlow {
+            ok: true,
+            flow: |observe|::Conversation {
+                stream: |obs|::load_u64_le(bytes, 0),
+                first: |obs|::load_u64_le(bytes, 8),
+                last: |obs|::load_u64_le(bytes, 16),
+                scope: |observe|::Scope {
+                    section: |obs|::load_u64_le(bytes, 24),
+                    interface_id: |obs|::load_u64_le(bytes, 32)
+                },
+                vlan_stack: |obs|::load_u64_le(bytes, 40),
+                device_index: |obs|::load_u32_le(bytes, 48),
+                version: bytes[52],
+                protocol: bytes[53],
+                a: |packet|::Endpoint {
+                    high: |obs|::load_u64_le(bytes, 56),
+                    low: |obs|::load_u64_le(bytes, 64),
+                    port: load_u16_le(bytes, 72)
+                },
+                b: |packet|::Endpoint {
+                    high: |obs|::load_u64_le(bytes, 80),
+                    low: |obs|::load_u64_le(bytes, 88),
+                    port: load_u16_le(bytes, 74)
+                },
+                forward: |observe|::Counts {
+                    packets: |obs|::load_u64_le(bytes, 104),
+                    captured: |obs|::load_u64_le(bytes, 112),
+                    original: |obs|::load_u64_le(bytes, 120),
+                    payload: |obs|::load_u64_le(bytes, 128),
+                    truncated: |obs|::load_u64_le(bytes, 136),
+                    syn: (flags & FLOW_FLAG_FWD_SYN) != 0u8,
+                    initial: |obs|::load_u32_le(bytes, 76),
+                    fin: (flags & FLOW_FLAG_FWD_FIN) != 0u8
+                },
+                reverse: |observe|::Counts {
+                    packets: |obs|::load_u64_le(bytes, 144),
+                    captured: |obs|::load_u64_le(bytes, 152),
+                    original: |obs|::load_u64_le(bytes, 160),
+                    payload: |obs|::load_u64_le(bytes, 168),
+                    truncated: |obs|::load_u64_le(bytes, 176),
+                    syn: (flags & FLOW_FLAG_REV_SYN) != 0u8,
+                    initial: |obs|::load_u32_le(bytes, 96),
+                    fin: (flags & FLOW_FLAG_REV_FIN) != 0u8
+                },
+                reset: (flags & FLOW_FLAG_RESET) != 0u8,
+                superseded: (flags & FLOW_FLAG_SUPERSEDED) != 0u8
+            }
+        }
+    }
+}

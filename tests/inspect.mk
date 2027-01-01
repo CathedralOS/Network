@@ -139,6 +139,15 @@ inspect:
 	cat tests/replay/dns.pcap | timeout 10 build/inspect/inspect /dev/stdin --session >build/refused.bin 2>/dev/null ; test $$? = 3
 	test ! -s build/refused.bin
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --capacity 0 </dev/null 2>/dev/null ; test $$? = 2
+	rm -f build/session-dns.idx
+	(ulimit -s 3072; printf 'summary\npacket 1\nquit\n' | timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --index-file build/session-dns.idx) >build/session-idx1.jsonl
+	grep -Fq '"index_source":"built"' build/session-idx1.jsonl
+	(ulimit -s 3072; printf 'summary\npacket 1\nquit\n' | timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --index-file build/session-dns.idx) >build/session-idx2.jsonl
+	grep -Fq '"index_source":"loaded"' build/session-idx2.jsonl
+	tail -n +2 build/session-idx1.jsonl >build/session-idx1.body
+	tail -n +2 build/session-idx2.jsonl | cmp - build/session-idx1.body
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --index-file tests/replay/dns.pcap </dev/null >build/refused.bin 2>/dev/null ; test $$? = 5
+	test ! -s build/refused.bin
 	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/application.pcap --decode auto </dev/null) >build/auto.jsonl
 	grep -Fq '"protocol":"http1","provenance":"negotiated","confidence":95,"negotiated":"websocket"' build/auto.jsonl
 	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/application.pcap --decode auto --port-fallback </dev/null) >build/auto-fb.jsonl

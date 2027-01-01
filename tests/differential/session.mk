@@ -88,8 +88,60 @@ check:
 	# 8. Refusals: non-seekable capture pipe exits 3; invalid --session CLI arguments exit 2.
 	status=0; cat tests/replay/dns.pcap | timeout 10 $(INSPECT) /dev/stdin --session >$(D)/refused 2>$(D)/refused.err || status=$$?; \
 	test $$status = 3; test ! -s $(D)/refused
-	for args in '--capacity' '--capacity 0' '--capacity 4194305' '--capacity 8 extra' '--unknown'; do \
+	for args in '--capacity' '--capacity 0' '--capacity 4194305' '--capacity 8 extra' '--index-file' '--index-file a --index-file b' '--unknown'; do \
 	  status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session $$args </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
 	  test $$status = 2; test ! -s $(D)/refused; \
 	done
+	status=0; cat tests/replay/dns.pcap | timeout 10 $(INSPECT) /dev/stdin --session --index-file $(D)/pipe.idx >$(D)/refused 2>$(D)/refused.err || status=$$?; \
+	test $$status = 3; test ! -s $(D)/refused; test ! -e $(D)/pipe.idx
+
+	# 9. Persistent on-disk index (`--index-file PATH`): build, restart reload parity, capacity/fingerprint rebuild, and fail-closed corruption refusal.
+	rm -f $(D)/app.idx $(D)/exp.idx $(D)/mut.idx $(D)/mut.pcap $(D)/corrupt.idx $(D)/corrupt.orig $(D)/trunc.idx $(D)/trunc.orig $(D)/not-idx.pcap
+	# 9a. Build index on Run 1 (`built`) and verify exact OMGIDX01 header magic & closed-form size (192 + 14*64 + 2*192 + 16 = 1488).
+	(ulimit -s 3072; printf 'summary\npacket 1\ntree 2\nbytes 1 0 14\nquery dns\nquery tcp.stream=1 && flow.reverse=true\nconversations\nflow 9\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --index-file $(D)/app.idx) >$(D)/idx-run1.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==14 and .packets==14 and .flows==2 and .index_source=="built"' $(D)/idx-run1.jsonl >/dev/null
+	test "$$(head -c 8 $(D)/app.idx)" = "OMGIDX01"
+	test "$$(stat -c %s $(D)/app.idx)" = 1488
+	# 9b. Reload index on Run 2 (`loaded`) across restart: every response after session_ready is byte-for-byte identical.
+	(ulimit -s 3072; printf 'summary\npacket 1\ntree 2\nbytes 1 0 14\nquery dns\nquery tcp.stream=1 && flow.reverse=true\nconversations\nflow 9\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --index-file $(D)/app.idx) >$(D)/idx-run2.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==14 and .packets==14 and .flows==2 and .index_source=="loaded"' $(D)/idx-run2.jsonl >/dev/null
+	tail -n +2 $(D)/idx-run1.jsonl | cmp - <(tail -n +2 $(D)/idx-run2.jsonl)
+	# 9c. Timeline + follow parity across build/reload on export.pcap.
+	(ulimit -s 3072; printf 'timeline 1000000 3000000\nfollow 1\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/export.pcap --session --index-file $(D)/exp.idx) >$(D)/exp-run1.jsonl
+	(ulimit -s 3072; printf 'timeline 1000000 3000000\nfollow 1\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/export.pcap --session --index-file $(D)/exp.idx) >$(D)/exp-run2.jsonl
+	jq -e 'select(.kind=="session_ready") | .index_source=="built"' $(D)/exp-run1.jsonl >/dev/null
+	jq -e 'select(.kind=="session_ready") | .index_source=="loaded"' $(D)/exp-run2.jsonl >/dev/null
+	tail -n +2 $(D)/exp-run1.jsonl | cmp - <(tail -n +2 $(D)/exp-run2.jsonl)
+	# 9d. Capacity change triggers clean rebuild (`rebuilt`) both down (`--capacity 2`) and back up (`--capacity 64`).
+	(ulimit -s 3072; printf 'summary\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --capacity 2 --index-file $(D)/app.idx) >$(D)/idx-cap2.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==2 and .packets==14 and .truncated==true and .index_source=="rebuilt"' $(D)/idx-cap2.jsonl >/dev/null
+	(ulimit -s 3072; printf 'summary\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --capacity 2 --index-file $(D)/app.idx) >$(D)/idx-cap2-reload.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==2 and .packets==14 and .truncated==true and .index_source=="loaded"' $(D)/idx-cap2-reload.jsonl >/dev/null
+	(ulimit -s 3072; printf 'summary\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --capacity 64 --index-file $(D)/app.idx) >$(D)/idx-cap64.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==14 and .packets==14 and .truncated==false and .index_source=="rebuilt"' $(D)/idx-cap64.jsonl >/dev/null
+	# 9e. Capture modification invalidates SHA-256 fingerprint (both size change and same-size 1-byte tail edit) and triggers rebuild.
+	cp tests/replay/dns.pcap $(D)/mut.pcap
+	(ulimit -s 3072; printf 'summary\nquit\n' | timeout 10 $(INSPECT) $(D)/mut.pcap --session --index-file $(D)/mut.idx) >$(D)/mut1.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==2 and .index_source=="built"' $(D)/mut1.jsonl >/dev/null
+	(ulimit -s 3072; printf 'summary\nquit\n' | timeout 10 $(INSPECT) $(D)/mut.pcap --session --index-file $(D)/mut.idx) >$(D)/mut2.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==2 and .index_source=="loaded"' $(D)/mut2.jsonl >/dev/null
+	python3 -c 'b=bytearray(open("$(D)/mut.pcap","rb").read()); b[-1]^=1; open("$(D)/mut.pcap","wb").write(b)'
+	(ulimit -s 3072; printf 'summary\nquit\n' | timeout 10 $(INSPECT) $(D)/mut.pcap --session --index-file $(D)/mut.idx) >$(D)/mut3.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==2 and .index_source=="rebuilt"' $(D)/mut3.jsonl >/dev/null
+	cp $(FIXTURES)/application.pcap $(D)/mut.pcap
+	(ulimit -s 3072; printf 'summary\nquit\n' | timeout 10 $(INSPECT) $(D)/mut.pcap --session --index-file $(D)/mut.idx) >$(D)/mut4.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==14 and .index_source=="rebuilt"' $(D)/mut4.jsonl >/dev/null
+	# 9f. Fail-closed corruption & non-index file protection: 1-bit flip, truncation, or arbitrary file exits 5 with 0 stdout and NEVER overwrites!
+	cp $(D)/app.idx $(D)/corrupt.idx
+	python3 -c 'b=bytearray(open("$(D)/corrupt.idx","rb").read()); b[250]^=1; open("$(D)/corrupt.idx","wb").write(b)'
+	cp $(D)/corrupt.idx $(D)/corrupt.orig
+	status=0; timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --index-file $(D)/corrupt.idx </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 5; test ! -s $(D)/refused; cmp $(D)/corrupt.idx $(D)/corrupt.orig
+	head -c 1487 $(D)/app.idx >$(D)/trunc.idx
+	cp $(D)/trunc.idx $(D)/trunc.orig
+	status=0; timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --index-file $(D)/trunc.idx </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 5; test ! -s $(D)/refused; cmp $(D)/trunc.idx $(D)/trunc.orig
+	cp tests/replay/dns.pcap $(D)/not-idx.pcap
+	status=0; timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --index-file $(D)/not-idx.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 5; test ! -s $(D)/refused; cmp $(D)/not-idx.pcap tests/replay/dns.pcap
 	@echo "session differential suite passed"

@@ -7,9 +7,11 @@ use file_checks.omg;
 use input.omg;
 use output.omg as out;
 use views/protobuf/session_stream.omg as pb;
+use views/session/index_store.omg as store;
 use views/session/session_commands.omg as cmd;
 use {network_conversations}/observe.omg as flows;
 use {network_conversations}/packet_index.omg as pidx;
+use {network_conversations}/packet_index_wire.omg as idx_wire;
 use {network_packet}/inspect.omg as packet;
 use {network_pcap}/record.omg as rec;
 use {network_query}/display.omg as query;
@@ -57,16 +59,19 @@ public machine run(
     path: @[u8],
     capacity: u64,
     protobuf: bool8,
-    protobuf_in: bool8
+    protobuf_in: bool8,
+    index_file: @[u8]
 ) -> i32
     blocks?
     terminates?
-    reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
 {
+    let index_ok: bool8 = index_file.length == 0 || |obs|::no_nul(index_file);
     let result: i32 = match {
         capacity == 0 || capacity > |pidx|::MAX_CAPACITY -> |diagnostic|::usage(),
         !|obs|::no_nul(path) -> |diagnostic|::fail("inspect: invalid capture path", 3),
-        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf, protobuf_in)
+        !index_ok -> |diagnostic|::fail("inspect: invalid index file path", 3),
+        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf, protobuf_in, index_file)
     };
     result
 
@@ -74,12 +79,13 @@ public machine run(
         capture_path: @[u8] in |paths|::Path,
         capacity: u64,
         protobuf: bool8,
-        protobuf_in: bool8
+        protobuf_in: bool8,
+        index_file: @[u8]
     ) -> i32
         requires capacity > 0 && capacity <= |pidx|::MAX_CAPACITY
         blocks?
         terminates?
-        reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+        reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
     {
         let code: i32 = match |pages|::allocate_zeroed::<SessionWork>(1) {
             |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate session workspace", 4),
@@ -95,7 +101,7 @@ public machine run(
                             true -> {
                                 work_slice[0].protobuf = protobuf;
                                 work_slice[0].protobuf_in = protobuf_in;
-                                blocks? open_and_serve(@mutable work_slice[0], entries, capture_path)
+                                blocks? open_and_serve(@mutable work_slice[0], entries, capture_path, index_file)
                             },
                             false -> |diagnostic|::fail("inspect: session allocation mismatch", 4)
                         };
@@ -114,34 +120,19 @@ public machine run(
 machine open_and_serve(
     work: @mutable SessionWork,
     entries: @mutable [|pidx|::PacketEntry],
-    capture_path: @[u8] in |paths|::Path
+    capture_path: @[u8] in |paths|::Path,
+    index_file: @[u8]
 ) -> i32
+    requires entries.length >= 1 && entries.length <= |pidx|::MAX_CAPACITY
     blocks?
     terminates?
-    reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
 {
     let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
         |fs|::OpenResult::Ok { file } -> {
-            let index_code: i32 = blocks? index_scan(work, entries, file, 0, MAX_SCAN_STEPS);
-            let final_code: i32 = match index_code != 0 {
-                true -> report_open_error(index_code),
-                false -> {
-                    // Verify the capture descriptor supports positioned random-access reads.
-                    let seek_ok: bool8 = match work.summary.indexed > 0 && entries.length > 0 {
-                        true -> blocks? probe_random_read(file, entries[0].file_offset),
-                        false -> true
-                    };
-                    match !seek_ok {
-                        true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
-                        false -> {
-                            emit_ready(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count);
-                            match work.protobuf_in {
-                                true -> blocks? serve_protobuf_loop(work, @entries[..], file, 0),
-                                false -> blocks? serve_loop(work, @entries[..], file, 0)
-                            }
-                        }
-                    }
-                }
+            let final_code: i32 = match index_file.length == 0 {
+                true -> blocks? scan_and_serve(work, entries, file, |idx_wire|::SOURCE_NONE),
+                false -> blocks? serve_with_index_file(work, entries, file, index_file)
             };
             let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
             match {
@@ -153,6 +144,120 @@ machine open_and_serve(
         _ -> |diagnostic|::fail("inspect: unable to open capture file", 3)
     };
     result
+}
+
+machine serve_ready(
+    work: @mutable SessionWork,
+    entries: @[|pidx|::PacketEntry],
+    file: |fs|::File,
+    index_source: u8
+) -> i32
+    blocks?
+    terminates?
+    reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead
+{
+    // Verify the capture descriptor supports positioned random-access reads.
+    let seek_ok: bool8 = match work.summary.indexed > 0 && entries.length > 0 {
+        true -> blocks? probe_random_read(file, entries[0].file_offset),
+        false -> true
+    };
+    let code: i32 = match !seek_ok {
+        true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
+        false -> {
+            emit_ready(@mutable work.line, work.protobuf, @work.summary, entries.length, work.flows_table.count, index_source);
+            match work.protobuf_in {
+                true -> blocks? serve_protobuf_loop(work, entries, file, 0),
+                false -> blocks? serve_loop(work, entries, file, 0)
+            }
+        }
+    };
+    code
+}
+
+machine scan_and_serve(
+    work: @mutable SessionWork,
+    entries: @mutable [|pidx|::PacketEntry],
+    file: |fs|::File,
+    index_source: u8
+) -> i32
+    blocks?
+    terminates?
+    reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead
+{
+    let index_code: i32 = blocks? index_scan(work, entries, file, 0, MAX_SCAN_STEPS);
+    transition index_code != 0 {
+        true -> report_open_error(index_code),
+        false -> blocks? serve_ready(work, @entries[..], file, index_source)
+    }
+}
+
+machine serve_with_index_file(
+    work: @mutable SessionWork,
+    entries: @mutable [|pidx|::PacketEntry],
+    file: |fs|::File,
+    index_file: @[u8]
+) -> i32
+    requires entries.length >= 1 && entries.length <= |pidx|::MAX_CAPACITY
+    blocks?
+    terminates?
+    reaches |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
+{
+    let code: i32 = match !|obs|::no_nul(index_file) {
+        true -> |diagnostic|::fail("inspect: invalid index file path", 3),
+        false -> {
+            let idx_path: @[u8] in |paths|::Path = index_file as + |paths|::Path;
+            let fp_res: |store|::FingerprintResult = blocks? |store|::capture_fingerprint(file, @mutable work.frame_buf[..]);
+            match !fp_res.ok {
+                true ->
+                    match fp_res.not_seekable {
+                        true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
+                        false -> |diagnostic|::fail("inspect: unable to read capture file", 3)
+                    },
+                false -> {
+                    let load_status: u8 = blocks? |store|::try_load_index(
+                        idx_path,
+                        @fp_res.fingerprint,
+                        entries.length,
+                        @mutable work.summary,
+                        entries,
+                        @mutable work.flows_table,
+                        @mutable work.frame_buf[..]
+                    );
+                    match {
+                        load_status == |store|::LOAD_REUSED -> blocks? serve_ready(work, @entries[..], file, |idx_wire|::SOURCE_LOADED),
+                        load_status == |store|::LOAD_CORRUPT -> |diagnostic|::fail("inspect: invalid or corrupted index file", 5),
+                        load_status == |store|::LOAD_IO_ERROR -> |diagnostic|::fail("inspect: unable to read index file", 3),
+                        _ -> {
+                            let index_code: i32 = blocks? index_scan(work, entries, file, 0, MAX_SCAN_STEPS);
+                            match index_code != 0 {
+                                true -> report_open_error(index_code),
+                                false -> {
+                                    let saved: bool8 = blocks? |store|::save_index(
+                                        idx_path,
+                                        @fp_res.fingerprint,
+                                        entries.length,
+                                        @work.summary,
+                                        @entries[..],
+                                        @work.flows_table,
+                                        @mutable work.frame_buf[..]
+                                    );
+                                    let src: u8 = match load_status == |store|::LOAD_STALE {
+                                        true -> |idx_wire|::SOURCE_REBUILT,
+                                        false -> |idx_wire|::SOURCE_BUILT
+                                    };
+                                    match !saved {
+                                        true -> |diagnostic|::fail("inspect: unable to write index file", 3),
+                                        false -> blocks? serve_ready(work, @entries[..], file, src)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    code
 }
 
 machine report_open_error(
@@ -1328,11 +1433,12 @@ machine emit_ready(
     protobuf: bool8,
     summary: @|pidx|::IndexSummary,
     capacity: u64,
-    flows_count: u64
+    flows_count: u64,
+    index_source: u8
 )
     reaches |io|::StandardOutput
 {
-    emit_meta(line, protobuf, true, "session_ready", summary, capacity, flows_count);
+    emit_meta(line, protobuf, true, "session_ready", summary, capacity, flows_count, index_source);
 }
 
 machine emit_summary(
@@ -1344,7 +1450,7 @@ machine emit_summary(
 )
     reaches |io|::StandardOutput
 {
-    emit_meta(line, protobuf, false, "session_summary", summary, capacity, flows_count);
+    emit_meta(line, protobuf, false, "session_summary", summary, capacity, flows_count, |idx_wire|::SOURCE_NONE);
 }
 
 machine emit_meta(
@@ -1354,13 +1460,14 @@ machine emit_meta(
     kind: @[u8],
     summary: @|pidx|::IndexSummary,
     capacity: u64,
-    flows_count: u64
+    flows_count: u64,
+    index_source: u8
 )
     reaches |io|::StandardOutput
 {
     match protobuf {
         true -> {
-            _ = |pb|::emit_session_meta(line, is_ready, summary, capacity, flows_count);
+            _ = |pb|::emit_session_meta(line, is_ready, summary, capacity, flows_count, index_source);
         },
         false -> {
             |out|::begin(line, kind);
@@ -1386,6 +1493,14 @@ machine emit_meta(
                 false -> {
                     |out|::text(line, ",\"first_time\":null,\"last_time\":null");
                 }
+            };
+            match is_ready && index_source != |idx_wire|::SOURCE_NONE {
+                true -> {
+                    |out|::text(line, ",\"index_source\":\"");
+                    |out|::text(line, |idx_wire|::source_label(index_source));
+                    |out|::text(line, "\"");
+                },
+                false -> {}
             };
             json_end(line);
         }
