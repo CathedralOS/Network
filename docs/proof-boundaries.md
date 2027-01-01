@@ -4,7 +4,7 @@ Network proves protocol security, conservation, exclusivity, and framing
 invariants directly in pure Omega (`reaches none`) with
 `omega --check --verify`. Every theorem listed below runs on the pinned
 compiler baseline
-[Omega 6a802882](https://github.com/CathedralOS/Omega/commit/6a8028823f5a6c5adf19ac093d10ba31d59af196).
+[Omega 2965ac6a](https://github.com/CathedralOS/Omega/commit/2965ac6a1a0197449391b33f8889a96f5e6326a8).
 Recheck the boundary examples when advancing the compiler pin.
 
 ## Machine-proved protocol invariants
@@ -33,7 +33,7 @@ to re-verify every contract below.
 
 ## Where the functional proofs stop
 
-These boundaries were observed on Omega `3e610ba3`–`6a802882`. Each
+These boundaries were observed on Omega `3e610ba3`–`2965ac6a`. Each
 section records the exact construct that stopped verification and the design
 used to keep the contract sound without weakening any obligation.
 
@@ -92,10 +92,10 @@ strict inequalities over `embed(b0)`.
 
 ### `old(...)` across mutually recursive tail calls (and resolved `#30816`)
 
-1. **Resolved on Omega `6a802882` (`#30816`):** Earlier Omega pins (`d3136856`)
+1. **Resolved on Omega `2965ac6a` (`#30816`):** Earlier Omega pins (`d3136856`)
    rejected `old(bool8)` and `old(place) in Enum::Case` (`StructuralCaseSubject`).
    Both are now fixed upstream ([Omega #30816](https://github.com/CathedralOS/Omega/issues/30816)),
-   unblocking `Cryptography 7409b88` alongside Omega `6a802882`.
+   unblocking `Cryptography 7409b88` alongside Omega `2965ac6a`.
 2. **`old(...)` across mutually recursive tail calls:** Loops expressed as
    mutually recursive tail-calling machines (such as `evict_loop`/`step_evict`,
    `compact_step`/`compact_one`, and `feed_loop`/`step_instruction` in
@@ -122,7 +122,7 @@ Saturating operators (`+|`, `-|`) are opaque to exact equality goals in
 conservation is required, code proves the upper bound first and uses exact
 `+` / `-` or `embed(...)` sums.
 
-Finally, Omega contracts on `6a802882` do not provide a general `forall`
+Finally, Omega contracts on `2965ac6a` do not provide a general `forall`
 quantifier over arbitrary-length dynamic slices `@[u8]`. Byte-for-byte
 content properties (such as ring-buffer payload fidelity across wrap-around,
 full reassembled payload byte identity, and decrypted HTTP/2 / HTTP/3 record
@@ -142,7 +142,7 @@ streams) are therefore verified through a layered combination of:
 On Omega `d3136856`, `omega build --compare-tests` aborted on the Psi engine
 when interpreting `Cryptography/native/wipe.omg` (`FieldAccess::External`
 observable writes; [Omega #30881](https://github.com/CathedralOS/Omega/issues/30881)).
-On Omega `6a802882`, `#30881` is resolved: [clients/tls13_hybrid](../clients/tls13_hybrid/README.md)
+On Omega `2965ac6a`, `#30881` is resolved: [clients/tls13_hybrid](../clients/tls13_hybrid/README.md)
 now runs inside `make verify` with full Native and Psi `--compare-tests`
 agreement (1/1 Native+Psi) alongside its six-target `omega --check --verify`
 and native [tests/native_tls13](../tests/native_tls13/Makefile) checks.
