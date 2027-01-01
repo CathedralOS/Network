@@ -1,4 +1,5 @@
-// Pure RFC 5764 DTLS-SRTP `use_srtp` extension codec and §4.2 keying material slicer (`reaches none`).
+// Pure RFC 5764 DTLS-SRTP `use_srtp` extension codec, §4.2 keying material slicer,
+// and §5.1.2 / RFC 7983 first-byte STUN/DTLS/RTP-RTCP demultiplexer (`reaches none`).
 use {network_internet}/bytes.omg as be;
 use {omega}/language/core/collections/slice.omg;
 
@@ -13,6 +14,12 @@ public const SRTP_AEAD_AES_256_GCM: u16 = 0x0008;
 public const OK: u8 = 1;
 public const INVALID: u8 = 2;
 public const UNSUPPORTED: u8 = 3;
+
+// RFC 5764 §5.1.2 / RFC 7983 multiplexed UDP first-byte classes
+public const DEMUX_UNKNOWN: u8 = 0;
+public const DEMUX_STUN: u8 = 1;
+public const DEMUX_DTLS: u8 = 2;
+public const DEMUX_RTP_RTCP: u8 = 3;
 
 public data UseSrtpExt [copy] {
     status: u8;
@@ -32,13 +39,30 @@ public data SrtpKeySet [copy] {
     server_write_salt: [u8; 14];
 }
 
+// RFC 5764 §5.1.2 / RFC 7983 single-byte protocol demultiplexing on an ICE UDP socket.
+public machine demux_datagram(
+    first_byte: u8
+) -> u8
+    ensures (first_byte <= 3u8) == (result == DEMUX_STUN)
+    ensures (first_byte >= 20u8 && first_byte <= 63u8) == (result == DEMUX_DTLS)
+    ensures (first_byte >= 128u8 && first_byte <= 191u8) == (result == DEMUX_RTP_RTCP)
+    reaches none
+{
+    transition {
+        first_byte <= 3u8 -> DEMUX_STUN,
+        first_byte >= 20u8 && first_byte <= 63u8 -> DEMUX_DTLS,
+        first_byte >= 128u8 && first_byte <= 191u8 -> DEMUX_RTP_RTCP,
+        _ -> DEMUX_UNKNOWN
+    }
+}
+
 // Serialize RFC 5764 §4.1.1 use_srtp extension body (without the 4-byte TLS extension header).
 // Wire format: 2-byte profiles_len (2*N), N*2-byte profile IDs, 1-byte mki_len (0).
 public machine write_use_srtp_ext(
     out: @mutable [u8],
     profiles: @[u16]
 ) -> u64
-    ensures result <= out.length
+    ensures result <= out.length && (result == 0 || (result >= 5 && result <= 19))
     reaches none
 {
     let n: u64 = profiles.length;
@@ -86,9 +110,10 @@ public machine write_use_srtp_ext(
 public machine parse_use_srtp_ext(
     bytes: @[u8]
 ) -> UseSrtpExt
+    ensures result.status != OK || (result.profile_count >= 1 && result.profile_count <= 8)
+    ensures result.status == OK || result.profile_count == 0
     reaches none
 {
-    mutable ext: UseSrtpExt;
     let have3: bool8 = bytes.length >= 3;
     let plist_len: u64 = match have3 {
         true -> |be|::word(bytes, 0) as u64,
@@ -102,19 +127,27 @@ public machine parse_use_srtp_ext(
     };
     let exact_len: bool8 = valid_hdr && bytes.length == 3 + plist_len + (mki_len as u64);
     let count: u64 = plist_len / 2;
-    let ok_all: bool8 = exact_len && count <= 8 && bytes.length >= 2 + count * 2;
-    match !ok_all {
-        true -> {
-            ext.status = INVALID;
-        },
-        false -> {
-            read_profiles(bytes, @mutable ext, 0, count);
-            ext.profile_count = count;
-            ext.mki_length = mki_len;
-            ext.status = OK;
-        }
-    };
-    ext
+    let ok_all: bool8 = exact_len && count >= 1 && count <= 8 && bytes.length >= 2 + count * 2;
+    transition ok_all {
+        true -> parse_ok(bytes, count, mki_len),
+        false -> UseSrtpExt { status: INVALID, profile_count: 0, .. }
+    }
+
+    machine parse_ok(
+        src: @[u8],
+        count: u64,
+        mki_len: u8
+    ) -> UseSrtpExt
+        requires count >= 1 && count <= 8 && src.length >= 2 + count * 2
+        ensures result.status == OK && result.profile_count >= 1 && result.profile_count <= 8
+    {
+        mutable ext: UseSrtpExt;
+        read_profiles(src, @mutable ext, 0, count);
+        ext.profile_count = count;
+        ext.mki_length = mki_len;
+        ext.status = OK;
+        ext
+    }
 
     machine read_profiles(
         src: @[u8],
@@ -145,10 +178,11 @@ public machine slice_srtp_keys(
     profile: u16,
     exporter_material: @[u8]
 ) -> SrtpKeySet
+    ensures result.status != OK
+        || ((result.key_length == 16 || result.key_length == 32) && (result.salt_length == 12 || result.salt_length == 14) && result.key_length * 2 + result.salt_length * 2 <= exporter_material.length)
+    ensures result.status == OK || (result.key_length == 0 && result.salt_length == 0)
     reaches none
 {
-    mutable ks: SrtpKeySet;
-    ks.profile = profile;
     let klen: u64 = match {
         profile == SRTP_AES128_CM_HMAC_SHA1_80 || profile == SRTP_AES128_CM_HMAC_SHA1_32 || profile == SRTP_AEAD_AES_128_GCM -> 16,
         profile == SRTP_AEAD_AES_256_GCM -> 32,
@@ -160,25 +194,66 @@ public machine slice_srtp_keys(
         _ -> 0
     };
     let needed: u64 = klen * 2 + slen * 2;
-    match {
-        klen == 0 -> {
-            ks.status = UNSUPPORTED;
-        },
-        exporter_material.length < needed -> {
-            ks.status = INVALID;
-        },
-        _ -> {
-            let c1: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.client_write_key[..], 0, 0, klen);
-            let c2: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.server_write_key[..], klen, 0, klen);
-            let c3: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.client_write_salt[..], klen * 2, 0, slen);
-            let c4: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.server_write_salt[..], klen * 2 + slen, 0, slen);
-            ks.key_length = klen;
-            ks.salt_length = slen;
-            ks.status = match c1 && c2 && c3 && c4 {
-                true -> OK,
-                false -> INVALID
-            };
+    transition {
+        klen == 0 -> SrtpKeySet {
+                status: UNSUPPORTED,
+                profile: profile,
+                key_length: 0,
+                salt_length: 0,
+                ..
+            },
+        exporter_material.length < needed -> SrtpKeySet {
+                status: INVALID,
+                profile: profile,
+                key_length: 0,
+                salt_length: 0,
+                ..
+            },
+        _ -> copy_keys(profile, exporter_material, klen, slen)
+    }
+
+    machine copy_keys(
+        profile: u16,
+        exporter_material: @[u8],
+        klen: u64,
+        slen: u64
+    ) -> SrtpKeySet
+        requires (klen == 16 || klen == 32) && (slen == 12 || slen == 14) && klen * 2 + slen * 2 <= exporter_material.length
+        ensures result.status != OK
+            || ((result.key_length == 16 || result.key_length == 32) && (result.salt_length == 12 || result.salt_length == 14) && result.key_length * 2 + result.salt_length * 2 <= exporter_material.length)
+        ensures result.status == OK || (result.key_length == 0 && result.salt_length == 0)
+    {
+        mutable ks: SrtpKeySet;
+        let c1: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.client_write_key[..], 0, 0, klen);
+        let c2: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.server_write_key[..], klen, 0, klen);
+        let c3: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.client_write_salt[..], klen * 2, 0, slen);
+        let c4: bool8 = |slice|::copy_range::<u8>(exporter_material, @mutable ks.server_write_salt[..], klen * 2 + slen, 0, slen);
+        transition c1 && c2 && c3 && c4 {
+            true -> finish_ok(ks, profile, klen, slen),
+            false -> SrtpKeySet {
+                    status: INVALID,
+                    profile: profile,
+                    key_length: 0,
+                    salt_length: 0,
+                    ..
+                }
         }
-    };
-    ks
+    }
+
+    machine finish_ok(
+        base: SrtpKeySet,
+        profile: u16,
+        klen: u64,
+        slen: u64
+    ) -> SrtpKeySet
+        requires (klen == 16 || klen == 32) && (slen == 12 || slen == 14)
+        ensures result.status == OK && result.key_length == klen && result.salt_length == slen
+    {
+        mutable ks: SrtpKeySet = base;
+        ks.profile = profile;
+        ks.key_length = klen;
+        ks.salt_length = slen;
+        ks.status = OK;
+        ks
+    }
 }
