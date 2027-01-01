@@ -4,7 +4,7 @@ Network proves protocol security, conservation, exclusivity, and framing
 invariants directly in pure Omega (`reaches none`) with
 `omega --check --verify`. Every theorem listed below runs on the pinned
 compiler baseline
-[Omega e721410a](https://github.com/CathedralOS/Omega/commit/e721410a29aefc1cb673fc643f1cc3872dabc81d).
+[Omega 8e2992f8](https://github.com/CathedralOS/Omega/commit/8e2992f8d01e7fd2354aea6206c631e20e266b02).
 Recheck the boundary examples when advancing the compiler pin.
 
 ## Machine-proved protocol invariants
@@ -33,7 +33,7 @@ to re-verify every contract below.
 
 ## Where the functional proofs stop
 
-These boundaries were observed on Omega `3e610ba3`–`e721410a`. Each
+These boundaries were observed on Omega `3e610ba3`–`8e2992f8`. Each
 section records the exact construct that stopped verification and the design
 used to keep the contract sound without weakening any obligation.
 
