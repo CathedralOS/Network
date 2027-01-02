@@ -27,17 +27,31 @@ via `AF_PACKET` `SOCK_RAW` (no `/dev/net/tun` required).
 6. **Live RFC 2018/6675 SACK Download Loss Recovery (2 MiB, 3 dropped Linux
    segments):** verifies Omega's coalesced SACK block emission (`tcp.options.sack_le`
    and `tcp.options.sack_re`) and scaled receive window (> 65,535 B) via TShark.
+7. **Live Passive High-BDP Server (`passive_srv_2m`, 2 MiB bidirectional, 1 MiB
+   rings, `wscale=5`):** Omega listens passively and accepts a real Linux kernel
+   TCP client, negotiating `wscale=5`, `SACK-Permitted`, and RFC 3168 ECN
+   (`SYN-ACK+ECE`, `ECT(0)` on server response data), verifying 1 MiB client ->
+   server and 1 MiB server -> client across `CloseWait -> LastAck -> Closed`
+   with TShark checking 0 bad checksums and scaled windows > 65,535 B.
+8. **Live Stateless RFC 4987 SYN-Cookie Flood Defense (`syncookie_flood_1m`,
+   1 MiB bidirectional):** blasts Omega's stateless SYN-cookie listener with 64
+   spoofed SYNs (`198.51.100.1..64`) + 16 forged 3rd-handshake ACKs while
+   allocating 0 endpoint slots (`forged_acks=16`, `syn_cookies=65`, `slots=1`),
+   then accepts a real Linux kernel TCP client via `open_from_syn_cookie` for
+   1 MiB byte-verified bidirectional transfer with TShark verifying all 65
+   stateless SYN-ACKs (`MSS=1460`, 0 bad IPv4/TCP checksums).
 
 ## Route
 
 - [`build.omg`](build.omg): builds `tcp_high_bdp` with explicit `PacketLink`
-  `AF_PACKET` bindings and `{system}` time/argument/console services.
+  `AF_PACKET` bindings, `stack/sockets` (`syn_cookie`), and `{system}`
+  time/argument/console services.
 - [`link.omg`](link.omg): minimal Linux `AF_PACKET` `SOCK_RAW` boundary trait.
 - [`main.omg`](main.omg): pure-Omega Ethernet + ARP + IPv4 + `ScalableEndpoint`
-  station with 16-segment `poll_batch` emission and deterministic drop injection.
-- [`peer.py`](peer.py): isolated Linux kernel TCP sink/sender and `SIOCETHTOOL`
-  offload disable helper.
-- [`Makefile`](Makefile): runs all 6 live scenarios under `ulimit -s 6144` and
+  active client, passive server, and stateless RFC 4987 SYN-cookie listener.
+- [`peer.py`](peer.py): isolated Linux kernel TCP sink/sender/client, raw
+  SYN-flood + forged-ACK generator, and `SIOCETHTOOL` offload disable helper.
+- [`Makefile`](Makefile): runs all 8 live scenarios under `ulimit -s 6144` and
   runs TShark differential assertions.
 
 ## Run

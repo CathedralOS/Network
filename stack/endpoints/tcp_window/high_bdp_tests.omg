@@ -408,3 +408,126 @@ machine test_fin_lifecycle_and_sack_coalescing()
         }
     }
 }
+
+machine test_stateless_syn_cookie_open_and_teardown()
+    satisfies HighBdpTests::run
+{
+    let client_ip: |addr|::IP = |addr|::ipv4(0x0a000001u32);
+    let server_ip: |addr|::IP = |addr|::ipv4(0x0a000002u32);
+    let c_path: |base_conn|::Path = |base_conn|::Path {
+        local: client_ip,
+        remote: server_ip,
+        local_port: 44200,
+        remote_port: 8445
+    };
+    let s_path: |base_conn|::Path = |base_conn|::Path {
+        local: server_ip,
+        remote: client_ip,
+        local_port: 8445,
+        remote_port: 44200
+    };
+    mutable c_tx: [u8; 16384];
+    mutable c_rx: [u8; 16384];
+    mutable c_rxp: [bool8; 16384];
+    mutable s_tx: [u8; 16384];
+    mutable s_rx: [u8; 16384];
+    mutable s_rxp: [bool8; 16384];
+    mutable client: |sc|::ScalableEndpoint;
+    mutable server: |sc|::ScalableEndpoint;
+
+    // Client opens actively with WScale/ECN/SACK enabled; server has ZERO state allocated!
+    check(|sc|::open(@mutable client, c_path, 0x10000000u32, false, 16384, 16384, 1500, |cc|::ALGO_CUBIC, true, true, true));
+    let syn: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 10);
+    let syn_hdr: |tcp|::View = |tcp|::decode(@syn.bytes[0..syn.size]);
+    check(syn_hdr.status == |tcp|::OK && (syn_hdr.flags & |tcp|::SYN) != 0);
+
+    // Server emits stateless 24-byte SYN-ACK (with cookie ISN) without touching `server`.
+    let cookie_isn: u32 = 0x5a3c0001u32;
+    mutable short_buf: [u8; 16];
+    check(|sc|::encode_stateless_syn_ack(@mutable short_buf[..], s_path, cookie_isn, syn_hdr.sequence, 1460, 16384) == 0);
+    mutable sa_buf: [u8; 32];
+    let sa_len: u64 = |sc|::encode_stateless_syn_ack(@mutable sa_buf[..], s_path, cookie_isn, syn_hdr.sequence, 1460, 16384);
+    check(sa_len == 24);
+    check(|tcp|::verify_ipv4(@sa_buf[0..sa_len], 0x0a000002u32, 0x0a000001u32) == |tcp|::VALID);
+
+    // Client accepts stateless SYN-ACK -> Open with unscaled window (no WScale/SACK/ECN), emits 3rd ACK.
+    let c_st: |base_conn|::Status = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @sa_buf[0..sa_len], false, 12);
+    check(c_st in |base_conn|::Status::Accepted);
+    check((client.phase in |base_conn|::Phase::Open) && !client.wscale.negotiated && !client.ecn.negotiated && !client.rx.selective);
+    let ack3: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 12);
+    let a3_hdr: |tcp|::View = |tcp|::decode(@ack3.bytes[0..ack3.size]);
+    check(a3_hdr.acknowledgment == (cookie_isn +% 1) && a3_hdr.sequence == (syn_hdr.sequence +% 1));
+
+    // Invalid MSS or non-power-of-two ring must be refused by open_from_syn_cookie.
+    check(!|sc|::open_from_syn_cookie(@mutable server, s_path, cookie_isn, a3_hdr.sequence, 100, a3_hdr.window, 16384, 16384, |cc|::ALGO_CUBIC));
+    check(!|sc|::open_from_syn_cookie(@mutable server, s_path, cookie_isn, a3_hdr.sequence, 1460, a3_hdr.window, 10000, 16384, |cc|::ALGO_CUBIC));
+    check(server.phase in |base_conn|::Phase::Closed);
+
+    // Valid cookie materializes server directly in Phase::Open!
+    check(|sc|::open_from_syn_cookie(@mutable server, s_path, cookie_isn, a3_hdr.sequence, 1460, a3_hdr.window, 16384, 16384, |cc|::ALGO_CUBIC));
+    check((server.phase in |base_conn|::Phase::Open) && !server.wscale.negotiated && !server.ecn.negotiated && !server.rx.selective);
+    // Re-opening an already Open endpoint must be refused.
+    check(!|sc|::open_from_syn_cookie(@mutable server, s_path, cookie_isn, a3_hdr.sequence, 1460, a3_hdr.window, 16384, 16384, |cc|::ALGO_CUBIC));
+
+    // Bidirectional data exchange + clean 4-way FIN teardown!
+    mutable tx_msg: [u8; 2048];
+    fill_pattern(@mutable tx_msg[..], 0);
+    check(|sc|::write(@mutable client, @mutable c_tx[..], @tx_msg[..]) == 2048);
+    let b1: |sc|::SegmentBatch = |sc|::poll_batch(@mutable client, @c_tx[..], 20, 4);
+    check(b1.count == 2);
+    deliver_from_cookie(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @b1, 0, 21);
+    mutable rx_msg: [u8; 2048];
+    check(|sc|::read(@mutable server, @s_rx[..], @mutable s_rxp[..], @mutable rx_msg[..]) == 2048);
+    check(rx_msg[0] == 0u8 && rx_msg[255] == 255u8 && rx_msg[2047] == 255u8);
+
+    // Server sends reply back to client and closes cleanly.
+    check(|sc|::write(@mutable server, @mutable s_tx[..], @rx_msg[0..512]) == 512);
+    check(|sc|::shutdown_write(@mutable server));
+    let s_data: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 25);
+    _ = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @s_data.bytes[0..s_data.size], false, 26);
+    mutable c_got: [u8; 512];
+    check(|sc|::read(@mutable client, @c_rx[..], @mutable c_rxp[..], @mutable c_got[..]) == 512);
+    check(c_got[0] == 0u8 && c_got[511] == 255u8);
+
+    let s_fin: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 27);
+    check(server.phase in |base_conn|::Phase::FinWait1);
+    _ = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @s_fin.bytes[0..s_fin.size], false, 28);
+    check(client.phase in |base_conn|::Phase::CloseWait);
+    check(|sc|::shutdown_write(@mutable client));
+    let c_fin: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 29);
+    check(client.phase in |base_conn|::Phase::LastAck);
+    _ = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @c_fin.bytes[0..c_fin.size], false, 30);
+    check(server.phase in |base_conn|::Phase::TimeWait);
+    let final_ack: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 31);
+    _ = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @final_ack.bytes[0..final_ack.size], false, 32);
+    check(client.phase in |base_conn|::Phase::Closed);
+
+    machine deliver_from_cookie(
+        server: @mutable |sc|::ScalableEndpoint,
+        s_rx: @mutable [u8],
+        s_rxp: @mutable [bool8],
+        batch: @|sc|::SegmentBatch,
+        idx: u64,
+        now_ms: u64
+    )
+        requires idx <= batch.count && batch.count <= |sc|::MAX_BATCH_SEGMENTS
+        terminates by batch.count - idx
+    {
+        match idx < batch.count {
+            true -> {
+                let sz: u64 = batch.segments[idx].size;
+                match sz > 0 && sz <= |sc|::MAX_SEGMENT_BYTES {
+                    true -> {
+                        _ = |sc|::input_with_ecn(server, s_rx, s_rxp, @batch.segments[idx].bytes[0..sz], false, now_ms);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx >= batch.count {
+            true -> {},
+            false -> deliver_from_cookie(server, s_rx, s_rxp, batch, idx + 1, now_ms)
+        }
+    }
+}

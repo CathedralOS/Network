@@ -14,6 +14,8 @@ use {network_arp}/wire.omg as arp;
 use {network_ethernet}/wire.omg as eth;
 use {network_internet}/address.omg as addr;
 use {network_ipv4}/wire.omg as ipv4;
+use {network_sockets}/syn_cookie.omg;
+use {network_tcp}/options.omg as tcp_opt;
 use {network_tcp}/wire.omg as tcp;
 use {network_tcp_window}/congestion.omg as cc;
 use {network_tcp_window}/connection.omg as base_conn;
@@ -40,6 +42,8 @@ const SO_RCVBUF: i32 = 8;
 
 const MODE_UPLOAD: u8 = 1;
 const MODE_DOWNLOAD: u8 = 2;
+const MODE_PASSIVE_SRV: u8 = 3;
+const MODE_SYNCOOKIE_SRV: u8 = 4;
 
 const MAX_RING: u64 = 1048576; // 1 MiB max caller-sized ring (3 MiB total arena, < 6 MiB stack)
 const CHUNK_SIZE: u64 = 65536;
@@ -54,8 +58,16 @@ data Station {
     tx_frame: [u8; 1600];
     ring_size: u64;
     mode: u8;
+    algo: u8;
+    listen_port: u16;
     drop_enabled: bool8;
+    slot_allocated: bool8;
+    slots_allocated: u64;
+    syn_cookies_sent: u64;
+    forged_acks_rejected: u64;
+    cookie_secret: |syn_cookie|::Secret;
     total_bytes: u64;
+    rx_bytes_done: u64;
     bytes_done: u64;
     fin_requested: bool8;
     ip_id: u16;
@@ -464,6 +476,91 @@ machine flush_tx(
     }
 }
 
+machine extract_syn_mss(
+    opts: @[u8]
+) -> u16
+    ensures result >= 536u16 && result <= 1460u16
+    reaches none
+{
+    walk(opts, 0, 536u16, 41)
+
+    machine walk(
+        opts: @[u8],
+        at: u64,
+        best: u16,
+        fuel: u64
+    ) -> u16
+        requires best >= 536u16 && best <= 1460u16
+        ensures result >= 536u16 && result <= 1460u16
+        terminates by fuel
+    {
+        let item: |tcp_opt|::Option = |tcp_opt|::read(opts, at);
+        let next_best: u16 = match item.status == |tcp_opt|::OK && item.kind == |tcp_opt|::MSS {
+            true ->
+                match {
+                    item.value < 536u32 -> 536u16,
+                    item.value > 1460u32 -> 1460u16,
+                    _ -> item.value as u16
+                },
+            false -> best
+        };
+        transition {
+            fuel == 0 || item.status != |tcp_opt|::OK || item.next <= at -> next_best,
+            _ -> walk(opts, item.next, next_best, fuel - 1)
+        }
+    }
+}
+
+machine send_raw_tcp_v4(
+    fd: i32,
+    st: @mutable Station,
+    dst_mac: u64,
+    dst_ip: u32,
+    seg: @[u8]
+)
+    reaches |link|::PacketLinkAuthority
+{
+    let sz: u64 = seg.length;
+    match sz >= 20 && sz <= |sc|::MAX_SEGMENT_BYTES {
+        true -> {
+            let eh: u64 = |eth|::encode_header(
+                @mutable st.tx_frame[0..14],
+                |eth|::View {
+                    source: OMEGA_MAC,
+                    destination: dst_mac,
+                    ether_type: 0x0800u16,
+                    tag_count: 0,
+                    ..
+                }
+            );
+            st.ip_id = st.ip_id +% 1u16;
+            let ih: u64 = |ipv4|::encode_header(
+                @mutable st.tx_frame[14..34],
+                |ipv4|::View {
+                    source: OMEGA_IP,
+                    destination: dst_ip,
+                    protocol: 6u8,
+                    ttl: 64u8,
+                    traffic_class: 0u8,
+                    identification: st.ip_id,
+                    dont_fragment: true,
+                    ..
+                },
+                sz
+            );
+            match eh == 14 && ih == 20 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(seg, @mutable st.tx_frame[..], 0, 34, sz);
+                    _ = |link|::PacketLink::send(fd, @st.tx_frame, 34 + sz, 0);
+                    st.tx_segs = st.tx_segs +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
 machine handle_rx_frame(
     fd: i32,
     st: @mutable Station,
@@ -489,46 +586,15 @@ machine handle_rx_frame(
                 },
                 ev.ether_type == 0x0800u16 -> {
                     let iv: |ipv4|::View = |ipv4|::decode(@st.rx_frame[ev.header_length..n]);
-                    let ip_ok: bool8 = iv.status == |ipv4|::OK && iv.protocol == 6u8 && iv.source == LINUX_IP && iv.destination == OMEGA_IP && iv.checksum_valid
+                    let allow_any_src: bool8 = st.mode == MODE_SYNCOOKIE_SRV && !st.slot_allocated;
+                    let src_ok: bool8 = allow_any_src || iv.source == LINUX_IP;
+                    let ip_ok: bool8 = iv.status == |ipv4|::OK && iv.protocol == 6u8 && src_ok && iv.destination == OMEGA_IP && iv.checksum_valid
                         && !iv.fragmented && ev.header_length + iv.total_length <= n;
                     match ip_ok {
                         true -> {
                             let seg_start: u64 = ev.header_length + iv.header_length;
                             let seg_end: u64 = ev.header_length + iv.total_length;
-                            let seg_len: u64 = seg_end - seg_start;
-                            let ip_ce: bool8 = (iv.traffic_class & 3u8) == 3u8;
-                            let tv: |tcp|::View = |tcp|::decode(@st.rx_frame[seg_start..seg_end]);
-                            let is_rx_data: bool8 = tv.status == |tcp|::OK && tv.source_port == st.ep.path.remote_port && tv.destination_port == st.ep.path.local_port
-                                && seg_len > tv.header_length;
-                            match is_rx_data {
-                                true -> {
-                                    st.rx_data_segs = st.rx_data_segs +| 1;
-                                },
-                                false -> {}
-                            };
-                            let should_drop: bool8 = st.drop_enabled && st.mode == MODE_DOWNLOAD && is_rx_data && (st.rx_data_segs == 20 || st.rx_data_segs == 22
-                                || st.rx_data_segs == 24);
-                            match should_drop {
-                                true -> {
-                                    st.dropped_segs = st.dropped_segs +| 1;
-                                },
-                                false -> {
-                                    let res: |base_conn|::Status = |sc|::input_with_ecn(
-                                        @mutable st.ep,
-                                        @mutable st.rx_ring[0..ring_size],
-                                        @mutable st.rx_present[0..ring_size],
-                                        @st.rx_frame[seg_start..seg_end],
-                                        ip_ce,
-                                        t_ms
-                                    );
-                                    match res in |base_conn|::Status::Accepted {
-                                        true -> {
-                                            st.rx_segs = st.rx_segs +| 1;
-                                        },
-                                        false -> {}
-                                    };
-                                }
-                            };
+                            handle_ipv4_tcp(fd, st, ring_size, ev.source, iv.source, seg_start, seg_end, (iv.traffic_class & 3u8) == 3u8, t_ms);
                         },
                         false -> {}
                     };
@@ -537,6 +603,234 @@ machine handle_rx_frame(
             },
         false -> {}
     };
+
+    machine handle_ipv4_tcp(
+        fd: i32,
+        st: @mutable Station,
+        ring_size: u64,
+        src_mac: u64,
+        src_ip: u32,
+        seg_start: u64,
+        seg_end: u64,
+        ip_ce: bool8,
+        t_ms: u64
+    )
+        requires seg_start <= seg_end && seg_end <= 2048 && ring_size <= MAX_RING
+        reaches |link|::PacketLinkAuthority
+    {
+        let seg_len: u64 = seg_end - seg_start;
+        let tv: |tcp|::View = |tcp|::decode(@st.rx_frame[seg_start..seg_end]);
+        match !st.slot_allocated && st.mode == MODE_PASSIVE_SRV {
+            true -> handle_passive_listen(st, ring_size, src_ip, seg_start, seg_end, tv, ip_ce, t_ms),
+            false ->
+                match !st.slot_allocated && st.mode == MODE_SYNCOOKIE_SRV {
+                    true -> handle_syncookie_listen(fd, st, ring_size, src_mac, src_ip, seg_start, seg_end, seg_len, tv, ip_ce, t_ms),
+                    false -> handle_connected_tcp(st, ring_size, seg_start, seg_end, seg_len, tv, ip_ce, t_ms)
+                }
+        };
+    }
+
+    machine handle_passive_listen(
+        st: @mutable Station,
+        ring_size: u64,
+        src_ip: u32,
+        seg_start: u64,
+        seg_end: u64,
+        tv: |tcp|::View,
+        ip_ce: bool8,
+        t_ms: u64
+    )
+        requires seg_start <= seg_end && seg_end <= 2048 && ring_size <= MAX_RING
+        reaches none
+    {
+        let csum_ok: bool8 = |tcp|::verify_ipv4(@st.rx_frame[seg_start..seg_end], src_ip, OMEGA_IP) == |tcp|::VALID;
+        let is_syn: bool8 = tv.status == |tcp|::OK && csum_ok && tv.destination_port == st.listen_port && tv.source_port != 0 && (tv.flags & |tcp|::SYN) != 0
+            && (tv.flags & |tcp|::ACK) == 0 && (tv.flags & |tcp|::RST) == 0;
+        match is_syn {
+            true -> {
+                let path: |base_conn|::Path = |base_conn|::Path {
+                    local: |addr|::ipv4(OMEGA_IP),
+                    remote: |addr|::ipv4(src_ip),
+                    local_port: st.listen_port,
+                    remote_port: tv.source_port
+                };
+                let opened: bool8 = |sc|::open(@mutable st.ep, path, 0x30270001u32, true, ring_size, ring_size, 1500, st.algo, true, true, true);
+                match opened {
+                    true -> {
+                        st.slot_allocated = true;
+                        st.slots_allocated = st.slots_allocated +| 1;
+                        let res: |base_conn|::Status = |sc|::input_with_ecn(
+                            @mutable st.ep,
+                            @mutable st.rx_ring[0..ring_size],
+                            @mutable st.rx_present[0..ring_size],
+                            @st.rx_frame[seg_start..seg_end],
+                            ip_ce,
+                            t_ms
+                        );
+                        match res in |base_conn|::Status::Accepted {
+                            true -> {
+                                st.rx_segs = st.rx_segs +| 1;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine handle_syncookie_listen(
+        fd: i32,
+        st: @mutable Station,
+        ring_size: u64,
+        src_mac: u64,
+        src_ip: u32,
+        seg_start: u64,
+        seg_end: u64,
+        seg_len: u64,
+        tv: |tcp|::View,
+        ip_ce: bool8,
+        t_ms: u64
+    )
+        requires seg_start <= seg_end && seg_end <= 2048 && seg_len == seg_end - seg_start && ring_size <= MAX_RING
+        reaches |link|::PacketLinkAuthority
+    {
+        let csum_ok: bool8 = |tcp|::verify_ipv4(@st.rx_frame[seg_start..seg_end], src_ip, OMEGA_IP) == |tcp|::VALID;
+        let to_listener: bool8 = tv.status == |tcp|::OK && csum_ok && tv.destination_port == st.listen_port && tv.source_port != 0 && (tv.flags & |tcp|::RST) == 0;
+        let is_syn: bool8 = to_listener && (tv.flags & |tcp|::SYN) != 0 && (tv.flags & |tcp|::ACK) == 0;
+        let is_ack: bool8 = to_listener && (tv.flags & |tcp|::ACK) != 0 && (tv.flags & |tcp|::SYN) == 0;
+        let local_ip: |addr|::IP = |addr|::ipv4(OMEGA_IP);
+        let remote_ip: |addr|::IP = |addr|::ipv4(src_ip);
+        let path: |base_conn|::Path = |base_conn|::Path {
+            local: local_ip,
+            remote: remote_ip,
+            local_port: st.listen_port,
+            remote_port: tv.source_port
+        };
+        match is_syn {
+            true -> {
+                let peer_mss: u16 = match tv.header_length >= 20 && tv.header_length <= seg_len {
+                    true -> extract_syn_mss(@st.rx_frame[(seg_start + 20)..(seg_start + tv.header_length)]),
+                    false -> 536u16
+                };
+                let cookie_isn: u32 = |syn_cookie|::generate(st.cookie_secret, local_ip, remote_ip, st.listen_port, tv.source_port, tv.sequence, peer_mss, t_ms);
+                let adv_mss: u16 = |syn_cookie|::mss_for_class(|syn_cookie|::class_for_mss(peer_mss));
+                mutable sa_buf: [u8; 32];
+                let sa_len: u64 = |sc|::encode_stateless_syn_ack(@mutable sa_buf[..], path, cookie_isn, tv.sequence, adv_mss, 65535u16);
+                match sa_len == 24 {
+                    true -> {
+                        send_raw_tcp_v4(fd, st, src_mac, src_ip, @sa_buf[0..24]);
+                        st.syn_cookies_sent = st.syn_cookies_sent +| 1;
+                    },
+                    false -> {}
+                };
+            },
+            false ->
+                match is_ack {
+                    true -> {
+                        let ck: |syn_cookie|::CookieCheck = |syn_cookie|::verify(
+                            st.cookie_secret,
+                            local_ip,
+                            remote_ip,
+                            st.listen_port,
+                            tv.source_port,
+                            tv.sequence,
+                            tv.acknowledgment,
+                            t_ms
+                        );
+                        match ck.valid {
+                            true -> {
+                                let cookie_isn: u32 = tv.acknowledgment -% 1u32;
+                                let opened: bool8 = |sc|::open_from_syn_cookie(
+                                    @mutable st.ep,
+                                    path,
+                                    cookie_isn,
+                                    tv.sequence,
+                                    ck.mss,
+                                    tv.window,
+                                    ring_size,
+                                    ring_size,
+                                    st.algo
+                                );
+                                match opened {
+                                    true -> {
+                                        st.slot_allocated = true;
+                                        st.slots_allocated = st.slots_allocated +| 1;
+                                        st.rx_segs = st.rx_segs +| 1;
+                                        match seg_len > tv.header_length || (tv.flags & |tcp|::FIN) != 0 {
+                                            true -> {
+                                                _ = |sc|::input_with_ecn(
+                                                    @mutable st.ep,
+                                                    @mutable st.rx_ring[0..ring_size],
+                                                    @mutable st.rx_present[0..ring_size],
+                                                    @st.rx_frame[seg_start..seg_end],
+                                                    ip_ce,
+                                                    t_ms
+                                                );
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                st.forged_acks_rejected = st.forged_acks_rejected +| 1;
+                            }
+                        };
+                    },
+                    false -> {}
+                }
+        };
+    }
+
+    machine handle_connected_tcp(
+        st: @mutable Station,
+        ring_size: u64,
+        seg_start: u64,
+        seg_end: u64,
+        seg_len: u64,
+        tv: |tcp|::View,
+        ip_ce: bool8,
+        t_ms: u64
+    )
+        requires seg_start <= seg_end && seg_end <= 2048 && seg_len == seg_end - seg_start && ring_size <= MAX_RING
+        reaches none
+    {
+        let is_rx_data: bool8 = tv.status == |tcp|::OK && tv.source_port == st.ep.path.remote_port && tv.destination_port == st.ep.path.local_port
+            && seg_len > tv.header_length;
+        match is_rx_data {
+            true -> {
+                st.rx_data_segs = st.rx_data_segs +| 1;
+            },
+            false -> {}
+        };
+        let should_drop: bool8 = st.drop_enabled && st.mode == MODE_DOWNLOAD && is_rx_data && (st.rx_data_segs == 20 || st.rx_data_segs == 22
+            || st.rx_data_segs == 24);
+        match should_drop {
+            true -> {
+                st.dropped_segs = st.dropped_segs +| 1;
+            },
+            false -> {
+                let res: |base_conn|::Status = |sc|::input_with_ecn(
+                    @mutable st.ep,
+                    @mutable st.rx_ring[0..ring_size],
+                    @mutable st.rx_present[0..ring_size],
+                    @st.rx_frame[seg_start..seg_end],
+                    ip_ce,
+                    t_ms
+                );
+                match res in |base_conn|::Status::Accepted {
+                    true -> {
+                        st.rx_segs = st.rx_segs +| 1;
+                    },
+                    false -> {}
+                };
+            }
+        };
+    }
 }
 
 machine drain_rx_socket(
@@ -573,16 +867,21 @@ machine pump_application(
     requires ring_size <= MAX_RING
     reaches |clock|::TimeHost
 {
-    match !st.established && (st.ep.phase in |base_conn|::Phase::Open) {
+    match st.slot_allocated && !st.established && (st.ep.phase in |base_conn|::Phase::Open) {
         true -> {
             st.established = true;
             st.start_ticks = |clock|::TimeHost::monotonic_ticks();
         },
         false -> {}
     };
-    match st.mode == MODE_UPLOAD {
-        true -> pump_upload(st, ring_size, 8),
-        false -> pump_download(st, ring_size, 8)
+    match st.slot_allocated {
+        true ->
+            match {
+                st.mode == MODE_UPLOAD -> pump_upload(st, ring_size, 8),
+                st.mode == MODE_DOWNLOAD -> pump_download(st, ring_size, 8),
+                _ -> pump_server(st, ring_size, 8)
+            },
+        false -> {}
     };
 
     machine pump_upload(
@@ -657,6 +956,60 @@ machine pump_application(
             false -> pump_download(st, ring_size, rounds - 1)
         }
     }
+
+    machine pump_server(
+        st: @mutable Station,
+        ring_size: u64,
+        rounds: u64
+    )
+        requires ring_size <= MAX_RING
+        terminates by rounds
+    {
+        let half_bytes: u64 = st.total_bytes / 2;
+        let got: u64 = match rounds > 0 && st.rx_bytes_done < half_bytes {
+            true -> |sc|::read(@mutable st.ep, @st.rx_ring[0..ring_size], @mutable st.rx_present[0..ring_size], @mutable st.io_chunk[..]),
+            false -> 0
+        };
+        match got > 0 && got <= CHUNK_SIZE {
+            true -> {
+                match !verify_pattern(@st.io_chunk[..], st.rx_bytes_done, got, 0) {
+                    true -> {
+                        st.verify_failed = true;
+                    },
+                    false -> {}
+                };
+                st.rx_bytes_done = st.rx_bytes_done +| got;
+            },
+            false -> {}
+        };
+        let ready_to_send: bool8 = rounds > 0 && st.ep.rx.closed && st.rx_bytes_done == half_bytes && (st.ep.phase in |base_conn|::Phase::CloseWait)
+            && st.bytes_done < half_bytes;
+        let wrote: u64 = match ready_to_send {
+            true -> {
+                let rem: u64 = half_bytes - st.bytes_done;
+                let want: u64 = match rem > CHUNK_SIZE {
+                    true -> CHUNK_SIZE,
+                    false -> rem
+                };
+                fill_pattern(@mutable st.io_chunk[..], st.bytes_done, want, 0);
+                let n: u64 = |sc|::write(@mutable st.ep, @mutable st.tx_ring[0..ring_size], @st.io_chunk[0..want]);
+                st.bytes_done = st.bytes_done +| n;
+                n
+            },
+            false -> 0
+        };
+        match !st.fin_requested && st.ep.rx.closed && st.rx_bytes_done == half_bytes && st.bytes_done == half_bytes && (st.ep.phase in |base_conn|::Phase::CloseWait) {
+            true -> {
+                _ = |sc|::shutdown_write(@mutable st.ep);
+                st.fin_requested = true;
+            },
+            false -> {}
+        };
+        transition (got == 0 && wrote == 0) || rounds == 0 {
+            true -> {},
+            false -> pump_server(st, ring_size, rounds - 1)
+        }
+    }
 }
 
 machine run_loop(
@@ -673,12 +1026,19 @@ machine run_loop(
     let t_ms: u64 = now_ms(rate);
     let recvd: u64 = drain_rx_socket(fd, st, ring_size, t_ms, 64, 0);
     pump_application(st, ring_size);
-    flush_tx(fd, st, ring_size, t_ms, 8);
+    match st.slot_allocated {
+        true -> flush_tx(fd, st, ring_size, t_ms, 8),
+        false -> {}
+    };
     let done_upload: bool8 = st.mode == MODE_UPLOAD && st.bytes_done == st.total_bytes && ((st.ep.phase in |base_conn|::Phase::TimeWait) || (st.ep.phase in |base_conn|::Phase::Closed))
         && !st.ep.ack_due;
     let done_download: bool8 = st.mode == MODE_DOWNLOAD && st.bytes_done == st.total_bytes && (st.ep.phase in |base_conn|::Phase::Closed) && !st.ep.ack_due;
-    let is_reset: bool8 = (st.ep.phase in |base_conn|::Phase::Reset) || (st.ep.phase in |base_conn|::Phase::TimedOut);
-    match done_upload || done_download {
+    let half_bytes: u64 = st.total_bytes / 2;
+    let done_server: bool8 = (st.mode == MODE_PASSIVE_SRV || st.mode == MODE_SYNCOOKIE_SRV) && st.slot_allocated && st.rx_bytes_done == half_bytes
+        && st.bytes_done == half_bytes && (st.ep.phase in |base_conn|::Phase::Closed) && !st.ep.ack_due;
+    let is_reset: bool8 = st.slot_allocated && ((st.ep.phase in |base_conn|::Phase::Reset) || (st.ep.phase in |base_conn|::Phase::TimedOut));
+    let all_done: bool8 = done_upload || done_download || done_server;
+    match all_done {
         true -> {
             st.end_ticks = |clock|::TimeHost::monotonic_ticks();
         },
@@ -686,7 +1046,7 @@ machine run_loop(
     };
     transition {
         st.verify_failed -> 21,
-        done_upload || done_download -> 0,
+        all_done -> 0,
         is_reset -> 22,
         t_ms >= deadline_ms -> 23,
         _ -> wait_and_continue(fd, st, ring_size, rate, deadline_ms, recvd)
@@ -762,6 +1122,31 @@ machine open_raw_socket(
     }
 }
 
+machine print_server_ready(
+    mode: u8,
+    port: u16
+)
+    reaches |io|::StandardOutput
+    blocks?
+    terminates?
+{
+    mutable o: OutBuf;
+    out_append(@mutable o, "SRV_READY mode=");
+    match mode == MODE_PASSIVE_SRV {
+        true -> out_append(@mutable o, "passive_srv"),
+        false -> out_append(@mutable o, "syncookie_srv")
+    };
+    out_append(@mutable o, " port=");
+    out_u64(@mutable o, port as u64);
+    out_append(@mutable o, "\n");
+    match o.len <= 512 {
+        true -> {
+            _ = blocks? |console|::Console::write_stdout_bytes(@o.bytes[0..o.len]);
+        },
+        false -> {}
+    };
+}
+
 machine print_summary(
     st: @Station,
     algo_name: @[u8],
@@ -789,22 +1174,28 @@ machine print_summary(
         true -> elapsed_us / 1000,
         false -> 1
     };
+    let total_done: u64 = match st.mode == MODE_PASSIVE_SRV || st.mode == MODE_SYNCOOKIE_SRV {
+        true -> st.rx_bytes_done +| st.bytes_done,
+        false -> st.bytes_done
+    };
     // Throughput in Mbps: (bytes * 8) / elapsed_us
-    let mbps: u64 = (st.bytes_done *| 8) / elapsed_us;
+    let mbps: u64 = (total_done *| 8) / elapsed_us;
     let total_pkts: u64 = st.tx_segs +| st.rx_segs;
     let pps: u64 = (total_pkts *| 1000000) / elapsed_us;
     mutable o: OutBuf;
     out_append(@mutable o, "OK mode=");
-    match st.mode == MODE_UPLOAD {
-        true -> out_append(@mutable o, "upload"),
-        false -> out_append(@mutable o, "download")
+    match {
+        st.mode == MODE_UPLOAD -> out_append(@mutable o, "upload"),
+        st.mode == MODE_DOWNLOAD -> out_append(@mutable o, "download"),
+        st.mode == MODE_PASSIVE_SRV -> out_append(@mutable o, "passive_srv"),
+        _ -> out_append(@mutable o, "syncookie_srv")
     };
     out_append(@mutable o, " algo=");
     out_append(@mutable o, algo_name);
     out_append(@mutable o, " ring_kib=");
     out_u64(@mutable o, st.ring_size / 1024);
     out_append(@mutable o, " bytes=");
-    out_u64(@mutable o, st.bytes_done);
+    out_u64(@mutable o, total_done);
     out_append(@mutable o, " elapsed_ms=");
     out_u64(@mutable o, elapsed_ms);
     out_append(@mutable o, " mbps=");
@@ -843,6 +1234,12 @@ machine print_summary(
     out_u64(@mutable o, st.ep.tx.cc.cwnd as u64);
     out_append(@mutable o, " peer_win=");
     out_u64(@mutable o, st.ep.tx.peer_window as u64);
+    out_append(@mutable o, " slots=");
+    out_u64(@mutable o, st.slots_allocated);
+    out_append(@mutable o, " syn_cookies=");
+    out_u64(@mutable o, st.syn_cookies_sent);
+    out_append(@mutable o, " forged_acks=");
+    out_u64(@mutable o, st.forged_acks_rejected);
     out_append(@mutable o, "\n");
     match o.len <= 512 {
         true -> {
@@ -921,6 +1318,8 @@ machine run_with_args(
     let mode: u8 = match {
         bytes_eq(s_mode, "upload") -> MODE_UPLOAD,
         bytes_eq(s_mode, "download") -> MODE_DOWNLOAD,
+        bytes_eq(s_mode, "passive_srv") -> MODE_PASSIVE_SRV,
+        bytes_eq(s_mode, "syncookie_srv") -> MODE_SYNCOOKIE_SRV,
         _ -> 0u8
     };
     let algo: u8 = match {
@@ -977,20 +1376,41 @@ machine execute(
         mutable st: Station;
         st.ring_size = ring_size;
         st.mode = mode;
+        st.algo = algo;
+        st.listen_port = remote_port;
         st.drop_enabled = drop_enabled;
         st.total_bytes = total_bytes;
         st.ip_id = 0x1000u16;
-        // Distinct ephemeral local port derived from remote_port so sequential runs never collide in TIME_WAIT.
-        let local_port: u16 = 40000u16 +% (remote_port & 0x1fffu16);
-        let path: |base_conn|::Path = |base_conn|::Path {
-            local: |addr|::ipv4(OMEGA_IP),
-            remote: |addr|::ipv4(LINUX_IP),
-            local_port: local_port,
-            remote_port: remote_port
+        st.cookie_secret = |syn_cookie|::Secret { k0: 0x0706050403020100u64, k1: 0x0f0e0d0c0b0a0908u64 };
+        let is_server: bool8 = mode == MODE_PASSIVE_SRV || mode == MODE_SYNCOOKIE_SRV;
+        let opened: bool8 = match is_server {
+            true -> true,
+            false -> {
+                // Distinct ephemeral local port derived from remote_port so sequential runs never collide in TIME_WAIT.
+                let local_port: u16 = 40000u16 +% (remote_port & 0x1fffu16);
+                let path: |base_conn|::Path = |base_conn|::Path {
+                    local: |addr|::ipv4(OMEGA_IP),
+                    remote: |addr|::ipv4(LINUX_IP),
+                    local_port: local_port,
+                    remote_port: remote_port
+                };
+                let ok: bool8 = |sc|::open(@mutable st.ep, path, 0x20270001u32, false, ring_size, ring_size, 1500, algo, true, true, true);
+                match ok {
+                    true -> {
+                        st.slot_allocated = true;
+                        st.slots_allocated = 1;
+                    },
+                    false -> {}
+                };
+                ok
+            }
         };
-        let opened: bool8 = |sc|::open(@mutable st.ep, path, 0x20270001u32, false, ring_size, ring_size, 1500, algo, true, true, true);
         // Proactively announce our MAC -> IP mapping so Linux neighbor resolution is immediate.
         send_arp_reply(fd, @mutable st, LINUX_MAC, LINUX_IP);
+        match is_server {
+            true -> blocks? print_server_ready(mode, remote_port),
+            false -> {}
+        };
         let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
         let start_ms: u64 = now_ms(rate);
         let status: i32 = match opened {

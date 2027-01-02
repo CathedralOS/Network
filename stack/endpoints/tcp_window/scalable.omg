@@ -288,6 +288,192 @@ public machine open(
     }
 }
 
+// Establish a High-BDP endpoint directly in `Phase::Open` from a cryptographically
+// verified RFC 4987 SYN cookie (zero pre-handshake state). Per RFC 4987 §3.6,
+// stateless cookies without TCP timestamps leave WScale, SACK, and ECN disabled.
+public machine open_from_syn_cookie(
+    ep: @mutable ScalableEndpoint,
+    path: |base_conn|::Path,
+    cookie_isn: u32,
+    client_next_seq: u32,
+    negotiated_mss: u16,
+    peer_window: u16,
+    tx_capacity: u64,
+    rx_capacity: u64,
+    algorithm: u8
+) -> bool8
+    ensures result
+        || (ep.tx.capacity == old(ep.tx.capacity) && ep.rx.capacity == old(ep.rx.capacity) && ep.tx.mask == old(ep.tx.mask) && ep.rx.mask == old(ep.rx.mask))
+    ensures !result || (ep.tx.capacity == tx_capacity && ep.tx.capacity >= 4096 && ep.tx.capacity <= 16777216 && ep.tx.mask == ep.tx.capacity - 1)
+    ensures !result || (ep.rx.capacity == rx_capacity && ep.rx.capacity >= 4096 && ep.rx.capacity <= 16777216 && ep.rx.mask == ep.rx.capacity - 1)
+    ensures !result || (ep.phase in |base_conn|::Phase::Open)
+    ensures !result || (!ep.wscale.negotiated && ep.wscale.recv_shift == 0 && ep.wscale.send_shift == 0 && !ep.ecn.negotiated && !ep.rx.selective)
+    ensures !result || (ep.tx.first == (cookie_isn +% 1) && ep.tx.next == (cookie_isn +% 1) && ep.tx.end == (cookie_isn +% 1))
+    ensures !result || (ep.rx.read_next == client_next_seq && ep.rx.next == client_next_seq && ep.rx.sack_count == 0)
+    ensures !result || (ep.tx.mss >= 536 && ep.tx.mss <= 1460)
+    reaches none
+{
+    let v4: bool8 = path.local.version == 4;
+    let v6: bool8 = path.local.version == 6;
+    let family_ok: bool8 = (v4 || v6) && path.local.version == path.remote.version && |addr|::unicast(path.local) && |addr|::unicast(path.remote)
+        && path.local_port != 0 && path.remote_port != 0;
+    let mss_ok: bool8 = negotiated_mss >= 536 && negotiated_mss <= 1460;
+    let rings_ok: bool8 = is_valid_ring_size(tx_capacity) && is_valid_ring_size(rx_capacity);
+    let can_open: bool8 = (ep.phase in |base_conn|::Phase::Closed) && family_ok && mss_ok && rings_ok;
+    transition can_open {
+        true -> apply_cookie_open(ep, path, cookie_isn, client_next_seq, negotiated_mss, peer_window, tx_capacity, rx_capacity, algorithm),
+        false -> false
+    }
+
+    machine apply_cookie_open(
+        ep: @mutable ScalableEndpoint,
+        path: |base_conn|::Path,
+        cookie_isn: u32,
+        client_next_seq: u32,
+        negotiated_mss: u16,
+        peer_window: u16,
+        tx_capacity: u64,
+        rx_capacity: u64,
+        algorithm: u8
+    ) -> bool8
+        requires tx_capacity >= 4096 && tx_capacity <= 16777216
+        requires rx_capacity >= 4096 && rx_capacity <= 16777216
+        requires negotiated_mss >= 536 && negotiated_mss <= 1460
+        ensures result
+        ensures ep.tx.capacity == tx_capacity && ep.tx.capacity >= 4096 && ep.tx.capacity <= 16777216 && ep.tx.mask == ep.tx.capacity - 1
+        ensures ep.rx.capacity == rx_capacity && ep.rx.capacity >= 4096 && ep.rx.capacity <= 16777216 && ep.rx.mask == ep.rx.capacity - 1
+        ensures ep.phase in |base_conn|::Phase::Open
+        ensures !ep.wscale.negotiated && ep.wscale.recv_shift == 0 && ep.wscale.send_shift == 0 && !ep.ecn.negotiated && !ep.rx.selective
+        ensures ep.tx.first == (cookie_isn +% 1) && ep.tx.next == (cookie_isn +% 1) && ep.tx.end == (cookie_isn +% 1)
+        ensures ep.rx.read_next == client_next_seq && ep.rx.next == client_next_seq && ep.rx.sack_count == 0
+        ensures ep.tx.mss >= 536 && ep.tx.mss <= 1460
+        reaches none
+    {
+        let mss_u32: u32 = negotiated_mss as u32;
+        let max_cwnd: u32 = tx_capacity as u32;
+        let tx_seq: u32 = cookie_isn +% 1;
+        ep.path = path;
+        ep.initial = cookie_isn;
+        ep.payload_cap = negotiated_mss;
+        ep.wscale = WindowScale {
+            enabled: false,
+            negotiated: false,
+            recv_shift: 0,
+            send_shift: 0
+        };
+        ep.ecn = EcnState { enabled: false, negotiated: false, .. };
+        ep.tx = ScalableTx {
+            first: tx_seq,
+            next: tx_seq,
+            end: tx_seq,
+            capacity: tx_capacity,
+            mask: tx_capacity - 1,
+            peer_window: peer_window as u32,
+            mss: mss_u32,
+            rto: 1000,
+            cc: |cc|::init(algorithm, mss_u32, max_cwnd),
+            ..
+        };
+        ep.rx = ScalableRx {
+            read_next: client_next_seq,
+            next: client_next_seq,
+            capacity: rx_capacity,
+            mask: rx_capacity - 1,
+            selective: false,
+            ..
+        };
+        ep.ack_due = false;
+        ep.close_requested = false;
+        ep.control_ready = false;
+        ep.deadline = 0;
+        ep.retries = 0;
+        ep.phase = |base_conn|::Phase::Open;
+        true
+    }
+}
+
+// Encode a 24-byte stateless SYN-ACK segment (20B TCP header + 4B MSS option)
+// with zero endpoint allocation for RFC 4987 SYN-cookie flood defense.
+public machine encode_stateless_syn_ack(
+    out: @mutable [u8],
+    path: |base_conn|::Path,
+    cookie_isn: u32,
+    client_isn: u32,
+    mss: u16,
+    window: u16
+) -> u64
+    ensures result == 0 || result == 24
+    ensures result <= out.length
+    reaches none
+{
+    let v4: bool8 = path.local.version == 4;
+    let v6: bool8 = path.local.version == 6;
+    let family_ok: bool8 = (v4 || v6) && path.local.version == path.remote.version && |addr|::unicast(path.local) && |addr|::unicast(path.remote)
+        && path.local_port != 0 && path.remote_port != 0;
+    let can_encode: bool8 = out.length >= 24 && family_ok && mss >= 536 && mss <= 1460;
+    transition can_encode {
+        true -> write_syn_ack(out, path, cookie_isn, client_isn, mss, window, v6),
+        false -> 0u64
+    }
+
+    machine write_syn_ack(
+        out: @mutable [u8],
+        path: |base_conn|::Path,
+        cookie_isn: u32,
+        client_isn: u32,
+        mss: u16,
+        window: u16,
+        v6: bool8
+    ) -> u64
+        requires out.length >= 24
+        ensures result == 0 || result == 24
+        ensures result <= out.length
+        reaches none
+    {
+        let opt_ok: bool8 = |options|::mss(@mutable out[20..24], mss);
+        let hdr: |tcp|::View = |tcp|::View {
+            source_port: path.local_port,
+            destination_port: path.remote_port,
+            sequence: cookie_isn,
+            acknowledgment: client_isn +% 1,
+            flags: |tcp|::SYN | |tcp|::ACK,
+            header_length: 24,
+            window: window,
+            ..
+        };
+        let encoded: bool8 = match !opt_ok {
+            true -> false,
+            false -> encode_for_family(@mutable out[0..24], path, hdr, v6)
+        };
+        transition encoded {
+            true -> 24u64,
+            false -> 0u64
+        }
+    }
+
+    machine encode_for_family(
+        buf: @mutable [u8],
+        path: |base_conn|::Path,
+        hdr: |tcp|::View,
+        v6: bool8
+    ) -> bool8
+        reaches none
+    {
+        let v4_src: u32 = match !v6 {
+            true -> |be|::dword(@path.local.octets[..], 0),
+            false -> 0
+        };
+        let v4_dst: u32 = match !v6 {
+            true -> |be|::dword(@path.remote.octets[..], 0),
+            false -> 0
+        };
+        transition v6 {
+            true -> |tcp|::encode_ipv6(buf, hdr, @path.local.octets, @path.remote.octets),
+            false -> |tcp|::encode_ipv4(buf, hdr, v4_src, v4_dst)
+        }
+    }
+}
+
 // Compute free receive space in bytes (full 32-bit value, up to rx.capacity).
 public machine rx_space_bytes(
     rx: @ScalableRx

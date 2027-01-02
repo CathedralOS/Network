@@ -311,9 +311,14 @@ Use trusted dependencies and keep the test peers isolated.
   `make -f tests/tcp_high_bdp/Makefile check` in CI (`verify (peers)`) over an
   isolated `veth` pair (`AF_PACKET` `SOCK_RAW`, no `/dev/net/tun` required),
   driving `ScalableEndpoint` across 16 MiB CUBIC/BBR/NewReno uploads (1 MiB
-  and 256 KiB rings), 16 MiB downloads, and live 3-drop RFC 6675 SACK upload
-  and download loss recovery under `ulimit -s 6144` with TShark verification
-  of IPv4/TCP checksums, `wscale=5`, `window > 65535`, `ECT(0)`, and wire SACK blocks.
+  and 256 KiB rings), 16 MiB downloads, live 3-drop RFC 6675 SACK upload and
+  download loss recovery, live passive High-BDP server (2 MiB bidirectional,
+  `wscale=5`, `SACK`, `SYN-ACK+ECE`, `ECT(0)`), and live stateless RFC 4987
+  SYN-cookie flood defense (64 spoofed SYNs + 16 forged ACKs absorbed with 0
+  slots allocated before serving a real Linux client 1 MiB bidirectional)
+  under `ulimit -s 6144` with TShark verification of IPv4/TCP checksums,
+  `wscale=5`, `window > 65535`, `ECT(0)`, wire SACK blocks, and all 65
+  stateless SYN-ACKs.
 - [Userspace TCP + TLS 1.3 + HTTP/1.1 & HTTP/2](../tests/stack_https/) runs
   `make -f tests/stack_https/Makefile check` to verify 5/5 Native+Psi
   `reaches none` tests (2,900B POST across 6 TCP segments with mid-record
