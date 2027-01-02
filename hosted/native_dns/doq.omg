@@ -1,0 +1,751 @@
+// 100% pure-Omega DNS-over-QUIC (RFC 9250) stub over clients/quic_native + {system} UDP:
+// ZERO ForeignCodeExecution, ZERO libquiche, ZERO OpenSSL, ZERO libc.
+// Negotiates ALPN "doq", enforces wire QID == 0 and 2-byte length framing on
+// sequential bidirectional streams (0, 4, 8, ...), and reuses one authenticated
+// QUIC connection across CNAME follow-ups.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+use {network_dns}/rrset.omg as rr;
+use {network_dns}/stream.omg;
+use {network_dns}/doq.omg as doq_wire;
+use {network_dns_client}/resolver.omg;
+use {network_dns_client}/cache.omg;
+use {network_dns_client}/session.omg;
+use {network_racing}/race.omg;
+use {network_quic}/wire.omg as qwire;
+use {network_quic_dispatch}/transport.omg as qtr;
+use {network_quic_native}/session.omg as qsess;
+
+public const OK: u8 = 1;
+public const REFUSED: u8 = 2;
+public const FAILED: u8 = 3;
+public const HANDSHAKE: u8 = 4;
+public const INVALID_REPLY: u8 = 5;
+public const LIMIT: u8 = 6;
+public const TIMEOUT: u8 = 7;
+
+public const KEY_KIND_ED25519: u8 = |qsess|::KEY_KIND_ED25519;
+public const KEY_KIND_P256: u8 = |qsess|::KEY_KIND_P256;
+public const KEY_KIND_RSA: u8 = |qsess|::KEY_KIND_RSA;
+public const KEY_KIND_P384: u8 = |qsess|::KEY_KIND_P384;
+
+public const QUIC_V1: u32 = |qwire|::VERSION1;
+public const QUIC_V2: u32 = |qwire|::VERSION2;
+
+public data TrustAnchor [copy] {
+    key_kind: u8;
+    ed25519_key: [u8; 32];
+    p256_key: [u8; 65];
+    p384_key: [u8; 97];
+    rsa_modulus: [u8; 512];
+    rsa_modulus_len: u64;
+    rsa_exponent: u64;
+}
+
+public data Entropy [copy] {
+    local_cid: [u8; 8];
+    initial_dcid: [u8; 8];
+    client_random: [u8; 32];
+    ephemeral_private: [u8; 32];
+}
+
+public data SecurityPolicy [copy] {
+    trust: TrustAnchor;
+    entropy: Entropy;
+    utc_unix_seconds: i64;
+    quic_version: u32;
+}
+
+public data Result [copy] {
+    outcome: u8;
+    attempts: u64;
+    cached: bool8;
+    quic_error: u8;
+    quic_version: u32;
+    cipher_alg: u8;
+    answer: |rr|::Result;
+}
+
+// Linear UDP socket handle guarantees zero leaked descriptors on every path.
+data DatagramHandle {
+    case Closed;
+    case Open(socket: |net|::DatagramSocket, peer: |net|::EndpointAddress);
+}
+
+data RecvDatagram [copy] {
+    outcome: u8;
+    length: u64;
+}
+
+data DoqContext {
+    lookup: |resolver|::Lookup;
+    local: |cache|::Cache;
+    quic: |qsess|::QuicSession;
+    tx_buf: [u8; 2048];
+    rx_buf: [u8; 2048];
+    resp_buf: [u8; 4096];
+    last_ts: u64;
+}
+
+machine now_ms(
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let ticks: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (ticks / rate) *| 1000 +| (((ticks % rate) *| 1000) / rate),
+        false -> 0xffffffffffffffff
+    }
+}
+
+machine next_ts(
+    prev: u64
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let cur: u64 = now_ms();
+    transition cur >= prev {
+        true -> cur,
+        false -> prev
+    }
+}
+
+machine hex_digit(
+    n: u8
+) -> u8
+    reaches none
+{
+    let v: u8 = n & 15u8;
+    transition v < 10u8 {
+        true -> 48u8 + v,
+        false -> 87u8 + v
+    }
+}
+
+machine build_doq_trust_tag(
+    trust: @TrustAnchor,
+    out: @mutable [u8; 67]
+)
+    reaches none
+{
+    out[0] = 47u8;
+    out[1] = 48u8 +| (trust.key_kind & 7u8);
+    out[2] = 47u8;
+    encode_32(trust, out, 0);
+
+    machine encode_32(
+        t: @TrustAnchor,
+        dst: @mutable [u8; 67],
+        idx: u64
+    )
+        requires idx <= 32
+        terminates by 32u64 - idx
+    {
+        let b: u8 = match {
+            idx >= 32 -> 0u8,
+            t.key_kind == KEY_KIND_ED25519 -> t.ed25519_key[idx],
+            t.key_kind == KEY_KIND_P256 -> t.p256_key[idx + 1],
+            t.key_kind == KEY_KIND_P384 -> t.p384_key[idx + 1],
+            _ -> t.rsa_modulus[idx]
+        };
+        match idx < 32 {
+            true -> {
+                dst[3 + idx * 2] = hex_digit(b >> 4u8);
+                dst[4 + idx * 2] = hex_digit(b & 15u8);
+            },
+            false -> {}
+        };
+        transition idx >= 32 {
+            true -> {},
+            false -> encode_32(t, dst, idx + 1)
+        }
+    }
+}
+
+machine any_nonzero(
+    bytes: @[u8],
+    idx: u64
+) -> bool8
+    reaches none
+    requires idx <= bytes.length
+    terminates by bytes.length - idx
+{
+    transition {
+        idx >= bytes.length -> false,
+        bytes[idx] != 0u8 -> true,
+        _ -> any_nonzero(bytes, idx + 1)
+    }
+}
+
+machine valid_server(
+    server: @[u8]
+) -> bool8
+    reaches none
+{
+    server.length > 0 && server.length <= 120 && scan(server, 0)
+
+    machine scan(
+        bytes: @[u8],
+        idx: u64
+    ) -> bool8
+        requires idx <= bytes.length
+        terminates by bytes.length - idx
+    {
+        transition {
+            idx >= bytes.length -> true,
+            bytes[idx] <= 32u8 || bytes[idx] >= 127u8 -> false,
+            _ -> scan(bytes, idx + 1)
+        }
+    }
+}
+
+machine valid_policy(
+    policy: @SecurityPolicy
+) -> bool8
+    reaches none
+{
+    let kind: u8 = policy.trust.key_kind;
+    let trust_ok: bool8 = match {
+        kind == KEY_KIND_ED25519 -> any_nonzero(@policy.trust.ed25519_key[..], 0),
+        kind == KEY_KIND_P256 -> policy.trust.p256_key[0] == 4u8 && any_nonzero(@policy.trust.p256_key[1..], 0),
+        kind == KEY_KIND_P384 -> policy.trust.p384_key[0] == 4u8 && any_nonzero(@policy.trust.p384_key[1..], 0),
+        kind == KEY_KIND_RSA ->
+            policy.trust.rsa_modulus_len >= 256 && policy.trust.rsa_modulus_len <= 512 && policy.trust.rsa_exponent >= 3u64 && (policy.trust.rsa_exponent & 1u64) == 1u64,
+        _ -> false
+    };
+    let ver_ok: bool8 = policy.quic_version == QUIC_V1 || policy.quic_version == QUIC_V2;
+    trust_ok && ver_ok && policy.utc_unix_seconds > 0 && any_nonzero(@policy.entropy.local_cid[..], 0) && any_nonzero(@policy.entropy.initial_dcid[..], 0)
+        && any_nonzero(@policy.entropy.client_random[..], 0) && any_nonzero(@policy.entropy.ephemeral_private[..], 0)
+}
+
+machine apply_policy(
+    q: @mutable |qsess|::QuicSession,
+    policy: @SecurityPolicy
+) -> bool8
+    reaches none
+{
+    let ca_ok: bool8 = match {
+        policy.trust.key_kind == KEY_KIND_P256 -> |qsess|::client_set_trusted_ca_p256(q, @policy.trust.p256_key),
+        policy.trust.key_kind == KEY_KIND_P384 -> |qsess|::client_set_trusted_ca_p384(q, @policy.trust.p384_key),
+        policy.trust.key_kind == KEY_KIND_RSA ->
+            match policy.trust.rsa_modulus_len >= 256 && policy.trust.rsa_modulus_len <= 512 {
+                true -> |qsess|::client_set_trusted_ca_rsa(q, @policy.trust.rsa_modulus[0..policy.trust.rsa_modulus_len], policy.trust.rsa_exponent),
+                false -> false
+            },
+        _ -> |qsess|::client_set_trusted_ca_ed25519(q, @policy.trust.ed25519_key)
+    };
+    let utc_ok: bool8 = |qsess|::client_set_utc_time(q, policy.utc_unix_seconds);
+    ca_ok && utc_ok
+}
+
+machine make_endpoint(
+    c: |race|::Candidate
+) -> |net|::EndpointAddress
+    reaches none
+{
+    transition c.family == 6u8 {
+        true -> |net|::ipv6_loopback(c.port),
+        false -> |net|::ipv4_endpoint(c.octets[0], c.octets[1], c.octets[2], c.octets[3], c.port)
+    }
+}
+
+machine make_bind_local(
+    family: u8
+) -> |net|::EndpointAddress
+    reaches none
+{
+    transition family == 6u8 {
+        true -> |net|::ipv6_loopback(0u16),
+        false -> |net|::ipv4_endpoint(0u8, 0u8, 0u8, 0u8, 0u16)
+    }
+}
+
+machine send_dgram(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    reaches |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let res: |net|::TransferOutcome = blocks? |net|::NetworkService::send_datagram_to(sock, peer, bytes);
+    transition res {
+        |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+        _ -> false
+    }
+}
+
+machine recv_dgram_bounded(
+    sock: @|net|::DatagramSocket,
+    expected_peer: |net|::EndpointAddress,
+    deadline: u64,
+    rx_buf: @mutable [u8; 2048],
+    fuel: u64
+) -> RecvDatagram
+    requires fuel <= 64
+    ensures result.length <= 2048
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    transition fuel == 0 {
+        true -> RecvDatagram { outcome: TIMEOUT, length: 0 },
+        false -> blocks? wait_and_read(sock, expected_peer, deadline, rx_buf, fuel)
+    }
+
+    machine wait_and_read(
+        s: @|net|::DatagramSocket,
+        exp: |net|::EndpointAddress,
+        dl: u64,
+        buf: @mutable [u8; 2048],
+        rem: u64
+    ) -> RecvDatagram
+        requires rem > 0 && rem <= 64
+        ensures result.length <= 2048
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        let now: u64 = now_ms();
+        let left: u64 = dl -| now;
+        let step_ms: u32 = match left > 250 {
+            true -> 250u32,
+            false -> left as u32
+        };
+        mutable slots: [|poll|::Slot; 1];
+        let ready: u8 = match {
+            now >= dl || left == 0 || left > 300000 -> TIMEOUT,
+            !|poll|::Readiness::watch(@mutable slots[..], 0, @s.socket, true, false) -> FAILED,
+            _ ->
+                match blocks? |poll|::Readiness::wait(@mutable slots[..], step_ms) {
+                    |net|::TransferOutcome::Ok { count } ->
+                        match count == 1 {
+                            true -> OK,
+                            false -> TIMEOUT
+                        },
+                    |net|::TransferOutcome::Error { kind } ->
+                        match kind in |net|::NetworkErrorKind::Interrupted {
+                            true -> TIMEOUT,
+                            false -> FAILED
+                        }
+                }
+        };
+        let rx: |net|::DatagramReceiveOutcome = match ready == OK {
+            true -> blocks? |net|::NetworkService::receive_datagram(s, @mutable buf[..], 2048),
+            false -> |net|::DatagramReceiveOutcome::Error { kind: |net|::NetworkErrorKind::WouldBlock { } }
+        };
+        let got_len: u64 = match rx {
+            |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+                match count > 0 && count <= 2048 && peer.port == exp.port {
+                    true -> count,
+                    false -> 0
+                },
+            _ -> 0
+        };
+        let expired: bool8 = now_ms() >= dl;
+        transition {
+            ready == FAILED -> RecvDatagram { outcome: FAILED, length: 0 },
+            expired -> RecvDatagram { outcome: TIMEOUT, length: 0 },
+            got_len > 0 -> RecvDatagram { outcome: OK, length: got_len },
+            _ -> blocks? recv_dgram_bounded(s, exp, dl, buf, rem - 1)
+        }
+    }
+}
+
+machine drive_handshake(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    ctx: @mutable DoqContext,
+    deadline: u64,
+    fuel: u64
+) -> u8
+    requires fuel <= 64
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    transition {
+        ctx.quic.state == |qsess|::STATE_ESTABLISHED -> OK,
+        ctx.quic.state == |qsess|::STATE_FAILED || ctx.quic.state == |qsess|::STATE_CLOSED -> HANDSHAKE,
+        fuel == 0 -> TIMEOUT,
+        _ -> blocks? step_hs(sock, peer, ctx, deadline, fuel)
+    }
+
+    machine step_hs(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        c: @mutable DoqContext,
+        dl: u64,
+        rem: u64
+    ) -> u8
+        requires rem > 0 && rem <= 64
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let rec: RecvDatagram = blocks? recv_dgram_bounded(s, p, dl, @mutable c.rx_buf, 64);
+        let ts: u64 = next_ts(c.last_ts);
+        c.last_ts = ts;
+        let feed: |qsess|::StepOutcome = match rec.outcome == OK && rec.length > 0 && rec.length <= 2048 {
+            true -> |qsess|::client_feed_datagram(@mutable c.quic, @c.rx_buf[0..rec.length], ts, @mutable c.tx_buf[..]),
+            false -> |qsess|::StepOutcome { .. }
+        };
+        let sent_ok: bool8 = match rec.outcome == OK && feed.ok && feed.flight_len > 0 && feed.flight_len <= 2048 {
+            true -> blocks? send_dgram(s, p, @c.tx_buf[0..feed.flight_len]),
+            false -> rec.outcome == OK && feed.ok
+        };
+        transition {
+            rec.outcome != OK -> rec.outcome,
+            !feed.ok -> HANDSHAKE,
+            !sent_ok -> FAILED,
+            _ -> blocks? drive_handshake(s, p, c, dl, rem - 1)
+        }
+    }
+}
+
+machine maybe_send_ack(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    ctx: @mutable DoqContext
+) -> bool8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let ts: u64 = next_ts(ctx.last_ts);
+    ctx.last_ts = ts;
+    let need_ack: bool8 = ctx.quic.state == |qsess|::STATE_ESTABLISHED && ctx.quic.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed;
+    let n_ack: u64 = match need_ack {
+        true -> |qsess|::send_ack_packet(@mutable ctx.quic, ts, @mutable ctx.tx_buf[..]),
+        false -> 0
+    };
+    transition n_ack == 0 {
+        true -> true,
+        false -> blocks? send_dgram(sock, peer, @ctx.tx_buf[0..n_ack])
+    }
+}
+
+// Read one complete RFC 9250 DoQ response from `stream_id` (requires wire QID == 0,
+// 2-byte length match, no trailing bytes, and FIN).
+machine read_doq_stream(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    ctx: @mutable DoqContext,
+    stream_id: u64,
+    resp_used: u64,
+    deadline: u64,
+    fuel: u64
+) -> u64
+    requires resp_used <= 4096 && fuel <= 64
+    ensures result <= 4096
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let chunk: |qtr|::ConsumeResult = |qsess|::consume_stream_data(@mutable ctx.quic, stream_id, @mutable ctx.resp_buf[resp_used..4096]);
+    let next_used: u64 = match chunk.ok && chunk.bytes_read <= 4096 - resp_used {
+        true -> resp_used + chunk.bytes_read,
+        false -> resp_used
+    };
+    let fin: bool8 = chunk.ok && chunk.fin;
+    let status: u8 = |doq_wire|::response(@ctx.resp_buf[0..next_used], fin);
+    let overflow: bool8 = next_used == 4096 && !fin;
+    let expired: bool8 = now_ms() >= deadline;
+    transition {
+        status == |stream|::OK -> next_used,
+        status == |stream|::INVALID || overflow -> 0,
+        fuel == 0 || expired -> 0,
+        _ -> blocks? fetch_more(sock, peer, ctx, stream_id, next_used, deadline, fuel)
+    }
+
+    machine fetch_more(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        c: @mutable DoqContext,
+        sid: u64,
+        used: u64,
+        dl: u64,
+        rem: u64
+    ) -> u64
+        requires used <= 4096 && rem > 0 && rem <= 64
+        ensures result <= 4096
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let rec: RecvDatagram = blocks? recv_dgram_bounded(s, p, dl, @mutable c.rx_buf, 64);
+        let ts: u64 = next_ts(c.last_ts);
+        c.last_ts = ts;
+        let feed: |qsess|::StepOutcome = match rec.outcome == OK && rec.length > 0 && rec.length <= 2048 {
+            true -> |qsess|::client_feed_datagram(@mutable c.quic, @c.rx_buf[0..rec.length], ts, @mutable c.tx_buf[..]),
+            false -> |qsess|::StepOutcome { .. }
+        };
+        let flt_ok: bool8 = match rec.outcome == OK && feed.ok && feed.flight_len > 0 && feed.flight_len <= 2048 {
+            true -> blocks? send_dgram(s, p, @c.tx_buf[0..feed.flight_len]),
+            false -> rec.outcome == OK && feed.ok
+        };
+        let ack_ok: bool8 = match flt_ok {
+            true -> blocks? maybe_send_ack(s, p, c),
+            false -> false
+        };
+        transition {
+            rec.outcome != OK || !feed.ok || !ack_ok -> 0,
+            _ -> blocks? read_doq_stream(s, p, c, sid, used, dl, rem - 1)
+        }
+    }
+}
+
+public machine resolve(
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable storage: |session|::Session;
+    let scope: |session|::Scope = |session|::Scope { partition: 0, epoch: 0 };
+    blocks? run(@mutable storage, scope, false, grant, endpoint, server, policy, name, kind, timeout_ms)
+}
+
+public machine resolve_cached(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? run(storage, scope, true, grant, endpoint, server, policy, name, kind, timeout_ms)
+}
+
+machine run(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    share: bool8,
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable resolution: Result;
+    mutable ctx: DoqContext;
+    let start: u64 = now_ms();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let rpol: |resolver|::Policy = |resolver|::Policy {
+        peer: endpoint.grant,
+        allow_tcp: false,
+        attempts: 1,
+        timeout: 301
+    };
+    let fam_ok: bool8 = endpoint.family == 4u8 || endpoint.family == 6u8;
+    let valid: bool8 = fam_ok && endpoint.port > 0u16 && timeout_ms > 0 && timeout_ms <= 300000 && start < deadline && |slice|::bytes_equal(grant, server)
+        && valid_server(server) && valid_policy(policy) && |resolver|::begin(@mutable ctx.lookup, @mutable ctx.local, name, kind, rpol, start / 1000);
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    let route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, start, deadline);
+    let peer: |session|::Peer = |session|::Peer {
+        transport: |session|::QUIC,
+        grant: endpoint.grant,
+        family: endpoint.family,
+        octets: endpoint.octets,
+        port: endpoint.port,
+        scope: endpoint.scope
+    };
+    mutable trust_tag: [u8; 67];
+    build_doq_trust_tag(@policy.trust, @mutable trust_tag);
+    let admitted: bool8 = valid && route.status == |race|::RUNNING && (!share || |session|::admit(storage, scope, peer, server, @trust_tag[..], start / 1000));
+    resolution.cached = share && admitted && |cache|::get(
+        @mutable storage.answers,
+        endpoint.grant,
+        @ctx.lookup.original,
+        kind,
+        start / 1000,
+        @mutable resolution.answer
+    );
+    resolution.outcome = match {
+        !admitted -> REFUSED,
+        resolution.cached -> OK,
+        _ -> blocks? run_quic_session(@mutable resolution, @mutable ctx, endpoint, server, policy, deadline)
+    };
+    match resolution.outcome == OK && !resolution.cached {
+        true -> {
+            resolution.answer = ctx.lookup.result;
+            let received: u64 = now_ms() / 1000;
+            resolution.answer.ttl = |cache|::remaining(ctx.lookup.result.ttl, start / 1000, received);
+            match share {
+                true -> |cache|::put(@mutable storage.answers, endpoint.grant, @ctx.lookup.original, kind, received, @resolution.answer),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    resolution
+}
+
+machine run_quic_session(
+    resolution: @mutable Result,
+    ctx: @mutable DoqContext,
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @SecurityPolicy,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let peer_addr: |net|::EndpointAddress = make_endpoint(endpoint);
+    let local_addr: |net|::EndpointAddress = make_bind_local(endpoint.family);
+    let bres: |net|::DatagramSocketOutcome = blocks? |net|::NetworkService::bind_datagram(local_addr);
+    transition move bres {
+        |net|::DatagramSocketOutcome::Error { kind } -> FAILED,
+        |net|::DatagramSocketOutcome::Ok { socket } -> blocks? drive_on_socket(socket, peer_addr, resolution, ctx, server, policy, deadline)
+    }
+}
+
+machine drive_on_socket(
+    socket: |net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    resolution: @mutable Result,
+    ctx: @mutable DoqContext,
+    server: @[u8],
+    policy: @SecurityPolicy,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable sock: |net|::DatagramSocket = socket;
+    let nb_ok: bool8 = |poll|::Readiness::set_nonblocking(@mutable sock.socket, true);
+    let ts0: u64 = now_ms();
+    ctx.last_ts = ts0;
+    let init_len: u64 = |qsess|::client_begin(
+        @mutable ctx.quic,
+        policy.quic_version,
+        @policy.entropy.local_cid,
+        @policy.entropy.initial_dcid,
+        @policy.entropy.client_random,
+        @policy.entropy.ephemeral_private,
+        server,
+        "doq",
+        true,
+        ts0,
+        @mutable ctx.tx_buf[..]
+    );
+    let pol_ok: bool8 = nb_ok && init_len > 0 && init_len <= 2048 && apply_policy(@mutable ctx.quic, policy);
+    let hs_st: u8 = match {
+        !pol_ok -> REFUSED,
+        !blocks? send_dgram(@sock, peer, @ctx.tx_buf[0..init_len]) -> FAILED,
+        _ -> blocks? drive_handshake(@sock, peer, ctx, deadline, 64)
+    };
+    let final_st: u8 = match hs_st == OK {
+        true -> blocks? query_loop(@sock, peer, resolution, ctx, 0, deadline),
+        false -> hs_st
+    };
+    resolution.quic_error = ctx.quic.error;
+    resolution.quic_version = ctx.quic.version;
+    resolution.cipher_alg = ctx.quic.cipher_alg;
+    // Send RFC 9250 DOQ_NO_ERROR (0x00) CONNECTION_CLOSE when established.
+    match ctx.quic.state == |qsess|::STATE_ESTABLISHED {
+        true -> {
+            let ts_c: u64 = next_ts(ctx.last_ts);
+            let n_close: u64 = |qsess|::send_connection_close(@mutable ctx.quic, 0, ts_c, @mutable ctx.tx_buf[..]);
+            match n_close > 0 && n_close <= 2048 {
+                true -> {
+                    _ = blocks? send_dgram(@sock, peer, @ctx.tx_buf[0..n_close]);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(sock);
+    transition final_st == OK && !(closed in |net|::NetworkUnitOutcome::Ok) {
+        true -> FAILED,
+        false -> final_st
+    }
+}
+
+machine query_loop(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    resolution: @mutable Result,
+    ctx: @mutable DoqContext,
+    stream_id: u64,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let now: u64 = now_ms();
+    mutable qbuf: [u8; 275];
+    let attempt: u64 = resolution.attempts;
+    let qlen: u64 = match attempt < 9 && !ctx.lookup.tcp {
+        true -> |resolver|::prepare(@mutable ctx.lookup, @mutable qbuf[2..], (attempt + 1) as u16, now / 1000),
+        false -> 0
+    };
+    let expected_id: u16 = ctx.lookup.id;
+    let framed: u64 = |doq_wire|::question(@mutable qbuf[..], qlen);
+    let generation: u64 = ctx.lookup.generation;
+    let ts: u64 = next_ts(ctx.last_ts);
+    ctx.last_ts = ts;
+    let pkt_len: u64 = match framed > 0 && framed <= 275 && |resolver|::sent(@mutable ctx.lookup, generation, now / 1000, true) {
+        true -> |qsess|::send_stream_packet(@mutable ctx.quic, stream_id, @qbuf[0..framed], true, ts, @mutable ctx.tx_buf[..]),
+        false -> 0
+    };
+    let sent_ok: bool8 = pkt_len > 0 && pkt_len <= 2048 && blocks? send_dgram(sock, peer, @ctx.tx_buf[0..pkt_len]);
+    let rlen: u64 = match {
+        now >= deadline -> 0,
+        !sent_ok -> 0,
+        _ -> {
+            resolution.attempts = attempt + 1;
+            blocks? read_doq_stream(sock, peer, ctx, stream_id, 0, deadline, 64)
+        }
+    };
+    // Restore local resolver correlation ID after RFC 9250 wire QID == 0 validation succeeded.
+    match rlen >= 14 && rlen <= 4096 {
+        true -> {
+            ctx.resp_buf[2] = (expected_id / 256) as u8;
+            ctx.resp_buf[3] = (expected_id % 256) as u8;
+        },
+        false -> {}
+    };
+    let recv_ok: bool8 = rlen >= 14 && rlen <= 4096 && |resolver|::receive(
+        @mutable ctx.lookup,
+        @mutable ctx.local,
+        generation,
+        ctx.lookup.policy.peer,
+        false,
+        now_ms() / 1000,
+        @ctx.resp_buf[2..rlen]
+    );
+    let _ret: bool8 = |qsess|::retire_stream(@mutable ctx.quic, stream_id);
+    let follow: bool8 = recv_ok && (ctx.lookup.phase in |resolver|::Phase::Ready) && resolution.attempts < 9;
+    let expired: bool8 = now_ms() >= deadline;
+    transition {
+        expired && !recv_ok -> TIMEOUT,
+        !sent_ok -> FAILED,
+        !recv_ok -> INVALID_REPLY,
+        ctx.lookup.phase in |resolver|::Phase::Complete -> OK,
+        follow -> blocks? query_loop(sock, peer, resolution, ctx, stream_id +| 4, deadline),
+        _ -> INVALID_REPLY
+    }
+}

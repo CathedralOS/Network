@@ -73,6 +73,9 @@ public data Response [copy] {
     tls_error: u8;
     attempts: u64;
     selected: |race|::Candidate;
+    content_type: [u8; 128];
+    content_type_length: u64;
+    duplicate_content_type: bool8;
 }
 
 machine now_ms(
@@ -167,6 +170,9 @@ data StreamContext {
     body_offset: u64;
     chunk_cursor: u64;
     status_code: u64;
+    content_type: [u8; 128];
+    content_type_length: u64;
+    duplicate_content_type: bool8;
 }
 
 data H2Context {
@@ -175,9 +181,187 @@ data H2Context {
     offset: u64;
     size: u64;
     status_code: u64;
+    content_type: [u8; 128];
+    content_type_length: u64;
+    duplicate_content_type: bool8;
 }
 
 data H2Kind = |h2_session|::Kind;
+
+machine eq_lower_ct(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let target: [u8; 12] = "content-type";
+    transition bytes.length != 12 {
+        true -> false,
+        false -> scan(bytes, @target [..], 0)
+    }
+
+    machine scan(
+        src: @[u8],
+        want: @[u8],
+        idx: u64
+    ) -> bool8
+        requires src.length == 12 && want.length == 12 && idx <= 12
+        terminates by 12u64 - idx
+    {
+        let ch: u8 = match idx < 12 {
+            true -> src[idx],
+            false -> 0u8
+        };
+        let lower: u8 = match ch >= 65u8 && ch <= 90u8 {
+            true -> ch + 32u8,
+            false -> ch
+        };
+        transition {
+            idx >= 12 -> true,
+            lower != want[idx] -> false,
+            _ -> scan(src, want, idx + 1)
+        }
+    }
+}
+
+machine capture_h1_content_type(
+    ctx: @mutable StreamContext,
+    parsed: @|http_stream|::ResponseHead,
+    base_off: u64
+)
+    reaches none
+{
+    ctx.content_type_length = 0;
+    ctx.duplicate_content_type = false;
+    scan(ctx, parsed, base_off, 0, false);
+
+    machine scan(
+        c: @mutable StreamContext,
+        p: @|http_stream|::ResponseHead,
+        base: u64,
+        idx: u64,
+        seen: bool8
+    )
+        requires idx <= 32
+        terminates by 32u64 - idx
+    {
+        let active: bool8 = idx < p.header_count && idx < 32;
+        let h: |http_wire|::HeaderSpan = match active {
+            true -> p.headers[idx],
+            false -> p.headers[0]
+        };
+        let ns: u64 = base +| h.name.offset;
+        let ne: u64 = ns +| h.name.length;
+        let vs: u64 = base +| h.value.offset;
+        let ve: u64 = vs +| h.value.length;
+        let valid_n: bool8 = active && h.name.length == 12 && ns <= ne && ne <= MAX_WIRE_RX;
+        let is_ct: bool8 = valid_n && eq_lower_ct(@c.rx[ns..ne]);
+        let next_seen: bool8 = match is_ct {
+            true -> {
+                match seen {
+                    true -> {
+                        c.duplicate_content_type = true;
+                    },
+                    false -> {
+                        let vlen: u64 = h.value.length;
+                        let copy_ok: bool8 = vlen <= 128 && vs <= ve && ve <= MAX_WIRE_RX && (vlen == 0 || |slice|::copy_bytes_range(
+                            @c.rx[vs..ve],
+                            @mutable c.content_type[..],
+                            0,
+                            0,
+                            vlen
+                        ));
+                        match copy_ok {
+                            true -> {
+                                c.content_type_length = vlen;
+                            },
+                            false -> {
+                                c.content_type_length = 0;
+                            }
+                        };
+                    }
+                };
+                true
+            },
+            false -> seen
+        };
+        transition {
+            !active || idx >= 32 -> {},
+            _ -> scan(c, p, base, idx + 1, next_seen)
+        }
+    }
+}
+
+machine capture_h2_content_type(
+    ctx: @mutable H2Context
+)
+    reaches none
+{
+    ctx.content_type_length = 0;
+    ctx.duplicate_content_type = false;
+    scan(ctx, 0, false);
+
+    machine scan(
+        c: @mutable H2Context,
+        idx: u64,
+        seen: bool8
+    )
+        requires idx <= 64
+        terminates by 64u64 - idx
+    {
+        let active: bool8 = idx < c.client.response.headers.count && idx < 64;
+        let s: u64 = match active {
+            true -> c.client.response.headers.fields[idx].start,
+            false -> 0
+        };
+        let ne: u64 = match active {
+            true -> c.client.response.headers.fields[idx].name_end,
+            false -> 0
+        };
+        let vs: u64 = match active {
+            true -> c.client.response.headers.fields[idx].value_start,
+            false -> 0
+        };
+        let ve: u64 = match active {
+            true -> c.client.response.headers.fields[idx].end,
+            false -> 0
+        };
+        let valid_n: bool8 = active && s < ne && ne <= 16384 && ne - s == 12;
+        let is_ct: bool8 = valid_n && eq_lower_ct(@c.client.response.headers.bytes[s..ne]);
+        let next_seen: bool8 = match is_ct {
+            true -> {
+                match seen {
+                    true -> {
+                        c.duplicate_content_type = true;
+                    },
+                    false -> {
+                        let vlen: u64 = ve -| vs;
+                        let copy_ok: bool8 = vs <= ve && ve <= 16384 && vlen <= 128 && (vlen == 0 || |slice|::copy_bytes_range(
+                            @c.client.response.headers.bytes[vs..ve],
+                            @mutable c.content_type[..],
+                            0,
+                            0,
+                            vlen
+                        ));
+                        match copy_ok {
+                            true -> {
+                                c.content_type_length = vlen;
+                            },
+                            false -> {
+                                c.content_type_length = 0;
+                            }
+                        };
+                    }
+                };
+                true
+            },
+            false -> seen
+        };
+        transition {
+            !active || idx >= 64 -> {},
+            _ -> scan(c, idx + 1, next_seen)
+        }
+    }
+}
 
 machine parse_rx_chunks(
     state: @mutable TransferState,
@@ -253,6 +437,7 @@ machine parse_rx_head(
             ctx.status_code = parsed.status_code as u64;
             ctx.body_mode = parsed.body_mode;
             ctx.content_length = parsed.content_length;
+            capture_h1_content_type(ctx, @parsed, off);
             ctx.body_offset = off +| parsed.header_bytes;
             ctx.chunk_cursor = ctx.body_offset;
             |channel|::OK
@@ -424,6 +609,7 @@ machine h2_publish(
         event.kind == H2Kind::Invalid || event.kind == H2Kind::Reset || event.kind == H2Kind::Refused -> |channel|::INVALID,
         event.kind == H2Kind::Head -> {
             ctx.status_code = ctx.client.response.fields.status as u64;
+            capture_h2_content_type(ctx);
             |channel|::MORE
         },
         event.kind == H2Kind::Body -> {
@@ -664,6 +850,9 @@ machine run_on_flow(
                                 @mutable h2_ctx
                             );
                             resp.status = h2_ctx.status_code;
+                            resp.content_type = h2_ctx.content_type;
+                            resp.content_type_length = h2_ctx.content_type_length;
+                            resp.duplicate_content_type = h2_ctx.duplicate_content_type;
                             resp.cipher_suite = sr.cipher_suite;
                             resp.negotiated_group = sr.negotiated_group;
                             resp.tls_error = sr.tls_error;
@@ -687,6 +876,9 @@ machine run_on_flow(
                         @mutable ctx
                     );
                     resp.status = ctx.status_code;
+                    resp.content_type = ctx.content_type;
+                    resp.content_type_length = ctx.content_type_length;
+                    resp.duplicate_content_type = ctx.duplicate_content_type;
                     resp.cipher_suite = sr.cipher_suite;
                     resp.negotiated_group = sr.negotiated_group;
                     resp.tls_error = sr.tls_error;
@@ -1205,6 +1397,8 @@ public machine send(
                             true -> {
                                 sess.h2_started = true;
                                 sess.h2.status_code = 0;
+                                sess.h2.content_type_length = 0;
+                                sess.h2.duplicate_content_type = false;
                                 let sr: |channel|::SessionResult = blocks? |channel|::exchange::<TransferState, H2Context, h2_turn>(
                                     @mutable sess.buf,
                                     flow,
@@ -1214,6 +1408,9 @@ public machine send(
                                     @mutable sess.h2
                                 );
                                 r.status = sess.h2.status_code;
+                                r.content_type = sess.h2.content_type;
+                                r.content_type_length = sess.h2.content_type_length;
+                                r.duplicate_content_type = sess.h2.duplicate_content_type;
                                 r.tls_error = sr.tls_error;
                                 let mapped: u8 = map_tls_status(sr.status);
                                 match mapped != OK || sess.h2.client.failed || sess.h2.client.peer.draining {
@@ -1236,6 +1433,9 @@ public machine send(
                                     @mutable ctx
                                 );
                                 r.status = ctx.status_code;
+                                r.content_type = ctx.content_type;
+                                r.content_type_length = ctx.content_type_length;
+                                r.duplicate_content_type = ctx.duplicate_content_type;
                                 r.tls_error = sr.tls_error;
                                 let mapped: u8 = map_tls_status(sr.status);
                                 let exact_end: bool8 = match {
