@@ -173,7 +173,12 @@ Use trusted dependencies and keep the test peers isolated.
   connection counts, certificate failures and close accounting.
 - [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
   independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
-  [TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes. The [inspector](../tools/inspect/) compares
+  [OpenSSL TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes, or
+  `make -f tests/native_mqtt/Makefile trace` for 100% static pure-Omega
+  [native MQTT over TLS 1.3](../hosted/native_mqtt/) (zero OpenSSL, zero
+  `libc`, IPv4 + IPv6, 2-cert ECDSA P-256/P-384 & RSA-2048 chains, all three
+  TLS 1.3 AEAD suites, MQTT 3.1.1 & 5.0, and 22/22 cleanly closed sockets under
+  `ulimit -s 3072`). The [inspector](../tools/inspect/) compares
   all 14 control packet types in a separate loopback capture.
 - [TURN](../clients/turn/) uses the classic authenticated UDP
   profile with coturn. Test all four IPv4 and IPv6 control and relay

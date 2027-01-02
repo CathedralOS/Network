@@ -1,0 +1,473 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {network_native_mqtt}/client.omg as mqtt;
+use {network_native_https}/tls13_channel.omg as channel;
+use {network_racing}/race.omg;
+use {network_tls13}/handshake.omg as tls;
+
+const NAME: [u8; 19] = "broker.fixture.test";
+
+data ParsedArgs {
+    ok: bool8;
+    p256_ca: [u8; 65];
+    p256_wrong: [u8; 65];
+    p384_ca: [u8; 97];
+    p384_wrong: [u8; 97];
+    rsa_ca: [u8; 512];
+    rsa_wrong: [u8; 512];
+    now_utc: i64;
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> (ch - 97u8) + 10u8,
+        ch >= 65u8 && ch <= 70u8 -> (ch - 65u8) + 10u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8],
+    byte_count: u64,
+    idx: u64
+) -> bool8
+    reaches none
+    requires byte_count <= 512 && byte_count <= dst.length && idx <= byte_count
+    terminates by byte_count - idx
+{
+    let ok_len: bool8 = src.length == byte_count * 2;
+    let pos: u64 = idx * 2;
+    let in_range: bool8 = ok_len && idx < byte_count && pos + 1 < src.length;
+    let hi: u8 = match in_range {
+        true -> hex_nibble(src[pos]),
+        false -> 255u8
+    };
+    let lo: u8 = match in_range {
+        true -> hex_nibble(src[pos + 1]),
+        false -> 255u8
+    };
+    let valid_byte: bool8 = in_range && hi <= 15u8 && lo <= 15u8;
+    match valid_byte {
+        true -> {
+            dst[idx] = (hi * 16u8) | lo;
+        },
+        false -> {}
+    };
+    transition {
+        !ok_len -> false,
+        idx >= byte_count -> true,
+        !valid_byte -> false,
+        _ -> decode_hex(src, dst, byte_count, idx + 1)
+    }
+}
+
+machine parse_i64(
+    src: @[u8],
+    idx: u64,
+    acc: i64
+) -> i64
+    reaches none
+    requires idx <= src.length
+    terminates by src.length - idx
+{
+    transition {
+        src.length == 0 || src.length > 18 -> 0i64,
+        idx >= src.length -> acc,
+        src[idx] < 48u8 || src[idx] > 57u8 -> 0i64,
+        _ -> parse_i64(src, idx + 1, acc *| 10i64 +| ((src[idx] - 48u8) as i64))
+    }
+}
+
+machine read_hex_arg(
+    arg_index: u64,
+    dst: @mutable [u8],
+    expected_bytes: u64
+) -> bool8
+    requires expected_bytes <= dst.length && expected_bytes <= 512
+{
+    mutable buf: [u8; 1040];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let ok: bool8 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length == expected_bytes * 2 {
+                true -> decode_hex(@buf[0..length], dst, expected_bytes, 0),
+                false -> false
+            },
+        _ -> false
+    };
+    ok
+}
+
+machine read_i64_arg(
+    arg_index: u64
+) -> i64 {
+    mutable buf: [u8; 32];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let val: i64 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length <= 18 {
+                true -> parse_i64(@buf[0..length], 0, 0i64),
+                false -> 0i64
+            },
+        _ -> 0i64
+    };
+    val
+}
+
+machine parse_all_args(
+    out: @mutable ParsedArgs
+) -> bool8 {
+    let ok1: bool8 = read_hex_arg(1, @mutable out.p256_ca[..], 65);
+    let ok2: bool8 = read_hex_arg(2, @mutable out.p256_wrong[..], 65);
+    out.now_utc = read_i64_arg(3);
+    let ok4: bool8 = read_hex_arg(4, @mutable out.p384_ca[..], 97);
+    let ok5: bool8 = read_hex_arg(5, @mutable out.p384_wrong[..], 97);
+    let ok6: bool8 = read_hex_arg(6, @mutable out.rsa_ca[..], 256);
+    let ok7: bool8 = read_hex_arg(7, @mutable out.rsa_wrong[..], 256);
+    out.ok = ok1 && ok2 && out.now_utc > 1700000000i64 && ok4 && ok5 && ok6 && ok7;
+    out.ok
+}
+
+machine make_entropy(
+    seed: u8
+) -> |channel|::Entropy
+    reaches none
+{
+    mutable ent: |channel|::Entropy;
+    fill_32(@mutable ent.client_random, seed, 0);
+    fill_32(@mutable ent.x25519_scalar, seed +| 37u8, 0);
+    fill_32(@mutable ent.p256_scalar, seed +| 91u8, 0);
+    ent.x25519_scalar[0] = (ent.x25519_scalar[0] & 0xf8u8) | 0x08u8;
+    ent.x25519_scalar[31] = (ent.x25519_scalar[31] & 0x7fu8) | 0x40u8;
+    ent.p256_scalar[0] = 0x11u8;
+    ent.p256_scalar[31] = (ent.p256_scalar[31] | 0x01u8);
+    ent
+
+    machine fill_32(
+        arr: @mutable [u8; 32],
+        base: u8,
+        idx: u64
+    )
+        requires idx <= 32
+        terminates by 32u64 - idx
+    {
+        match idx < 32 {
+            true -> {
+                arr[idx] = base +% ((idx as u8) *% 17u8) +% 5u8;
+            },
+            false -> {}
+        };
+        transition idx >= 32 {
+            true -> {},
+            false -> fill_32(arr, base, idx + 1)
+        }
+    }
+}
+
+machine make_p256_policy(
+    ca: @[u8; 65],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |channel|::SecurityPolicy;
+    pol.anchor.kind = |mqtt|::KEY_KIND_P256;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable pol.anchor.p256[..], 0, 0, 65);
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc;
+    pol.preferred_cipher = cipher;
+    pol.entropy = make_entropy(seed);
+    pol
+}
+
+machine make_p384_policy(
+    ca: @[u8; 97],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |channel|::SecurityPolicy;
+    pol.anchor.kind = |mqtt|::KEY_KIND_P384;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable pol.anchor.p384[..], 0, 0, 97);
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc;
+    pol.preferred_cipher = cipher;
+    pol.entropy = make_entropy(seed);
+    pol
+}
+
+machine make_rsa_policy(
+    ca: @[u8; 512],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |channel|::SecurityPolicy;
+    pol.anchor.kind = |mqtt|::KEY_KIND_RSA;
+    _ = |slice|::copy_bytes_range(@ca[0..256], @mutable pol.anchor.rsa_modulus[..], 0, 0, 256);
+    pol.anchor.rsa_modulus_len = 256;
+    pol.anchor.rsa_exponent = 65537;
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc;
+    pol.preferred_cipher = cipher;
+    pol.entropy = make_entropy(seed);
+    pol
+}
+
+machine peer(
+    port: u16,
+    ipv6: bool8
+) -> |race|::Candidate
+    reaches none
+{
+    mutable candidate: |race|::Candidate;
+    candidate.grant = 44;
+    candidate.port = port;
+    match ipv6 {
+        true -> {
+            candidate.family = 6;
+            candidate.octets[15] = 1;
+        },
+        false -> {
+            candidate.family = 4;
+            candidate.octets[0] = 127;
+            candidate.octets[3] = 1;
+        }
+    };
+    candidate
+}
+
+data Scenario [copy] {
+    case Exchange;
+    case Cancel;
+    case Deny;
+    case Wait;
+    case PublishLimit;
+    case ReceiveLimit;
+    case Decline;
+    case Retained;
+}
+
+data Journal {
+    sends: u8;
+    deliveries: u8;
+    ping: bool8;
+    mode: Scenario;
+}
+
+machine message(
+    level: u8
+) -> @[u8]
+    reaches none
+{
+    transition level {
+        0 -> "zero",
+        1 -> "one",
+        _ -> "two"
+    }
+}
+
+Observer satisfies |mqtt|::Application<Journal> {
+    machine next(
+        state: @mutable Journal,
+        topic: @mutable [u8],
+        payload: @mutable [u8]
+    ) -> |mqtt|::Command
+        reaches none
+    {
+        let level: u8 = state.sends;
+        let name: @[u8] = match state.mode == Scenario::Deny {
+            true -> "denied/data",
+            false -> "local/data"
+        };
+        let body: @[u8] = message(level);
+        let result: |mqtt|::Command = match {
+            state.mode == Scenario::Retained && state.deliveries == 1 -> |mqtt|::Command::Disconnect,
+            state.mode == Scenario::ReceiveLimit || state.mode == Scenario::Decline || state.mode == Scenario::Retained -> |mqtt|::Command::Wait,
+            state.mode == Scenario::Cancel -> |mqtt|::Command::Cancel,
+            state.mode == Scenario::Wait -> |mqtt|::Command::Wait,
+            state.mode == Scenario::PublishLimit -> |mqtt|::Command::Publish { name_length: 1025, payload_length: 0, qos: 0 },
+            state.deliveries < level -> |mqtt|::Command::Wait,
+            level < 3 -> {
+                let copied: bool8 = |slice|::copy_bytes_range(name, topic, 0, 0, name.length) && |slice|::copy_bytes_range(body, payload, 0, 0, body.length);
+                state.sends = level + 1;
+                match copied {
+                    true -> |mqtt|::Command::Publish {
+                            name_length: name.length,
+                            payload_length: body.length,
+                            qos: level
+                        },
+                    false -> |mqtt|::Command::Cancel
+                }
+            },
+            !state.ping -> {
+                state.ping = true;
+                |mqtt|::Command::Ping
+            },
+            _ -> |mqtt|::Command::Disconnect
+        };
+        result
+    }
+
+    machine accept(
+        state: @mutable Journal,
+        topic: @[u8],
+        payload: @[u8],
+        qos: u8
+    ) -> bool8
+        reaches none
+    {
+        let retained: bool8 = state.mode == Scenario::Retained && qos == 1 && |slice|::bytes_equal(topic, "stored/ok") && payload.length == 15000
+            && payload[0] == 0 && payload[14999] == 0;
+        let accepted: bool8 = retained || (state.mode == Scenario::Exchange && qos == state.deliveries && qos < 3 && |slice|::bytes_equal(topic, "local/data")
+            && |slice|::bytes_equal(payload, message(qos)));
+        match accepted {
+            true -> {
+                state.deliveries = state.deliveries +| 1;
+            },
+            false -> {}
+        };
+        accepted
+    }
+}
+
+machine exercise(
+    pol: @|channel|::SecurityPolicy,
+    port: u16,
+    grant: @[u8],
+    server: @[u8],
+    mode: Scenario,
+    ipv6: bool8,
+    extended: bool8
+) -> |mqtt|::Result
+    blocks?
+    terminates?
+{
+    mutable journal: Journal;
+    journal.mode = mode;
+    let timeout: u32 = match mode == Scenario::Wait {
+        true -> 500,
+        false -> 5000
+    };
+    let subscription: @[u8] = match mode {
+        Scenario::ReceiveLimit -> "stored/large",
+        Scenario::Decline -> "stored/deny",
+        Scenario::Retained -> "stored/ok",
+        _ -> "local/+"
+    };
+    let result: |mqtt|::Result = match extended {
+        true -> blocks? |mqtt|::run5::<Journal,
+        Observer>(@mutable journal, grant, peer(port, ipv6), server, pol, "OmegaFive", subscription, 2, "local/#", timeout), false ->
+            blocks? |mqtt|::run::<Journal,
+        Observer>(@mutable journal, grant, peer(port, ipv6), server, pol, "Omega", subscription, 2, "local/#", timeout)
+    };
+    result
+}
+
+machine run_all(
+    pa: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    let future_utc: i64 = pa.now_utc +| (86400i64 *| 30i64);
+    let p256_128: |channel|::SecurityPolicy = make_p256_policy(@pa.p256_ca, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 1u8);
+    let p256_chacha: |channel|::SecurityPolicy = make_p256_policy(@pa.p256_ca, pa.now_utc, |tls|::CIPHER_CHACHA20_POLY1305_SHA256, 2u8);
+    let p256_256: |channel|::SecurityPolicy = make_p256_policy(@pa.p256_ca, pa.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 3u8);
+    let p256_bad: |channel|::SecurityPolicy = make_p256_policy(@pa.p256_wrong, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 4u8);
+    let p256_exp: |channel|::SecurityPolicy = make_p256_policy(@pa.p256_ca, future_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 5u8);
+    let p384_ok: |channel|::SecurityPolicy = make_p384_policy(@pa.p384_ca, pa.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 6u8);
+    let p384_bad: |channel|::SecurityPolicy = make_p384_policy(@pa.p384_wrong, pa.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 7u8);
+    let p384_exp: |channel|::SecurityPolicy = make_p384_policy(@pa.p384_ca, future_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 8u8);
+    let rsa_ok: |channel|::SecurityPolicy = make_rsa_policy(@pa.rsa_ca, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 9u8);
+    let rsa_bad: |channel|::SecurityPolicy = make_rsa_policy(@pa.rsa_wrong, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 10u8);
+    let rsa_exp: |channel|::SecurityPolicy = make_rsa_policy(@pa.rsa_ca, future_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 11u8);
+
+    // 1..11: Refusals, limits, cancellation, timeout, and 15 KiB multi-record retained delivery
+    let r_refused: |mqtt|::Result = blocks? exercise(@p256_128, 28884, "other.test", @NAME[..], Scenario::Exchange, false, false);
+    let r_wrong_san: |mqtt|::Result = blocks? exercise(@p256_128, 28884, "wrong.fixture.test", "wrong.fixture.test", Scenario::Exchange, false, false);
+    let r_untrusted: |mqtt|::Result = blocks? exercise(@p256_bad, 28884, @NAME[..], @NAME[..], Scenario::Exchange, false, false);
+    let r_expired: |mqtt|::Result = blocks? exercise(@p256_exp, 28884, @NAME[..], @NAME[..], Scenario::Exchange, false, false);
+    let r_cancelled: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Cancel, true, false);
+    let r_denied: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Deny, false, false);
+    let r_timeout: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Wait, false, false);
+    let r_pub_lim: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::PublishLimit, true, false);
+    let r_rx_lim: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::ReceiveLimit, true, false);
+    let r_declined: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Decline, false, false);
+    let r_retained: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Retained, false, false);
+
+    // 12..18: MQTT 3.1.1 & 5.0 full QoS 0/1/2 exchanges on IPv4 & IPv6 across all 3 TLS 1.3 AEAD suites (2-cert ECDSA P-256)
+    let r_v3_v4: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Exchange, false, false);
+    let r_v3_v6: |mqtt|::Result = blocks? exercise(@p256_chacha, 28884, @NAME[..], @NAME[..], Scenario::Exchange, true, false);
+    let r_v5_v4: |mqtt|::Result = blocks? exercise(@p256_256, 28884, @NAME[..], @NAME[..], Scenario::Exchange, false, true);
+    let r_v5_v6: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Exchange, true, true);
+    let r_v5_cancel: |mqtt|::Result = blocks? exercise(@p256_128, 28884, @NAME[..], @NAME[..], Scenario::Cancel, true, true);
+    let r_v5_badca: |mqtt|::Result = blocks? exercise(@p256_bad, 28884, @NAME[..], @NAME[..], Scenario::Exchange, false, true);
+    let r_v5_refused: |mqtt|::Result = blocks? exercise(@p256_128, 28884, "other.test", @NAME[..], Scenario::Exchange, false, true);
+
+    // 19..24: 2-cert ECDSA P-384 (28885) & 2-cert RSA-2048 (28886) full exchanges + untrusted & expired refusals
+    let r_p384_ok: |mqtt|::Result = blocks? exercise(@p384_ok, 28885, @NAME[..], @NAME[..], Scenario::Exchange, false, true);
+    let r_p384_bad: |mqtt|::Result = blocks? exercise(@p384_bad, 28885, @NAME[..], @NAME[..], Scenario::Exchange, false, true);
+    let r_p384_exp: |mqtt|::Result = blocks? exercise(@p384_exp, 28885, @NAME[..], @NAME[..], Scenario::Exchange, false, true);
+    let r_rsa_ok: |mqtt|::Result = blocks? exercise(@rsa_ok, 28886, @NAME[..], @NAME[..], Scenario::Exchange, false, false);
+    let r_rsa_bad: |mqtt|::Result = blocks? exercise(@rsa_bad, 28886, @NAME[..], @NAME[..], Scenario::Exchange, false, false);
+    let r_rsa_exp: |mqtt|::Result = blocks? exercise(@rsa_exp, 28886, @NAME[..], @NAME[..], Scenario::Exchange, false, false);
+
+    transition {
+        r_refused.outcome != |mqtt|::Outcome::Refused -> 3,
+        r_wrong_san.outcome != |mqtt|::Outcome::TlsFailed -> 4,
+        r_untrusted.outcome != |mqtt|::Outcome::TlsFailed -> 5,
+        r_expired.outcome != |mqtt|::Outcome::TlsFailed || r_expired.tls_error != |tls|::ERR_CERT_EXPIRED -> 6,
+        r_cancelled.outcome != |mqtt|::Outcome::Cancelled -> 7,
+        r_denied.outcome != |mqtt|::Outcome::Refused || r_denied.published != 0 -> 8,
+        r_timeout.outcome != |mqtt|::Outcome::TimedOut -> 9,
+        r_pub_lim.outcome != |mqtt|::Outcome::Limit -> 10,
+        r_rx_lim.outcome != |mqtt|::Outcome::Limit || r_rx_lim.received != 0 -> 11,
+        r_declined.outcome != |mqtt|::Outcome::Cancelled || r_declined.received != 0 -> 12,
+        r_retained.outcome != |mqtt|::Outcome::Completed || r_retained.received != 1 -> 13,
+        r_v3_v4.outcome != |mqtt|::Outcome::Completed || r_v3_v4.published != 3 || r_v3_v4.received != 3 || r_v3_v4.cipher_suite != |tls|::CIPHER_AES_128_GCM_SHA256 ->
+            14,
+        r_v3_v6.outcome != |mqtt|::Outcome::Completed || r_v3_v6.published != 3 || r_v3_v6.received != 3 || r_v3_v6.cipher_suite != |tls|::CIPHER_CHACHA20_POLY1305_SHA256 ->
+            15,
+        r_v5_v4.outcome != |mqtt|::Outcome::Completed || r_v5_v4.published != 3 || r_v5_v4.received != 3 || r_v5_v4.cipher_suite != |tls|::CIPHER_AES_256_GCM_SHA384 ->
+            16,
+        r_v5_v6.outcome != |mqtt|::Outcome::Completed || r_v5_v6.published != 3 || r_v5_v6.received != 3 -> 17,
+        r_v5_cancel.outcome != |mqtt|::Outcome::Cancelled || r_v5_cancel.published != 0 -> 18,
+        r_v5_badca.outcome != |mqtt|::Outcome::TlsFailed -> 19,
+        r_v5_refused.outcome != |mqtt|::Outcome::Refused || r_v5_refused.published != 0 -> 20,
+        r_p384_ok.outcome != |mqtt|::Outcome::Completed || r_p384_ok.published != 3 || r_p384_ok.received != 3 || r_p384_ok.cipher_suite != |tls|::CIPHER_AES_256_GCM_SHA384 ->
+            21,
+        r_p384_bad.outcome != |mqtt|::Outcome::TlsFailed -> 22,
+        r_p384_exp.outcome != |mqtt|::Outcome::TlsFailed || r_p384_exp.tls_error != |tls|::ERR_CERT_EXPIRED -> 23,
+        r_rsa_ok.outcome != |mqtt|::Outcome::Completed || r_rsa_ok.published != 3 || r_rsa_ok.received != 3 || r_rsa_ok.cipher_suite != |tls|::CIPHER_AES_128_GCM_SHA256 ->
+            24,
+        r_rsa_bad.outcome != |mqtt|::Outcome::TlsFailed -> 25,
+        r_rsa_exp.outcome != |mqtt|::Outcome::TlsFailed || r_rsa_exp.tls_error != |tls|::ERR_CERT_EXPIRED -> 26,
+        _ -> 0
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable pa: ParsedArgs;
+    let code: i32 = match parse_all_args(@mutable pa) {
+        true -> blocks? run_all(@pa),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
