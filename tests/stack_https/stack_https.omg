@@ -1,0 +1,824 @@
+// Pure-Omega (`reaches none`) end-to-end HTTPS/1.1 & HTTPS/2 over Userspace High-BDP TCP:
+//   - Layer 4: stack/endpoints/tcp_window/scalable.omg (Window Scaling, ECN, RFC 6675 SACK, CUBIC)
+//   - Layer 6: clients/tls13/handshake.omg (RFC 8446 TLS 1.3 X25519 + Ed25519 X.509 CA + SAN + UTC
+//              validity + CertificateVerify + ALPN + ChaCha20-Poly1305 + KeyUpdate + close_notify)
+//   - Layer 7: clients/http/streaming.omg & server.omg (RFC 9112 HTTP/1.1) and
+//              clients/http/http2/session.omg & server.omg (RFC 9113 HTTP/2)
+// Zero host I/O, zero OpenSSL, zero libsoup, zero libc, zero .data/.bss writable globals.
+use {omega}/language/core/collections/slice.omg;
+use {network_internet}/address.omg as addr;
+use {network_tcp}/wire.omg as tcp;
+use {network_url}/target.omg as url;
+use {network_tcp_window}/connection.omg as base_conn;
+use {network_tcp_window}/congestion.omg as cc;
+use {network_tcp_window}/scalable.omg as sc;
+use {network_tls13}/handshake.omg as tls;
+use {network_http_client}/streaming.omg as h1c;
+use {network_http_client}/server.omg as h1s;
+use {network_http2}/hpack.omg;
+use {network_http2_client}/session.omg as h2c;
+use {network_http2_client}/server.omg as h2s;
+
+public trait StackHttpsTests {
+    machine run()
+        crashes? Trap;
+}
+
+const CLIENT_IP_U32: u32 = 0x0a000001u32;
+const SERVER_IP_U32: u32 = 0x0a000002u32;
+const VALID_UTC_TIME: i64 = 1770000000i64; // 2026-02-02 UTC (within 2026..2036 cert window)
+
+// RFC 8032 Ed25519 test CA/leaf fixtures (CA seed fill32(0xa1), leaf seed fill32(0xb1)).
+const TEST_CA_PUB: [u8; 32] = [
+    0xbcu8, 0x7cu8, 0xbcu8, 0xb5u8, 0x63u8, 0x63u8, 0x75u8, 0xfau8, 0x1du8, 0x82u8, 0x43u8, 0x4du8, 0x46u8, 0x67u8, 0x24u8, 0xd9u8, 0x23u8, 0x77u8, 0xf5u8,
+    0x3bu8, 0x98u8, 0x06u8, 0x95u8, 0xddu8, 0x49u8, 0xd2u8, 0x6du8, 0x0cu8, 0xe1u8, 0x22u8, 0x05u8, 0xa5u8
+];
+const TEST_LEAF_PUB: [u8; 32] = [
+    0x47u8, 0x21u8, 0xb5u8, 0xb6u8, 0x32u8, 0x27u8, 0x2eu8, 0x65u8, 0xa6u8, 0x8du8, 0xdau8, 0x7au8, 0xc2u8, 0x5bu8, 0x41u8, 0x85u8, 0xf8u8, 0xb0u8, 0x19u8,
+    0x16u8, 0xdbu8, 0x18u8, 0x5cu8, 0x14u8, 0x28u8, 0x7du8, 0xb9u8, 0x2eu8, 0x2bu8, 0x77u8, 0x0fu8, 0xaeu8
+];
+const TEST_CA_SIG: [u8; 64] = [
+    0x10u8, 0x91u8, 0x32u8, 0x46u8, 0x0cu8, 0x3cu8, 0x5bu8, 0x17u8, 0x61u8, 0x60u8, 0xd2u8, 0xa8u8, 0x6du8, 0x60u8, 0xdeu8, 0xeeu8, 0x00u8, 0xddu8, 0xcfu8,
+    0xe7u8, 0x80u8, 0x96u8, 0x97u8, 0x24u8, 0xd6u8, 0x78u8, 0x1du8, 0x02u8, 0xcau8, 0x6cu8, 0x15u8, 0xc4u8, 0x82u8, 0xb4u8, 0x50u8, 0x34u8, 0x2du8, 0x8bu8,
+    0xa3u8, 0x90u8, 0x59u8, 0xfau8, 0x98u8, 0x97u8, 0xdau8, 0xfdu8, 0x4du8, 0x33u8, 0xe8u8, 0x56u8, 0xd0u8, 0x84u8, 0x7cu8, 0x90u8, 0x9fu8, 0x7eu8, 0x9cu8,
+    0x0fu8, 0x89u8, 0xebu8, 0xa0u8, 0x53u8, 0x7au8, 0x08u8
+];
+
+// Caller-owned userspace TCP + TLS 1.3 peer state (~72 KiB, zero heap, zero globals).
+public data StackPair {
+    cli_tcp: |sc|::ScalableEndpoint;
+    srv_tcp: |sc|::ScalableEndpoint;
+    c_tx: [u8; 8192];
+    c_rx: [u8; 8192];
+    c_rxp: [bool8; 8192];
+    s_tx: [u8; 8192];
+    s_rx: [u8; 8192];
+    s_rxp: [bool8; 8192];
+    cli_tls: |tls|::Connection;
+    srv_tls: |tls|::Connection;
+    wire_a: [u8; 4096];
+    wire_b: [u8; 4096];
+    app_a: [u8; 4096];
+    app_b: [u8; 4096];
+    now_ms: u64;
+}
+
+machine check(
+    cond: bool8
+)
+    ensures cond
+    crashes? Trap
+    reaches none
+{
+    transition cond {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine fill32(
+    v: u8
+) -> [u8; 32]
+    reaches none
+{
+    [
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v,
+        v
+    ]
+}
+
+machine build_ed25519_leaf_cert(
+) -> [u8; 238]
+    reaches none
+{
+    mutable der: [u8; 238];
+    let hdr: [u8; 36] = [
+        0x30u8, 0x81u8, 0xebu8, 0x30u8, 0x81u8, 0x9eu8, 0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x01u8, 0x01u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8,
+        0x65u8, 0x70u8, 0x30u8, 0x0du8, 0x31u8, 0x0bu8, 0x30u8, 0x09u8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8, 0x0cu8, 0x02u8, 0x43u8, 0x41u8
+    ];
+    _ = |slice|::copy_range::<u8>(@hdr[..], @mutable der[..], 0, 0, 36);
+    let val_hdr: [u8; 4] = [0x30u8, 0x1eu8, 0x17u8, 0x0du8];
+    _ = |slice|::copy_range::<u8>(@val_hdr[..], @mutable der[..], 0, 36, 4);
+    _ = |slice|::copy_range::<u8>("260101000000Z", @mutable der[..], 0, 40, 13);
+    der[53] = 0x17u8;
+    der[54] = 0x0du8;
+    _ = |slice|::copy_range::<u8>("360101000000Z", @mutable der[..], 0, 55, 13);
+    let subj_spki: [u8; 29] = [
+        0x30u8, 0x0fu8, 0x31u8, 0x0du8, 0x30u8, 0x0bu8, 0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8, 0x0cu8, 0x04u8, 0x6cu8, 0x65u8, 0x61u8, 0x66u8, 0x30u8, 0x2au8,
+        0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8
+    ];
+    _ = |slice|::copy_range::<u8>(@subj_spki[..], @mutable der[..], 0, 68, 29);
+    _ = |slice|::copy_range::<u8>(@TEST_LEAF_PUB[..], @mutable der[..], 0, 97, 32);
+    let ext_hdr: [u8; 17] = [
+        0xa3u8, 0x21u8, 0x30u8, 0x1fu8, 0x30u8, 0x1du8, 0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x11u8, 0x04u8, 0x16u8, 0x30u8, 0x14u8, 0x82u8, 0x12u8
+    ];
+    _ = |slice|::copy_range::<u8>(@ext_hdr[..], @mutable der[..], 0, 129, 17);
+    _ = |slice|::copy_range::<u8>("tls13.example.test", @mutable der[..], 0, 146, 18);
+    let sig_hdr: [u8; 10] = [
+        0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x41u8, 0x00u8
+    ];
+    _ = |slice|::copy_range::<u8>(@sig_hdr[..], @mutable der[..], 0, 164, 10);
+    _ = |slice|::copy_range::<u8>(@TEST_CA_SIG[..], @mutable der[..], 0, 174, 64);
+    der
+}
+
+machine fill_pattern(
+    buf: @mutable [u8],
+    mul: u64,
+    add: u64,
+    idx: u64
+)
+    requires idx <= buf.length
+    terminates by buf.length - idx
+    reaches none
+{
+    match idx < buf.length {
+        true -> {
+            buf[idx] = (((idx *| mul) +| add) & 255) as u8;
+        },
+        false -> {}
+    };
+    transition idx >= buf.length {
+        true -> {},
+        false -> fill_pattern(buf, mul, add, idx + 1)
+    }
+}
+
+machine verify_pattern(
+    buf: @[u8],
+    mul: u64,
+    add: u64,
+    idx: u64
+) -> bool8
+    requires idx <= buf.length
+    terminates by buf.length - idx
+    reaches none
+{
+    let bad: bool8 = idx < buf.length && buf[idx] != ((((idx *| mul) +| add) & 255) as u8);
+    transition {
+        idx >= buf.length -> true,
+        bad -> false,
+        _ -> verify_pattern(buf, mul, add, idx + 1)
+    }
+}
+
+// Open both userspace High-BDP TCP endpoints (CUBIC, SACK, Window Scale, ECN) and run 3-way handshake.
+machine tcp_handshake(
+    pair: @mutable StackPair,
+    mtu: u16
+) -> bool8
+    reaches none
+{
+    let c_ip: |addr|::IP = |addr|::ipv4(CLIENT_IP_U32);
+    let s_ip: |addr|::IP = |addr|::ipv4(SERVER_IP_U32);
+    let c_path: |base_conn|::Path = |base_conn|::Path {
+        local: c_ip,
+        remote: s_ip,
+        local_port: 49152u16,
+        remote_port: 443u16
+    };
+    let s_path: |base_conn|::Path = |base_conn|::Path {
+        local: s_ip,
+        remote: c_ip,
+        local_port: 443u16,
+        remote_port: 49152u16
+    };
+    pair.now_ms = 100;
+    let o1: bool8 = |sc|::open(@mutable pair.cli_tcp, c_path, 0x10000000u32, false, 8192, 8192, mtu, |cc|::ALGO_CUBIC, true, true, true);
+    let o2: bool8 = |sc|::open(@mutable pair.srv_tcp, s_path, 0x20000000u32, true, 8192, 8192, mtu, |cc|::ALGO_CUBIC, true, true, true);
+    let syn: |sc|::SegmentOut = |sc|::poll_one(@mutable pair.cli_tcp, @pair.c_tx[..], 100);
+    let s1: |base_conn|::Status = match o1 && o2 && syn.size > 0 && syn.size <= |sc|::MAX_SEGMENT_BYTES {
+        true -> |sc|::input_with_ecn(@mutable pair.srv_tcp, @mutable pair.s_rx[..], @mutable pair.s_rxp[..], @syn.bytes[0..syn.size], false, 105),
+        false -> |base_conn|::Status::Ignored
+    };
+    let synack: |sc|::SegmentOut = |sc|::poll_one(@mutable pair.srv_tcp, @pair.s_tx[..], 105);
+    let c1: |base_conn|::Status = match (s1 in |base_conn|::Status::Accepted) && synack.size > 0 && synack.size <= |sc|::MAX_SEGMENT_BYTES {
+        true -> |sc|::input_with_ecn(@mutable pair.cli_tcp, @mutable pair.c_rx[..], @mutable pair.c_rxp[..], @synack.bytes[0..synack.size], false, 110),
+        false -> |base_conn|::Status::Ignored
+    };
+    let ack3: |sc|::SegmentOut = |sc|::poll_one(@mutable pair.cli_tcp, @pair.c_tx[..], 110);
+    let s2: |base_conn|::Status = match (c1 in |base_conn|::Status::Accepted) && ack3.size > 0 && ack3.size <= |sc|::MAX_SEGMENT_BYTES {
+        true -> |sc|::input_with_ecn(@mutable pair.srv_tcp, @mutable pair.s_rx[..], @mutable pair.s_rxp[..], @ack3.bytes[0..ack3.size], false, 115),
+        false -> |base_conn|::Status::Ignored
+    };
+    pair.now_ms = 120;
+    o1 && o2 && (s2 in |base_conn|::Status::Accepted) && (pair.cli_tcp.phase in |base_conn|::Phase::Open) && (pair.srv_tcp.phase in |base_conn|::Phase::Open)
+        && pair.cli_tcp.ecn.negotiated && pair.srv_tcp.ecn.negotiated
+}
+
+// Pump all pending TCP segments (data + ACKs) in both directions until quiescent (bounded).
+machine tcp_pump(
+    pair: @mutable StackPair,
+    steps: u64
+)
+    terminates by steps
+    reaches none
+{
+    transition steps == 0 {
+        true -> {},
+        false -> step_both(pair, steps)
+    }
+
+    machine step_both(
+        p: @mutable StackPair,
+        rem: u64
+    )
+        requires rem > 0
+        terminates by rem
+    {
+        p.now_ms = p.now_ms +| 2;
+        let ts1: u64 = p.now_ms;
+        let seg_c: |sc|::SegmentOut = |sc|::poll_one(@mutable p.cli_tcp, @p.c_tx[..], ts1);
+        let moved_c: bool8 = seg_c.size > 0 && seg_c.size <= |sc|::MAX_SEGMENT_BYTES;
+        match moved_c {
+            true -> {
+                _ = |sc|::input_with_ecn(@mutable p.srv_tcp, @mutable p.s_rx[..], @mutable p.s_rxp[..], @seg_c.bytes[0..seg_c.size], false, ts1 +| 1);
+            },
+            false -> {}
+        };
+        let ts2: u64 = ts1 +| 2;
+        p.now_ms = ts2;
+        let seg_s: |sc|::SegmentOut = |sc|::poll_one(@mutable p.srv_tcp, @p.s_tx[..], ts2);
+        let moved_s: bool8 = seg_s.size > 0 && seg_s.size <= |sc|::MAX_SEGMENT_BYTES;
+        match moved_s {
+            true -> {
+                _ = |sc|::input_with_ecn(@mutable p.cli_tcp, @mutable p.c_rx[..], @mutable p.c_rxp[..], @seg_s.bytes[0..seg_s.size], false, ts2 +| 1);
+            },
+            false -> {}
+        };
+        transition !moved_c && !moved_s {
+            true -> {},
+            false -> tcp_pump(p, rem - 1)
+        }
+    }
+}
+
+// Write `bytes` from client TCP endpoint, pump across the simulated link, and read into `dst` on server.
+machine tcp_send_c2s(
+    pair: @mutable StackPair,
+    bytes: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let w: u64 = |sc|::write(@mutable pair.cli_tcp, @mutable pair.c_tx[..], bytes);
+    tcp_pump(pair, 32);
+    let r: u64 = match w == bytes.length {
+        true -> |sc|::read(@mutable pair.srv_tcp, @pair.s_rx[..], @mutable pair.s_rxp[..], dst),
+        false -> 0
+    };
+    r
+}
+
+// Write `bytes` from server TCP endpoint, pump across the simulated link, and read into `dst` on client.
+machine tcp_send_s2c(
+    pair: @mutable StackPair,
+    bytes: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let w: u64 = |sc|::write(@mutable pair.srv_tcp, @mutable pair.s_tx[..], bytes);
+    tcp_pump(pair, 32);
+    let r: u64 = match w == bytes.length {
+        true -> |sc|::read(@mutable pair.cli_tcp, @pair.c_rx[..], @mutable pair.c_rxp[..], dst),
+        false -> 0
+    };
+    r
+}
+
+// Non-aliasing convenience: send `pair.wire_a[0..len]` c2s across TCP into `pair.wire_b[..]`.
+machine tcp_send_c2s_wire(
+    pair: @mutable StackPair,
+    len: u64
+) -> u64
+    requires len <= 4096
+    ensures result <= 4096
+    reaches none
+{
+    let w: u64 = |sc|::write(@mutable pair.cli_tcp, @mutable pair.c_tx[..], @pair.wire_a[0..len]);
+    tcp_pump(pair, 32);
+    let r: u64 = match w == len {
+        true -> |sc|::read(@mutable pair.srv_tcp, @pair.s_rx[..], @mutable pair.s_rxp[..], @mutable pair.wire_b[..]),
+        false -> 0
+    };
+    r
+}
+
+// Non-aliasing convenience: send `pair.wire_a[0..len]` s2c across TCP into `pair.wire_b[..]`.
+machine tcp_send_s2c_wire(
+    pair: @mutable StackPair,
+    len: u64
+) -> u64
+    requires len <= 4096
+    ensures result <= 4096
+    reaches none
+{
+    let w: u64 = |sc|::write(@mutable pair.srv_tcp, @mutable pair.s_tx[..], @pair.wire_a[0..len]);
+    tcp_pump(pair, 32);
+    let r: u64 = match w == len {
+        true -> |sc|::read(@mutable pair.cli_tcp, @pair.c_rx[..], @mutable pair.c_rxp[..], @mutable pair.wire_b[..]),
+        false -> 0
+    };
+    r
+}
+
+// Complete authenticated pure-Omega TLS 1.3 handshake over the open userspace TCP stream.
+machine tls_handshake_over_tcp(
+    pair: @mutable StackPair,
+    sni: @[u8],
+    alpn: @[u8],
+    ca_pub: @[u8; 32],
+    utc_now: i64
+) -> bool8
+    reaches none
+{
+    let c_rand: [u8; 32] = fill32(0x11u8);
+    let c_priv: [u8; 32] = fill32(0x22u8);
+    let s_rand: [u8; 32] = fill32(0x33u8);
+    let s_priv: [u8; 32] = fill32(0x44u8);
+    let leaf_seed: [u8; 32] = fill32(0xb1u8);
+    let leaf_cert: [u8; 238] = build_ed25519_leaf_cert();
+
+    mutable ch_out: [u8; 512];
+    let ch_len: u64 = |tls|::client_begin(@mutable pair.cli_tls, @c_rand, @c_priv, sni, alpn, true, @mutable ch_out[..]);
+    let ca_ok: bool8 = |tls|::client_set_trusted_ca_ed25519(@mutable pair.cli_tls, ca_pub);
+    let utc_ok: bool8 = |tls|::client_set_utc_time(@mutable pair.cli_tls, utc_now);
+
+    mutable ch_rx: [u8; 512];
+    let ch_got: u64 = match ch_len > 0 && ch_len <= 512 && ca_ok && utc_ok {
+        true -> tcp_send_c2s(pair, @ch_out[0..ch_len], @mutable ch_rx[..]),
+        false -> 0
+    };
+    mutable sf_out: [u8; 1024];
+    let sf_len: u64 = match ch_got == ch_len && ch_got > 0 && ch_got <= 512 {
+        true ->
+            |tls|::server_accept_client_hello_ed25519(
+                @mutable pair.srv_tls,
+                @s_rand,
+                @s_priv,
+                @leaf_seed,
+                @leaf_cert[..],
+                @ch_rx[0..ch_got],
+                @mutable sf_out[..]
+            ),
+        false -> 0
+    };
+    mutable sf_rx: [u8; 1024];
+    let sf_got: u64 = match sf_len > 0 && sf_len <= 1024 {
+        true -> tcp_send_s2c(pair, @sf_out[0..sf_len], @mutable sf_rx[..]),
+        false -> 0
+    };
+
+    // Feed ServerHello + EncryptedExtensions + Certificate + CertificateVerify + Finished to client_step.
+    mutable cli_fin: [u8; 256];
+    let fin_len: u64 = match sf_got == sf_len && sf_got > 0 && sf_got <= 1024 {
+        true -> drive_cli_hs(@mutable pair.cli_tls, @sf_rx[0..sf_got], 0, @mutable cli_fin[..], 8),
+        false -> 0
+    };
+    mutable fin_rx: [u8; 256];
+    let fin_got: u64 = match fin_len > 0 && fin_len <= 256 && pair.cli_tls.state == |tls|::STATE_ESTABLISHED {
+        true -> tcp_send_c2s(pair, @cli_fin[0..fin_len], @mutable fin_rx[..]),
+        false -> 0
+    };
+    mutable app_scratch: [u8; 64];
+    let srv_ev: |tls|::StepEvent = match fin_got == fin_len && fin_got > 0 && fin_got <= 256 {
+        true -> |tls|::server_step(@mutable pair.srv_tls, @fin_rx[0..fin_got], @mutable app_scratch[..]),
+        false -> |tls|::StepEvent { .. }
+    };
+    pair.cli_tls.state == |tls|::STATE_ESTABLISHED && srv_ev.kind == |tls|::EV_ESTABLISHED && pair.srv_tls.state == |tls|::STATE_ESTABLISHED
+
+    machine drive_cli_hs(
+        cli: @mutable |tls|::Connection,
+        src: @[u8],
+        pos: u64,
+        flight_out: @mutable [u8],
+        fuel: u64
+    ) -> u64
+        requires pos <= src.length
+        ensures result <= flight_out.length
+        terminates by fuel
+    {
+        mutable app_tmp: [u8; 64];
+        let ev: |tls|::StepEvent = match pos < src.length && fuel > 0 {
+            true -> |tls|::client_step(cli, @src[pos..], @mutable app_tmp[..], flight_out),
+            false -> |tls|::StepEvent { .. }
+        };
+        let next_pos: u64 = match ev.consumed > 0 && ev.consumed <= src.length - pos {
+            true -> pos + ev.consumed,
+            false -> src.length
+        };
+        transition {
+            pos >= src.length || fuel == 0 -> 0,
+            ev.kind == |tls|::EV_ESTABLISHED -> ev.flight_len,
+            ev.kind == |tls|::EV_HANDSHAKE_PROGRESS && ev.consumed > 0 -> drive_cli_hs(cli, src, next_pos, flight_out, fuel - 1),
+            _ -> 0
+        }
+    }
+}
+
+// 1. Full userspace TCP + TLS 1.3 + HTTP/1.1 POST/200 with deliberate TCP segment drop,
+//    RFC 6675 SACK single-RTT repair mid-TLS-record, ECN CE->ECE->CWR, KeyUpdate, and close_notify!
+public machine run_userspace_https11_loss_sack(
+) -> i32
+    reaches none
+{
+    mutable pair: StackPair;
+    // MTU 600 (MSS 560) splits a 2,900-byte encrypted TLS 1.3 HTTP/1.1 POST into 6 TCP segments
+    // (>= 3*MSS SACKed bytes above dropped segment #1, triggering RFC 6675 single-RTT SACK repair)!
+    let tcp_ok: bool8 = tcp_handshake(@mutable pair, 600u16);
+    let tls_ok: bool8 = match tcp_ok {
+        true -> tls_handshake_over_tcp(@mutable pair, "tls13.example.test", "http/1.1", @TEST_CA_PUB, VALID_UTC_TIME),
+        false -> false
+    };
+
+    // Build HTTP/1.1 POST /submit (2,900-byte patterned payload).
+    mutable body_in: [u8; 2900];
+    fill_pattern(@mutable body_in[..], 31, 7, 0);
+    let hlen: u64 = |h1c|::write_request_head(@mutable pair.app_a[..], "POST", "/submit", "tls13.example.test", false, true, 2900, false, true, "");
+    let req_ok: bool8 = tls_ok && hlen > 0 && hlen <= 512 && |slice|::copy_range::<u8>(@body_in[..], @mutable pair.app_a[..], 0, hlen, 2900);
+    let req_total: u64 = match req_ok {
+        true -> hlen + 2900,
+        false -> 0
+    };
+
+    // Encrypt HTTP/1.1 POST into one TLS 1.3 application record and enqueue on client TCP TX ring.
+    let tls_rec_len: u64 = match req_total > 0 && req_total <= 4096 {
+        true -> |tls|::write_app_data(@mutable pair.cli_tls, @pair.app_a[0..req_total], @mutable pair.wire_a[..]),
+        false -> 0
+    };
+    let w_tcp: u64 = match tls_rec_len > 0 && tls_rec_len <= 4096 {
+        true -> |sc|::write(@mutable pair.cli_tcp, @mutable pair.c_tx[..], @pair.wire_a[0..tls_rec_len]),
+        false -> 0
+    };
+
+    // Poll batch of TCP segments: MUST be >= 6 segments; deliberately DROP segment #1 and mark ECN CE on #2!
+    let t0: u64 = pair.now_ms +| 10;
+    let batch: |sc|::SegmentBatch = |sc|::poll_batch(@mutable pair.cli_tcp, @pair.c_tx[..], t0, 8);
+    let batch_ok: bool8 = w_tcp == tls_rec_len && batch.count >= 6;
+    let sack_ok: bool8 = match batch_ok {
+        true -> deliver_with_drop1_and_sack(@mutable pair, @batch, t0),
+        false -> false
+    };
+
+    // Read reassembled encrypted TLS 1.3 record on server TCP endpoint and decrypt!
+    let got_wire: u64 = match sack_ok {
+        true -> |sc|::read(@mutable pair.srv_tcp, @pair.s_rx[..], @mutable pair.s_rxp[..], @mutable pair.wire_b[..]),
+        false -> 0
+    };
+    let srv_dec: |tls|::StepEvent = match got_wire == tls_rec_len && got_wire > 0 && got_wire <= 4096 {
+        true -> |tls|::server_step(@mutable pair.srv_tls, @pair.wire_b[0..got_wire], @mutable pair.app_b[..]),
+        false -> |tls|::StepEvent { .. }
+    };
+    let rhead: |h1s|::RequestHead = match srv_dec.kind == |tls|::EV_APP_DATA && srv_dec.app_data_len == req_total && req_total <= 4096 {
+        true -> |h1s|::parse_request_head(@pair.app_b[0..req_total]),
+        false -> |h1s|::RequestHead { .. }
+    };
+    let body_start: u64 = rhead.header_bytes;
+    let post_ok: bool8 = rhead.status == |h1s|::OK && rhead.content_length == 2900 && body_start <= req_total && (req_total - body_start) == 2900
+        && verify_pattern(@pair.app_b[body_start..req_total], 31, 7, 0);
+
+    // Server initiates TLS 1.3 KeyUpdate, then sends encrypted HTTP/1.1 200 OK over TCP under the NEW key!
+    let ku_len: u64 = match post_ok {
+        true -> |tls|::write_key_update(@mutable pair.srv_tls, @mutable pair.wire_a[..]),
+        false -> 0
+    };
+    let ku_got: u64 = match ku_len > 0 && ku_len <= 4096 {
+        true -> tcp_send_s2c_wire(@mutable pair, ku_len),
+        false -> 0
+    };
+    mutable ku_fl: [u8; 64];
+    let ev_ku: |tls|::StepEvent = match ku_got == ku_len && ku_got > 0 && ku_got <= 4096 {
+        true -> |tls|::client_step(@mutable pair.cli_tls, @pair.wire_b[0..ku_got], @mutable pair.app_a[..], @mutable ku_fl[..]),
+        false -> |tls|::StepEvent { .. }
+    };
+
+    let resp_body: @[u8] = "cathedral-userspace-https-ok";
+    let rh_len: u64 = |h1s|::write_response_head(@mutable pair.app_b[..], 200u16, "OK", "text/plain", false, resp_body.length, true, false);
+    let resp_ok: bool8 = ev_ku.kind == |tls|::EV_KEY_UPDATED && rh_len > 0 && rh_len <= 512 && |slice|::copy_range::<u8>(
+        resp_body,
+        @mutable pair.app_b[..],
+        0,
+        rh_len,
+        resp_body.length
+    );
+    let resp_total: u64 = match resp_ok {
+        true -> rh_len + resp_body.length,
+        false -> 0
+    };
+    let srv_enc: u64 = match resp_total > 0 && resp_total <= 4096 {
+        true -> |tls|::write_app_data(@mutable pair.srv_tls, @pair.app_b[0..resp_total], @mutable pair.wire_a[..]),
+        false -> 0
+    };
+    let cli_rx_len: u64 = match srv_enc > 0 && srv_enc <= 4096 {
+        true -> tcp_send_s2c_wire(@mutable pair, srv_enc),
+        false -> 0
+    };
+    let cli_dec: |tls|::StepEvent = match cli_rx_len == srv_enc && cli_rx_len > 0 && cli_rx_len <= 4096 {
+        true -> |tls|::client_step(@mutable pair.cli_tls, @pair.wire_b[0..cli_rx_len], @mutable pair.app_a[..], @mutable ku_fl[..]),
+        false -> |tls|::StepEvent { .. }
+    };
+    let parsed_resp: |h1c|::ResponseHead = match cli_dec.kind == |tls|::EV_APP_DATA && cli_dec.app_data_len == resp_total && resp_total <= 4096 {
+        true -> |h1c|::parse_response_head(@pair.app_a[0..resp_total], false),
+        false -> |h1c|::ResponseHead { .. }
+    };
+    let rb_off: u64 = parsed_resp.header_bytes;
+    let h1_done: bool8 = parsed_resp.status == |h1c|::OK && parsed_resp.status_code == 200u16 && parsed_resp.content_length == resp_body.length
+        && rb_off <= resp_total && (resp_total - rb_off) == resp_body.length && |slice|::bytes_equal(@pair.app_a[rb_off..resp_total], resp_body);
+
+    // Graceful TLS close_notify over TCP.
+    let cn_len: u64 = match h1_done {
+        true -> |tls|::write_close_notify(@mutable pair.cli_tls, @mutable pair.wire_a[..]),
+        false -> 0
+    };
+    let cn_got: u64 = match cn_len > 0 && cn_len <= 4096 {
+        true -> tcp_send_c2s_wire(@mutable pair, cn_len),
+        false -> 0
+    };
+    let ev_cn: |tls|::StepEvent = match cn_got == cn_len && cn_got > 0 && cn_got <= 4096 {
+        true -> |tls|::server_step(@mutable pair.srv_tls, @pair.wire_b[0..cn_got], @mutable pair.app_b[..]),
+        false -> |tls|::StepEvent { .. }
+    };
+    let cn_ok: bool8 = ev_cn.kind == |tls|::EV_CLOSE_NOTIFY;
+
+    let wire_ok: bool8 = got_wire == tls_rec_len && got_wire > 0;
+    let dec_ok: bool8 = srv_dec.kind == |tls|::EV_APP_DATA && srv_dec.app_data_len == req_total;
+    let head_ok: bool8 = rhead.status == |h1s|::OK && rhead.content_length == 2900;
+    transition {
+        !tcp_ok -> 1,
+        !tls_ok -> 2,
+        !batch_ok -> 3,
+        !sack_ok -> 4,
+        !wire_ok -> 51,
+        !dec_ok -> 52,
+        !head_ok -> 53,
+        !post_ok -> 54,
+        !(ev_ku.kind == |tls|::EV_KEY_UPDATED) -> 6,
+        !h1_done -> 7,
+        !cn_ok -> 8,
+        _ -> 0
+    }
+
+    // Deliver segments 0, 2, 3, 4, 5 (dropping segment 1 and marking ECN CE on segment 2),
+    // feed the resulting SACK dup-ACKs back to the client, and pump RFC 6675 SACK retransmission!
+    machine deliver_with_drop1_and_sack(
+        p: @mutable StackPair,
+        b: @|sc|::SegmentBatch,
+        base_ts: u64
+    ) -> bool8
+        requires b.count >= 6 && b.count <= |sc|::MAX_BATCH_SEGMENTS
+    {
+        feed_drop_loop(p, b, base_ts, 0);
+        // Client must have received SACK + ECN ECE and entered RFC 6675 fast recovery;
+        // pumping repairs segment #1 in one RTT with zero RTO retries and sends ECN CWR!
+        let saw_ece: bool8 = p.cli_tcp.ecn.ece_received >= 1;
+        let in_rec: bool8 = p.cli_tcp.tx.scoreboard.in_recovery;
+        p.now_ms = base_ts +| 60;
+        tcp_pump(p, 32);
+        saw_ece && in_rec && p.cli_tcp.tx.retries == 0 && p.cli_tcp.ecn.cwr_sent >= 1 && p.srv_tcp.rx.next != p.srv_tcp.rx.read_next
+    }
+
+    machine feed_drop_loop(
+        p: @mutable StackPair,
+        b: @|sc|::SegmentBatch,
+        base_ts: u64,
+        idx: u64
+    )
+        requires idx <= b.count && b.count <= |sc|::MAX_BATCH_SEGMENTS
+        terminates by b.count - idx
+    {
+        match idx < b.count && idx != 1 {
+            true -> {
+                let sz: u64 = b.segments[idx].size;
+                let ts: u64 = base_ts +| 5 +| (idx *| 4);
+                match sz > 0 && sz <= |sc|::MAX_SEGMENT_BYTES {
+                    true -> {
+                        let ce: bool8 = idx == 2;
+                        _ = |sc|::input_with_ecn(@mutable p.srv_tcp, @mutable p.s_rx[..], @mutable p.s_rxp[..], @b.segments[idx].bytes[0..sz], ce, ts);
+                        let ack: |sc|::SegmentOut = |sc|::poll_one(@mutable p.srv_tcp, @p.s_tx[..], ts);
+                        match ack.size > 0 && ack.size <= |sc|::MAX_SEGMENT_BYTES {
+                            true -> {
+                                _ = |sc|::input_with_ecn(@mutable p.cli_tcp, @mutable p.c_rx[..], @mutable p.c_rxp[..], @ack.bytes[0..ack.size], false, ts +| 2);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx >= b.count {
+            true -> {},
+            false -> feed_drop_loop(p, b, base_ts, idx + 1)
+        }
+    }
+}
+
+machine test_userspace_tcp_https11_loss_sack_key_update()
+    satisfies StackHttpsTests::run
+{
+    check(run_userspace_https11_loss_sack() == 0);
+}
+
+// 2. Full userspace TCP + TLS 1.3 (ALPN h2) + RFC 9113 HTTP/2 client <-> server exchange!
+machine test_userspace_tcp_https2_client_server()
+    satisfies StackHttpsTests::run
+{
+    mutable pair: StackPair;
+    check(tcp_handshake(@mutable pair, 1500u16));
+    check(tls_handshake_over_tcp(@mutable pair, "tls13.example.test", "h2", @TEST_CA_PUB, VALID_UTC_TIME));
+
+    mutable h2_cli: |h2c|::Session;
+    mutable h2_srv: |h2s|::ServerSession = |h2s|::init();
+    mutable hpack_blk: |hpack|::Block;
+    let target: |url|::Target = |url|::prepare("https://tls13.example.test/api/v1");
+
+    // Client writes HTTP/2 preface + SETTINGS -> encrypt -> TCP -> decrypt -> HTTP/2 server!
+    let pre_len: u64 = |h2c|::begin(@mutable h2_cli, @target, "", 4096, @mutable pair.app_a[..]);
+    check(pre_len == 39);
+    let enc1: u64 = |tls|::write_app_data(@mutable pair.cli_tls, @pair.app_a[0..39], @mutable pair.wire_a[..]);
+    check(enc1 > 39 && enc1 <= 4096);
+    let rx1: u64 = tcp_send_c2s_wire(@mutable pair, enc1);
+    check(rx1 == enc1);
+    let dec1: |tls|::StepEvent = |tls|::server_step(@mutable pair.srv_tls, @pair.wire_b[0..rx1], @mutable pair.app_b[..]);
+    check(dec1.kind == |tls|::EV_APP_DATA && dec1.app_data_len == 39);
+
+    let ev_pre: |h2s|::ServerEvent = |h2s|::step_input(@mutable h2_srv, @pair.app_b[0..39], @mutable hpack_blk);
+    check(ev_pre.kind == |h2s|::EV_PREFACE_OK && ev_pre.consumed == 24);
+    let ev_set: |h2s|::ServerEvent = |h2s|::step_input(@mutable h2_srv, @pair.app_b[24..39], @mutable hpack_blk);
+    check(ev_set.kind == |h2s|::EV_SETTINGS && ev_set.consumed == 15);
+
+    // Server sends SETTINGS + SETTINGS ACK -> encrypt -> TCP -> decrypt -> HTTP/2 client emits Stream 1 HEADERS!
+    let ss_len: u64 = |h2s|::write_server_settings(@mutable pair.app_b[..]);
+    check(ss_len == 15);
+    let sa_len: u64 = |h2s|::write_settings_ack(@mutable pair.app_b[15..]);
+    check(sa_len == 9);
+    let enc2: u64 = |tls|::write_app_data(@mutable pair.srv_tls, @pair.app_b[0..24], @mutable pair.wire_a[..]);
+    check(enc2 > 24 && enc2 <= 4096);
+    let rx2: u64 = tcp_send_s2c_wire(@mutable pair, enc2);
+    check(rx2 == enc2);
+    mutable fl_tmp: [u8; 64];
+    let dec2: |tls|::StepEvent = |tls|::client_step(@mutable pair.cli_tls, @pair.wire_b[0..rx2], @mutable pair.app_a[..], @mutable fl_tmp[..]);
+    check(dec2.kind == |tls|::EV_APP_DATA && dec2.app_data_len == 24);
+
+    mutable h2_cli_out: [u8; 4096];
+    let ce1: |h2c|::Event = |h2c|::receive(@mutable h2_cli, @pair.app_a[0..15], @mutable h2_cli_out[..]);
+    check(ce1.write > 18 && ce1.write <= 4096);
+    // Feed client's SETTINGS ACK + Stream 1 GET /api/v1 HEADERS over TLS+TCP to server!
+    let enc3: u64 = |tls|::write_app_data(@mutable pair.cli_tls, @h2_cli_out[0..ce1.write], @mutable pair.wire_a[..]);
+    check(enc3 > 0 && enc3 <= 4096);
+    let rx3: u64 = tcp_send_c2s_wire(@mutable pair, enc3);
+    check(rx3 == enc3);
+    let dec3: |tls|::StepEvent = |tls|::server_step(@mutable pair.srv_tls, @pair.wire_b[0..rx3], @mutable pair.app_b[..]);
+    let d3_len: u64 = dec3.app_data_len;
+    check(dec3.kind == |tls|::EV_APP_DATA && d3_len == ce1.write && d3_len > 18 && d3_len <= 4096);
+    verify_h2_req_and_reply(@mutable pair, @mutable h2_cli, @mutable h2_srv, @mutable hpack_blk, d3_len);
+
+    machine verify_h2_req_and_reply(
+        p: @mutable StackPair,
+        cli: @mutable |h2c|::Session,
+        srv: @mutable |h2s|::ServerSession,
+        blk: @mutable |hpack|::Block,
+        d3_len: u64
+    )
+        requires d3_len > 18 && d3_len <= 4096
+        crashes? Trap
+    {
+        let ev_sack: |h2s|::ServerEvent = |h2s|::step_input(srv, @p.app_b[0..d3_len], blk);
+        check(ev_sack.kind == |h2s|::EV_SETTINGS && ev_sack.consumed == 9);
+        let ev_h1: |h2s|::ServerEvent = |h2s|::step_input(srv, @p.app_b[9..d3_len], blk);
+        check(ev_h1.kind == |h2s|::EV_HEADERS && ev_h1.stream_id == 1 && ev_h1.end_stream);
+
+        // Server sends Stream 1 HEADERS (200) + DATA "h2-over-userspace-tcp" (END_STREAM) -> TLS -> TCP -> Client!
+        let rh_len: u64 = |h2s|::write_response_headers(@mutable p.app_b[..], 1, "200", "text/plain", false);
+        check(rh_len > 9 && rh_len <= 512);
+        let rd_len: u64 = |h2s|::write_response_data(srv, @mutable p.app_b[rh_len..], 1, "h2-over-userspace-tcp", true);
+        check(rd_len == 30);
+        let srv_tot: u64 = rh_len + rd_len;
+        let enc4: u64 = |tls|::write_app_data(@mutable p.srv_tls, @p.app_b[0..srv_tot], @mutable p.wire_a[..]);
+        check(enc4 > srv_tot && enc4 <= 4096);
+        let rx4: u64 = tcp_send_s2c_wire(p, enc4);
+        check(rx4 == enc4);
+        mutable fl_tmp: [u8; 64];
+        let dec4: |tls|::StepEvent = |tls|::client_step(@mutable p.cli_tls, @p.wire_b[0..rx4], @mutable p.app_a[..], @mutable fl_tmp[..]);
+        check(dec4.kind == |tls|::EV_APP_DATA && dec4.app_data_len == srv_tot);
+
+        mutable h2_out: [u8; 4096];
+        let ce_h: |h2c|::Event = |h2c|::receive(cli, @p.app_a[0..rh_len], @mutable h2_out[..]);
+        check(ce_h.kind == |h2c|::Kind::Head && cli.response.fields.status == 200);
+        let ce_d: |h2c|::Event = |h2c|::receive(cli, @p.app_a[rh_len..srv_tot], @mutable h2_out[..]);
+        let b_pos: u64 = cli.input.position;
+        let b_stop: u64 = cli.input.stop;
+        check(ce_d.kind == |h2c|::Kind::Body && ce_d.complete && cli.response.length == 21);
+        check(b_pos <= b_stop);
+        check(b_stop <= rd_len);
+        check(b_stop - b_pos == 21);
+        let abs_pos: u64 = rh_len + b_pos;
+        let abs_stop: u64 = rh_len + b_stop;
+        check(|slice|::bytes_equal(@p.app_a[abs_pos..abs_stop], "h2-over-userspace-tcp"));
+    }
+}
+
+// 3a. Active MITM 1-bit ciphertext flip with recomputed valid TCP checksum -> ERR_BAD_MAC & zero plaintext leak.
+machine test_userspace_tcp_mitm_ciphertext_tamper()
+    satisfies StackHttpsTests::run
+{
+    mutable pair: StackPair;
+    check(tcp_handshake(@mutable pair, 1500u16));
+    check(tls_handshake_over_tcp(@mutable pair, "tls13.example.test", "http/1.1", @TEST_CA_PUB, VALID_UTC_TIME));
+    let secret_msg: @[u8] = "secret-guest-payload";
+    let enc_len: u64 = |tls|::write_app_data(@mutable pair.cli_tls, secret_msg, @mutable pair.wire_a[..]);
+    check(enc_len > 30 && enc_len <= 4096);
+    check(|sc|::write(@mutable pair.cli_tcp, @mutable pair.c_tx[..], @pair.wire_a[0..enc_len]) == enc_len);
+    let t_mitm: u64 = pair.now_ms +| 10;
+    mutable seg: |sc|::SegmentOut = |sc|::poll_one(@mutable pair.cli_tcp, @pair.c_tx[..], t_mitm);
+    check(seg.size > 30 && seg.size <= |sc|::MAX_SEGMENT_BYTES);
+    let hdr: |tcp|::View = |tcp|::decode(@seg.bytes[0..seg.size]);
+    check(hdr.status == |tcp|::OK && hdr.header_length >= 20 && hdr.header_length <= 60 && hdr.header_length + 10 < seg.size);
+    // Flip 1 bit inside TLS 1.3 ciphertext payload and recompute IPv4 TCP checksum so TCP accepts it!
+    let flip_pos: u64 = hdr.header_length + 10;
+    seg.bytes[flip_pos] = seg.bytes[flip_pos] ^ 0x01u8;
+    check(|tcp|::encode_ipv4(@mutable seg.bytes[0..seg.size], hdr, CLIENT_IP_U32, SERVER_IP_U32));
+    let st_in: |base_conn|::Status = |sc|::input_with_ecn(
+        @mutable pair.srv_tcp,
+        @mutable pair.s_rx[..],
+        @mutable pair.s_rxp[..],
+        @seg.bytes[0..seg.size],
+        false,
+        t_mitm +| 5
+    );
+    check(st_in in |base_conn|::Status::Accepted);
+    let got_tampered: u64 = |sc|::read(@mutable pair.srv_tcp, @pair.s_rx[..], @mutable pair.s_rxp[..], @mutable pair.wire_b[..]);
+    check(got_tampered == enc_len);
+    pair.app_b[0] = 0x5au8;
+    let ev_bad: |tls|::StepEvent = |tls|::server_step(@mutable pair.srv_tls, @pair.wire_b[0..got_tampered], @mutable pair.app_b[..]);
+    check(ev_bad.kind == |tls|::EV_ERROR && pair.srv_tls.error == |tls|::ERR_BAD_MAC && pair.srv_tls.state == |tls|::STATE_FAILED);
+    // Zero plaintext release on AEAD failure!
+    check(pair.app_b[0] == 0x5au8);
+}
+
+// 3b. Untrusted CA pin & expired UTC clock refusals over userspace TCP.
+machine test_userspace_tcp_ca_and_utc_refusals()
+    satisfies StackHttpsTests::run
+{
+    mutable bad_ca: [u8; 32] = TEST_CA_PUB;
+    bad_ca[0] = bad_ca[0] ^ 0xffu8;
+    mutable pair_ca: StackPair;
+    check(tcp_handshake(@mutable pair_ca, 1500u16));
+    check(!tls_handshake_over_tcp(@mutable pair_ca, "tls13.example.test", "http/1.1", @bad_ca, VALID_UTC_TIME));
+    check(pair_ca.cli_tls.error == |tls|::ERR_CERT_MISMATCH && pair_ca.cli_tls.state == |tls|::STATE_FAILED);
+
+    mutable pair_exp: StackPair;
+    check(tcp_handshake(@mutable pair_exp, 1500u16));
+    check(!tls_handshake_over_tcp(@mutable pair_exp, "tls13.example.test", "http/1.1", @TEST_CA_PUB, 4000000000i64));
+    check(pair_exp.cli_tls.error == |tls|::ERR_CERT_EXPIRED && pair_exp.cli_tls.state == |tls|::STATE_FAILED);
+}
+
+// 3c. Wrong SAN hostname refusal over userspace TCP.
+machine test_userspace_tcp_san_refusal()
+    satisfies StackHttpsTests::run
+{
+    mutable pair_san: StackPair;
+    check(tcp_handshake(@mutable pair_san, 1500u16));
+    check(!tls_handshake_over_tcp(@mutable pair_san, "wrong.example.test", "http/1.1", @TEST_CA_PUB, VALID_UTC_TIME));
+    check(pair_san.cli_tls.error == |tls|::ERR_CERT_MISMATCH && pair_san.cli_tls.state == |tls|::STATE_FAILED);
+}

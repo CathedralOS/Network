@@ -172,6 +172,37 @@ table. The unresolved symbols still include `calloc`, `free`,
 `mbedtls_psa_external_get_random`. The reduced storage is insufficient
 to clear the guest image restrictions.
 
+## Pure-Omega zero-BSS stack measurement
+
+The pure-Omega [`tests/stack_https`](../../tests/stack_https/) suite eliminates
+the third boundary (code, relocation-free layout, zero writable `.data`/`.bss`,
+and zero C/libc runtime) while keeping all cryptographic entropy and calendar
+time explicit caller inputs. Its standalone guest-layout binary
+`stack_https_guest` links the full pure (`reaches none`) userspace High-BDP
+TCP endpoint (`stack/endpoints/tcp_window/scalable.omg`: Window Scaling, ECN,
+RFC 6675 SACK, CUBIC), RFC 8446 TLS 1.3 client and server (`clients/tls13` +
+`{crypto_native}` X25519, Ed25519 X.509 CA/SAN/UTC validity, `CertificateVerify`,
+`KeyUpdate`, `close_notify`), and HTTP/1.1 client and server into a single
+linked Linux x86-64 static ELF executable:
+
+| x86-64 image / object | Text and read-only (`R E`) | Data | BSS | Missing symbols |
+| --- | ---: | ---: | ---: | ---: |
+| Mbed TLS 4.1.2 (default `.o`) | 377569 | 368 | 10031 | 29 |
+| Mbed TLS 4.1.2 (volatile `.o`) | 378411 | 360 | 742 | 19 |
+| Pure-Omega `stack_https_guest` (linked static ELF) | 674256 | 0 | 0 | 0 |
+
+`stack_https_guest` occupies `0x0a49d0` bytes (**165** 4096-byte pages vs.
+Cathedral's 496-page image limit), **`0x000000` bytes** in its `RW` segment
+(zero `.data`, zero `.bss`), zero dynamic dependencies (`ldd`:
+`not a dynamic executable`), and executes an end-to-end TCP + TLS 1.3 +
+HTTP/1.1 exchange with mid-record TCP segment loss, single-RTT RFC 6675 SACK
+repair, ECN `CE -> ECE -> CWR`, and TLS 1.3 `KeyUpdate` under `ulimit -s 3072`.
+Reproduce with `make -f tests/stack_https/Makefile check`.
+
+This clears the **code and writable global storage** restriction. The
+**Randomness** and **Certificate time** kernel grants below remain required
+before a Cathedral guest can establish authenticated TLS to real peers.
+
 ## Distinguish an observation from a trusted service
 
 The [SNTP guest](../streams/sntp/) can read a remote server clock

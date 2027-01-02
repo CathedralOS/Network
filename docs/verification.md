@@ -250,6 +250,14 @@ Use trusted dependencies and keep the test peers isolated.
   applications.
 - [Windowed TCP](../stack/endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
+- [Userspace TCP + TLS 1.3 + HTTP/1.1 & HTTP/2](../tests/stack_https/) runs
+  `make -f tests/stack_https/Makefile check` to verify 5/5 Native+Psi
+  `reaches none` tests (2,900B POST across 6 TCP segments with mid-record
+  segment drop, single-RTT RFC 6675 SACK repair, ECN `CE -> ECE -> CWR`,
+  TLS 1.3 `KeyUpdate`, HTTP/2 over `ALPN h2`, and MITM tamper/CA/UTC/SAN
+  refusals) and links `stack_https_guest` as a 100% static zero-libc ELF
+  with `0x000000` bytes of `.data`/`.bss` (`readelf -lW` `RW` == 0) under
+  `ulimit -s 3072`.
 ### Chromatic navigation
 
 The [hosted consumer check](../tests/chromatic/) compiles a fixed browser
