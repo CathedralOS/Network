@@ -1,0 +1,1478 @@
+// 100% pure-Omega hosted HTTP/3 over QUIC v1 server (`network_native_http3_server`):
+//   - Direct over clients/quic_native (RFC 9000/9001) + protocols/http3 (RFC 9114/9204)
+//     + {system}/network UDP datagrams + {system}/network/readiness.
+//   - ZERO ForeignCodeExecution, ZERO libquiche, ZERO OpenSSL, ZERO libc.
+//   - Supports Ed25519, ECDSA P-256 (0x0403), and ECDSA P-384 (0x0503) leaf certs,
+//     RFC 9000 §14.1 1200-byte anti-amplification, coalesced client flights,
+//     HANDSHAKE_DONE, server H3 SETTINGS stream, client control stream validation,
+//     persistent multi-stream requests with stream retirement, multi-KiB POST uploads
+//     (sliding MAX_STREAM_DATA/MAX_DATA), multi-packet streaming responses, and
+//     gRPC trailing HEADERS (`grpc-status`).
+use {network_http3_wire}/qpack.omg;
+use {network_http3_wire}/server.omg as h3s;
+use {network_quic_native}/session.omg as qsess;
+use {network_quic_dispatch}/transport.omg as qtr;
+use {network_tls13}/sha256.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+
+public const KEY_KIND_ED25519: u8 = 0;
+public const KEY_KIND_P256: u8 = 1;
+public const KEY_KIND_P384: u8 = 2;
+
+public const MAX_REQ_BODY: u64 = 8192;
+public const MAX_RESP_BODY: u64 = 8192;
+
+public data ServerConfig {
+    leaf_cert_der: [u8; 2048];
+    leaf_cert_len: u64;
+    key_kind: u8; // KEY_KIND_ED25519, KEY_KIND_P256, KEY_KIND_P384
+    leaf_priv: [u8; 48]; // 32B for Ed25519/P-256, 48B for P-384
+    seed_entropy: [u8; 32];
+    max_connections: u64; // 0 = serve until overall_timeout_ms
+    idle_timeout_ms: u64;
+    overall_timeout_ms: u64;
+}
+
+public data H3Request {
+    stream_id: u64;
+    method: [u8; 16];
+    method_len: u64;
+    path: [u8; 512];
+    path_len: u64;
+    authority: [u8; 256];
+    authority_len: u64;
+    content_type: [u8; 128];
+    content_type_len: u64;
+    body: [u8; 8192];
+    body_len: u64;
+}
+
+public data H3Response {
+    status: u16;
+    content_type: [u8; 128];
+    content_type_len: u64;
+    extra_name: [u8; 64];
+    extra_name_len: u64;
+    extra_value: [u8; 128];
+    extra_value_len: u64;
+    body: [u8; 8192];
+    body_len: u64;
+    has_grpc_status: bool8;
+    grpc_status: u8;
+}
+
+public data ServeStats [copy] {
+    ok: bool8;
+    connections_served: u64;
+    requests_served: u64;
+    refused_initials: u64;
+    bad_packets_ignored: u64;
+}
+
+public data H3Handler<State> = machine(state: @mutable State, req: @H3Request, resp: @mutable H3Response);
+
+data ConnState {
+    quic: |qsess|::QuicSession;
+    h3: |h3s|::ServerSession;
+    peer: |net|::EndpointAddress;
+    has_peer: bool8;
+    last_ts: u64;
+    ctrl_stream_seen: bool8;
+    ctrl_stream_id: u64;
+    ctrl_type_parsed: bool8;
+    ctrl_buf: [u8; 256];
+    ctrl_len: u64;
+    active_req_open: bool8;
+    active_req_sid: u64;
+    req_wire: [u8; 10240];
+    req_wire_len: u64;
+    req_headers_done: bool8;
+    req: H3Request;
+    resp: H3Response;
+    resp_wire: [u8; 10240];
+    qpack_blk: |qpack|::Block;
+    rx_buf: [u8; 2048];
+    tx_buf: [u8; 2048];
+    requests_on_conn: u64;
+    fatal_error: bool8;
+}
+
+data DgramIn [copy] {
+    got: bool8;
+    timed_out: bool8;
+    io_err: bool8;
+    length: u64;
+    peer: |net|::EndpointAddress;
+}
+
+public machine now_ms(
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let ticks: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    let ms: u64 = match rate >= 1000 {
+        true -> ticks / (rate / 1000),
+        false -> ticks
+    };
+    transition ms == 0 {
+        true -> 1,
+        false -> ms
+    }
+}
+
+machine next_ts(
+    prev: u64
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let cur: u64 = now_ms();
+    transition cur > prev {
+        true -> cur,
+        false -> prev +| 1
+    }
+}
+
+machine endpoints_equal(
+    a: |net|::EndpointAddress,
+    b: |net|::EndpointAddress
+) -> bool8
+    reaches none
+{
+    let fam_eq: bool8 = a.family == b.family && a.port == b.port;
+    transition !fam_eq {
+        true -> false,
+        false -> cmp_octets(@a.octets, @b.octets, 0)
+    }
+
+    machine cmp_octets(
+        x: @[u8; 16],
+        y: @[u8; 16],
+        i: u64
+    ) -> bool8
+        requires i <= 16
+        terminates by 16 - i
+    {
+        transition {
+            i >= 16 -> true,
+            x[i] != y[i] -> false,
+            _ -> cmp_octets(x, y, i + 1)
+        }
+    }
+}
+
+machine derive_conn_material(
+    seed: @[u8; 32],
+    conn_seq: u64,
+    sample: @[u8],
+    tag: u8
+) -> [u8; 32]
+    reaches none
+{
+    mutable h: |sha256|::Hasher = |sha256|::hasher_init();
+    |sha256|::hasher_update(@mutable h, @seed[..]);
+    mutable meta: [u8; 9];
+    meta[0] = tag;
+    meta[1] = (conn_seq & 0xffu64) as u8;
+    meta[2] = ((conn_seq >> 8u64) & 0xffu64) as u8;
+    meta[3] = ((conn_seq >> 16u64) & 0xffu64) as u8;
+    meta[4] = ((conn_seq >> 24u64) & 0xffu64) as u8;
+    meta[5] = ((conn_seq >> 32u64) & 0xffu64) as u8;
+    meta[6] = ((conn_seq >> 40u64) & 0xffu64) as u8;
+    meta[7] = ((conn_seq >> 48u64) & 0xffu64) as u8;
+    meta[8] = ((conn_seq >> 56u64) & 0xffu64) as u8;
+    |sha256|::hasher_update(@mutable h, @meta[..]);
+    let take: u64 = match sample.length > 32 {
+        true -> 32,
+        false -> sample.length
+    };
+    |sha256|::hasher_update(@mutable h, @sample[0..take]);
+    |sha256|::hasher_digest(@h)
+}
+
+machine send_dgram(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    reaches |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let res: |net|::TransferOutcome = blocks? |net|::NetworkService::send_datagram_to(sock, peer, bytes);
+    transition res {
+        |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+        _ -> false
+    }
+}
+
+machine wait_recv_dgram(
+    sock: @|net|::DatagramSocket,
+    wait_ms: u32,
+    buf: @mutable [u8; 2048]
+) -> DgramIn
+    ensures result.length <= 2048
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkReceive
+{
+    mutable slots: [|poll|::Slot; 1];
+    let watched: bool8 = |poll|::Readiness::watch(@mutable slots[..], 0, @sock.socket, true, false);
+    let wres: |net|::TransferOutcome = match watched {
+        true -> blocks? |poll|::Readiness::wait(@mutable slots[..], wait_ms),
+        false -> |net|::TransferOutcome::Ok { count: 0 }
+    };
+    let ready: u64 = match wres {
+        |net|::TransferOutcome::Ok { count } -> count,
+        _ -> 0
+    };
+    let ev: |poll|::Events = match watched {
+        true -> |poll|::Readiness::events(@slots[..], 0),
+        false -> |poll|::Events { .. }
+    };
+    let poll_err: bool8 = match wres {
+        |net|::TransferOutcome::Error { kind } -> !(kind in |net|::NetworkErrorKind::Interrupted),
+        _ -> false
+    };
+    transition {
+        !watched || poll_err || ev.failed -> DgramIn { io_err: true, .. },
+        ready == 0 || !ev.readable -> DgramIn { timed_out: true, .. },
+        _ -> blocks? read_now(sock, buf)
+    }
+
+    machine read_now(
+        s: @|net|::DatagramSocket,
+        rx: @mutable [u8; 2048]
+    ) -> DgramIn
+        ensures result.length <= 2048
+        blocks?
+        reaches |auth|::NetworkReceive
+    {
+        let r: |net|::DatagramReceiveOutcome = blocks? |net|::NetworkService::receive_datagram(s, @mutable rx[..], 2048);
+        let res: DgramIn = match r {
+            |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+                match count > 0 && count <= 2048 {
+                    true -> DgramIn { got: true, length: count, peer: peer, .. },
+                    false -> DgramIn { timed_out: true, .. }
+                },
+            |net|::DatagramReceiveOutcome::Error { kind } ->
+                match (kind in |net|::NetworkErrorKind::WouldBlock) || (kind in |net|::NetworkErrorKind::Interrupted) {
+                    true -> DgramIn { timed_out: true, .. },
+                    false -> DgramIn { io_err: true, .. }
+                }
+        };
+        res
+    }
+}
+
+// QPACK RFC 9204 prefix integer writer (N-bit prefix with `first_mask` high bits).
+machine write_qpack_int(
+    out: @mutable [u8],
+    pos: u64,
+    first_mask: u8,
+    prefix_bits: u8,
+    val: u64
+) -> u64
+    requires pos <= out.length && prefix_bits >= 3 && prefix_bits <= 7
+    ensures result <= out.length
+    reaches none
+{
+    let max_pre: u64 = match prefix_bits {
+        3u8 -> 7u64,
+        4u8 -> 15u64,
+        5u8 -> 31u64,
+        6u8 -> 63u64,
+        _ -> 127u64
+    };
+    let fits_one: bool8 = pos < out.length && val < max_pre;
+    let starts_multi: bool8 = pos < out.length && val >= max_pre;
+    match fits_one {
+        true -> {
+            out[pos] = first_mask | (val as u8);
+        },
+        false ->
+            match starts_multi {
+                true -> {
+                    out[pos] = first_mask | (max_pre as u8);
+                },
+                false -> {}
+            }
+    };
+    transition {
+        pos >= out.length -> 0,
+        fits_one -> pos + 1,
+        _ -> write_cont(out, pos + 1, val - max_pre, 10)
+    }
+
+    machine write_cont(
+        dst: @mutable [u8],
+        p: u64,
+        rem: u64,
+        fuel: u64
+    ) -> u64
+        requires p <= dst.length
+        ensures result <= dst.length
+        terminates by fuel
+    {
+        let last: bool8 = p < dst.length && fuel > 0 && rem < 128;
+        let more: bool8 = p < dst.length && fuel > 0 && rem >= 128;
+        match last {
+            true -> {
+                dst[p] = rem as u8;
+            },
+            false ->
+                match more {
+                    true -> {
+                        dst[p] = ((rem & 127u64) as u8) | 0x80u8;
+                    },
+                    false -> {}
+                }
+        };
+        transition {
+            p >= dst.length || fuel == 0 -> 0,
+            last -> p + 1,
+            _ -> write_cont(dst, p + 1, rem >> 7u64, fuel - 1)
+        }
+    }
+}
+
+// Write a QPACK literal field line with literal name (RFC 9204 §4.5.6: 001 N=0 H=0 + 3-bit name len).
+machine write_qpack_literal(
+    out: @mutable [u8],
+    pos: u64,
+    name: @[u8],
+    val: @[u8]
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    let p1: u64 = write_qpack_int(out, pos, 0x20u8, 3u8, name.length);
+    let ok1: bool8 = p1 > 0 && name.length <= out.length - p1 && (name.length == 0 || |slice|::copy_range::<u8>(name, out, 0, p1, name.length));
+    let p2: u64 = match ok1 {
+        true -> write_qpack_int(out, p1 + name.length, 0x00u8, 7u8, val.length),
+        false -> 0
+    };
+    let ok2: bool8 = p2 > 0 && val.length <= out.length - p2 && (val.length == 0 || |slice|::copy_range::<u8>(val, out, 0, p2, val.length));
+    transition ok2 {
+        true -> p2 + val.length,
+        false -> 0
+    }
+}
+
+machine encode_decimal(
+    val: u64,
+    out: @mutable [u8; 24]
+) -> u64
+    ensures result >= 1 && result <= 20
+    reaches none
+{
+    mutable rev: [u8; 24];
+    let n: u64 = gen(val, @mutable rev, 0);
+    flip(@rev, out, n, 0);
+    n
+
+    machine gen(
+        v: u64,
+        r: @mutable [u8; 24],
+        i: u64
+    ) -> u64
+        requires i <= 20
+        ensures result >= 1 && result <= 20
+        terminates by 20 - i
+    {
+        let q: u64 = v / 10;
+        let d: u64 = v % 10;
+        match i < 20 {
+            true -> {
+                r[i] = (48 + d) as u8;
+            },
+            false -> {}
+        };
+        let next_i: u64 = match i < 20 {
+            true -> i + 1,
+            false -> 20
+        };
+        transition q == 0 || next_i >= 20 {
+            true -> next_i,
+            false -> gen(q, r, next_i)
+        }
+    }
+
+    machine flip(
+        src: @[u8; 24],
+        dst: @mutable [u8; 24],
+        n: u64,
+        i: u64
+    )
+        requires n <= 20 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                dst[i] = src[n - 1 - i];
+            },
+            false -> {}
+        };
+        transition i >= n {
+            true -> {},
+            false -> flip(src, dst, n, i + 1)
+        }
+    }
+}
+
+// Encode RFC 9114 response HEADERS + DATA + optional gRPC trailing HEADERS into `out`.
+machine encode_h3_response(
+    resp: @H3Response,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable qsec: [u8; 512];
+    // QPACK field section prefix: RIC=0, DeltaBase=0
+    qsec[0] = 0u8;
+    qsec[1] = 0u8;
+    let p_st: u64 = match {
+        resp.status == 200u16 -> {
+            qsec[2] = 0xd9u8; // static index 25 (:status 200)
+            3
+        },
+        resp.status == 404u16 -> {
+            qsec[2] = 0xdbu8; // static index 27 (:status 404)
+            3
+        },
+        resp.status == 204u16 -> {
+            qsec[2] = 0xffu8;
+            qsec[3] = 3u8; // static index 66 (:status 204)
+            4
+        },
+        resp.status == 400u16 -> {
+            qsec[2] = 0xffu8;
+            qsec[3] = 4u8; // static index 67 (:status 400)
+            4
+        },
+        resp.status == 500u16 -> {
+            qsec[2] = 0xffu8;
+            qsec[3] = 8u8; // static index 71 (:status 500)
+            4
+        },
+        _ -> {
+            mutable st_txt: [u8; 24];
+            let st_n: u64 = encode_decimal(resp.status as u64, @mutable st_txt);
+            write_qpack_literal(@mutable qsec[..], 2, ":status", @st_txt[0..st_n])
+        }
+    };
+    let p_ct: u64 = match p_st > 0 && p_st <= 512 && resp.content_type_len > 0 && resp.content_type_len <= 128 {
+        true -> write_qpack_literal(@mutable qsec[..], p_st, "content-type", @resp.content_type[0..resp.content_type_len]),
+        false -> p_st
+    };
+    mutable cl_txt: [u8; 24];
+    let cl_n: u64 = encode_decimal(resp.body_len, @mutable cl_txt);
+    let p_cl: u64 = match p_ct > 0 && p_ct <= 512 && !resp.has_grpc_status {
+        true -> write_qpack_literal(@mutable qsec[..], p_ct, "content-length", @cl_txt[0..cl_n]),
+        false -> p_ct
+    };
+    let p_ex: u64 = match p_cl > 0 && p_cl <= 512 && resp.extra_name_len > 0 && resp.extra_name_len <= 64 && resp.extra_value_len <= 128 {
+        true -> write_qpack_literal(@mutable qsec[..], p_cl, @resp.extra_name[0..resp.extra_name_len], @resp.extra_value[0..resp.extra_value_len]),
+        false -> p_cl
+    };
+    let n_hdr: u64 = match p_ex > 2 && p_ex <= 512 {
+        true -> |h3s|::write_response_headers(out, @qsec[0..p_ex]),
+        false -> 0
+    };
+    let body_len: u64 = match resp.body_len <= MAX_RESP_BODY {
+        true -> resp.body_len,
+        false -> MAX_RESP_BODY
+    };
+    let n_data: u64 = match n_hdr > 0 && body_len > 0 && n_hdr <= out.length {
+        true -> |h3s|::write_response_data(@mutable out[n_hdr..], @resp.body[0..body_len]),
+        false -> 0
+    };
+    let after_data: u64 = match n_hdr > 0 && (body_len == 0 || n_data > 0) {
+        true -> n_hdr + n_data,
+        false -> 0
+    };
+    let n_trl: u64 = match after_data > 0 && after_data <= out.length && resp.has_grpc_status {
+        true -> {
+            mutable tsec: [u8; 64];
+            tsec[0] = 0u8;
+            tsec[1] = 0u8;
+            mutable gs_txt: [u8; 24];
+            let gs_n: u64 = encode_decimal(resp.grpc_status as u64, @mutable gs_txt);
+            let tp: u64 = write_qpack_literal(@mutable tsec[..], 2, "grpc-status", @gs_txt[0..gs_n]);
+            match tp > 2 && tp <= 64 {
+                true -> |h3s|::write_response_headers(@mutable out[after_data..], @tsec[0..tp]),
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    transition after_data > 0 && (!resp.has_grpc_status || n_trl > 0) {
+        true -> after_data + n_trl,
+        false -> 0
+    }
+}
+
+machine extract_qpack_headers(
+    blk: @|qpack|::Block,
+    req: @mutable H3Request,
+    idx: u64
+)
+    requires idx <= 128
+    terminates by 128 - idx
+    reaches none
+{
+    let active: bool8 = idx < blk.count && idx < 128;
+    match active {
+        true -> {
+            let f: |qpack|::Field = blk.fields[idx];
+            let spans_ok: bool8 = f.start <= f.middle && f.middle <= f.end && f.end <= 16384;
+            match spans_ok {
+                true -> {
+                    let name: @[u8] = @blk.bytes[f.start..f.middle];
+                    let val: @[u8] = @blk.bytes[f.middle..f.end];
+                    match {
+                        |slice|::bytes_equal(name, ":method") && val.length <= 16 -> {
+                            _ = |slice|::copy_range::<u8>(val, @mutable req.method[..], 0, 0, val.length);
+                            req.method_len = val.length;
+                        },
+                        |slice|::bytes_equal(name, ":path") && val.length <= 512 -> {
+                            _ = |slice|::copy_range::<u8>(val, @mutable req.path[..], 0, 0, val.length);
+                            req.path_len = val.length;
+                        },
+                        |slice|::bytes_equal(name, ":authority") && val.length <= 256 -> {
+                            _ = |slice|::copy_range::<u8>(val, @mutable req.authority[..], 0, 0, val.length);
+                            req.authority_len = val.length;
+                        },
+                        |slice|::bytes_equal(name, "content-type") && val.length <= 128 -> {
+                            _ = |slice|::copy_range::<u8>(val, @mutable req.content_type[..], 0, 0, val.length);
+                            req.content_type_len = val.length;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition !active {
+        true -> {},
+        false -> extract_qpack_headers(blk, req, idx + 1)
+    }
+}
+
+machine drain_nb_for_peer(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState,
+    stats: @mutable ServeStats,
+    rem: u64
+)
+    requires rem <= 16
+    terminates by rem
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    transition rem == 0 {
+        true -> {},
+        false -> blocks? try_one(sock, cs, stats, rem)
+    }
+
+    machine try_one(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st: @mutable ServeStats,
+        r: u64
+    )
+        requires r > 0 && r <= 16
+        terminates by r
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        let din: DgramIn = blocks? wait_recv_dgram(s, 0u32, @mutable c.rx_buf);
+        let match_peer: bool8 = din.got && endpoints_equal(din.peer, c.peer) && din.length > 0 && din.length <= 2048;
+        match match_peer && (c.rx_buf[0] & 0x80u8) == 0u8 {
+            true -> {
+                let ts: u64 = next_ts(c.last_ts);
+                c.last_ts = ts;
+                let res: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable c.quic, @c.rx_buf[0..din.length], ts);
+                match !res.ok {
+                    true -> {
+                        st.bad_packets_ignored = st.bad_packets_ignored +| 1;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition !din.got {
+            true -> {},
+            false -> blocks? drain_nb_for_peer(s, c, st, r - 1)
+        }
+    }
+}
+
+machine transmit_stream_1rtt(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState,
+    stats: @mutable ServeStats,
+    sid: u64,
+    total_len: u64,
+    sent: u64,
+    send_fin: bool8,
+    deadline_ms: u64,
+    fuel: u64
+) -> bool8
+    requires total_len <= 10240 && sent <= total_len && fuel <= 128
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    transition {
+        sent == total_len && (total_len > 0 || !send_fin) -> true,
+        fuel == 0 || cs.quic.transport.closed -> false,
+        _ -> blocks? send_part(sock, cs, stats, sid, total_len, sent, send_fin, deadline_ms, fuel)
+    }
+
+    machine send_part(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st: @mutable ServeStats,
+        stream_id: u64,
+        tlen: u64,
+        off: u64,
+        fin_end: bool8,
+        dl: u64,
+        rem: u64
+    ) -> bool8
+        requires tlen <= 10240 && off <= tlen && rem > 0 && rem <= 128
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        blocks? drain_nb_for_peer(s, c, st, 8);
+        let left: u64 = tlen - off;
+        let take: u64 = match left > 900 {
+            true -> 900,
+            false -> left
+        };
+        let is_last: bool8 = fin_end && (off + take == tlen);
+        let ts: u64 = next_ts(c.last_ts);
+        c.last_ts = ts;
+        let pkt_len: u64 = |qsess|::send_stream_packet(@mutable c.quic, stream_id, @c.resp_wire[off..(off + take)], is_last, ts, @mutable c.tx_buf[..]);
+        let sent_ok: bool8 = match pkt_len > 0 && pkt_len <= 2048 {
+            true -> blocks? send_dgram(s, c.peer, @c.tx_buf[0..pkt_len]),
+            false -> false
+        };
+        let timed_out: bool8 = now_ms() >= dl;
+        transition {
+            pkt_len > 0 && !sent_ok -> false,
+            pkt_len > 0 -> blocks? transmit_stream_1rtt(s, c, st, stream_id, tlen, off + take, fin_end && !is_last, dl, rem - 1),
+            timed_out -> false,
+            _ -> blocks? wait_credit_and_retry(s, c, st, stream_id, tlen, off, fin_end, dl, rem)
+        }
+    }
+
+    machine wait_credit_and_retry(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st: @mutable ServeStats,
+        stream_id: u64,
+        tlen: u64,
+        off: u64,
+        fin_end: bool8,
+        dl: u64,
+        rem: u64
+    ) -> bool8
+        requires tlen <= 10240 && off <= tlen && rem > 0 && rem <= 128
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let din: DgramIn = blocks? wait_recv_dgram(s, 20u32, @mutable c.rx_buf);
+        match din.got && endpoints_equal(din.peer, c.peer) && din.length > 0 && din.length <= 2048 && (c.rx_buf[0] & 0x80u8) == 0u8 {
+            true -> {
+                let ts: u64 = next_ts(c.last_ts);
+                c.last_ts = ts;
+                _ = |qsess|::receive_1rtt_packet(@mutable c.quic, @c.rx_buf[0..din.length], ts);
+            },
+            false -> {}
+        };
+        blocks? transmit_stream_1rtt(s, c, st, stream_id, tlen, off, fin_end, dl, rem - 1)
+    }
+}
+
+machine maybe_send_ack(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState
+)
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    match cs.quic.state == |qsess|::STATE_ESTABLISHED && cs.quic.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed && cs.quic.transport.spaces[|qtr|::SPACE_APPLICATION].has_recv {
+        true -> {
+            let ts: u64 = next_ts(cs.last_ts);
+            cs.last_ts = ts;
+            let n: u64 = |qsess|::send_ack_packet(@mutable cs.quic, ts, @mutable cs.tx_buf[..]);
+            match n > 0 && n <= 2048 {
+                true -> {
+                    _ = blocks? send_dgram(sock, cs.peer, @cs.tx_buf[0..n]);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine maybe_send_window_update(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState,
+    sid: u64,
+    conn_max: u64,
+    stream_max: u64
+)
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let ts: u64 = next_ts(cs.last_ts);
+    cs.last_ts = ts;
+    let n: u64 = |qsess|::send_window_update_packet(@mutable cs.quic, sid, conn_max, stream_max, ts, @mutable cs.tx_buf[..]);
+    match n > 0 && n <= 2048 {
+        true -> {
+            _ = blocks? send_dgram(sock, cs.peer, @cs.tx_buf[0..n]);
+        },
+        false -> {}
+    };
+}
+
+machine send_h3_error_close(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState,
+    err_code: u64
+)
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let ts: u64 = next_ts(cs.last_ts);
+    cs.last_ts = ts;
+    let n: u64 = |qsess|::send_connection_close(@mutable cs.quic, err_code, ts, @mutable cs.tx_buf[..]);
+    match n > 0 && n <= 2048 {
+        true -> {
+            _ = blocks? send_dgram(sock, cs.peer, @cs.tx_buf[0..n]);
+        },
+        false -> {}
+    };
+    cs.fatal_error = true;
+}
+
+machine process_control_stream(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState,
+    sid: u64
+)
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    mutable tmp: [u8; 256];
+    let cr: |qtr|::ConsumeResult = |qsess|::consume_stream_data(@mutable cs.quic, sid, @mutable tmp[..]);
+    let got: u64 = cr.bytes_read;
+    match cr.window_updated {
+        true -> blocks? maybe_send_window_update(sock, cs, sid, cr.conn_max_data, cr.stream_max_data),
+        false -> {}
+    };
+    let start_off: u64 = match {
+        got == 0 -> 0,
+        !cs.ctrl_type_parsed -> {
+            cs.ctrl_type_parsed = true;
+            match tmp[0] == 0x00u8 {
+                true -> {
+                    cs.ctrl_stream_seen = true;
+                    cs.ctrl_stream_id = sid;
+                    1
+                },
+                false -> got // QPACK encoder (0x02) / decoder (0x03) uni stream: drain silently
+            }
+        },
+        cs.ctrl_stream_seen && cs.ctrl_stream_id == sid -> 0,
+        _ -> got
+    };
+    let add_n: u64 = match start_off <= got && got <= 256 {
+        true -> got - start_off,
+        false -> 0
+    };
+    match add_n > 0 && cs.ctrl_len <= 256 && add_n <= 256 - cs.ctrl_len {
+        true -> {
+            _ = |slice|::copy_range::<u8>(@tmp[start_off..got], @mutable cs.ctrl_buf[..], 0, cs.ctrl_len, add_n);
+            cs.ctrl_len = cs.ctrl_len + add_n;
+        },
+        false -> {}
+    };
+    blocks? parse_ctrl_frames(sock, cs, 8);
+
+    machine parse_ctrl_frames(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        fuel: u64
+    )
+        terminates by fuel
+        blocks?
+        reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+    {
+        let have: bool8 = fuel > 0 && c.ctrl_stream_seen && c.ctrl_len > 0 && c.ctrl_len <= 256 && !c.fatal_error;
+        let ev: |h3s|::ServerEvent = match have {
+            true -> |h3s|::on_control_frame(@mutable c.h3, @c.ctrl_buf[0..c.ctrl_len]),
+            false -> |h3s|::ServerEvent { kind: |h3s|::EV_MORE, .. }
+        };
+        match have && ev.kind == |h3s|::EV_ERROR {
+            true -> blocks? send_h3_error_close(s, c, ev.error_code),
+            false -> {}
+        };
+        let shift_ok: bool8 = have && ev.kind != |h3s|::EV_ERROR && ev.consumed > 0 && ev.consumed <= c.ctrl_len;
+        match shift_ok {
+            true -> {
+                let rem: u64 = c.ctrl_len - ev.consumed;
+                match rem > 0 {
+                    true -> {
+                        mutable tmp2: [u8; 256];
+                        _ = |slice|::copy_range::<u8>(@c.ctrl_buf[ev.consumed..c.ctrl_len], @mutable tmp2[..], 0, 0, rem);
+                        _ = |slice|::copy_range::<u8>(@tmp2[0..rem], @mutable c.ctrl_buf[..], 0, 0, rem);
+                    },
+                    false -> {}
+                };
+                c.ctrl_len = rem;
+            },
+            false -> {}
+        };
+        transition !shift_ok {
+            true -> {},
+            false -> blocks? parse_ctrl_frames(s, c, fuel - 1)
+        }
+    }
+}
+
+machine parse_request_frames(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState,
+    fuel: u64
+)
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let have: bool8 = fuel > 0 && cs.active_req_open && cs.req_wire_len > 0 && cs.req_wire_len <= 10240 && !cs.fatal_error;
+    let ev: |h3s|::ServerEvent = match have {
+        true -> |h3s|::on_request_frame(@mutable cs.h3, cs.active_req_sid, @cs.req_wire[0..cs.req_wire_len], @mutable cs.qpack_blk),
+        false -> |h3s|::ServerEvent { kind: |h3s|::EV_MORE, .. }
+    };
+    match have {
+        true ->
+            match {
+                ev.kind == |h3s|::EV_ERROR -> blocks? send_h3_error_close(sock, cs, ev.error_code),
+                ev.kind == |h3s|::EV_HEADERS -> {
+                    extract_qpack_headers(@cs.qpack_blk, @mutable cs.req, 0);
+                    cs.req_headers_done = true;
+                },
+                ev.kind == |h3s|::EV_DATA -> {
+                    let doff: u64 = ev.data_offset;
+                    let dlen: u64 = ev.data_length;
+                    let avail_body: u64 = match cs.req.body_len <= MAX_REQ_BODY {
+                        true -> MAX_REQ_BODY - cs.req.body_len,
+                        false -> 0
+                    };
+                    let copy_n: u64 = match dlen < avail_body {
+                        true -> dlen,
+                        false -> avail_body
+                    };
+                    match copy_n > 0 && doff <= cs.req_wire_len && copy_n <= cs.req_wire_len - doff && cs.req.body_len + copy_n <= MAX_REQ_BODY {
+                        true -> {
+                            _ = |slice|::copy_range::<u8>(@cs.req_wire[doff..(doff + copy_n)], @mutable cs.req.body[..], 0, cs.req.body_len, copy_n);
+                            cs.req.body_len = cs.req.body_len + copy_n;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            },
+        false -> {}
+    };
+    let consumed_ok: bool8 = have && ev.kind != |h3s|::EV_ERROR && ev.consumed > 0 && ev.consumed <= cs.req_wire_len;
+    match consumed_ok {
+        true -> {
+            let rem: u64 = cs.req_wire_len - ev.consumed;
+            match rem > 0 {
+                true -> shift_wire(@mutable cs.req_wire, ev.consumed, rem, 0),
+                false -> {}
+            };
+            cs.req_wire_len = rem;
+        },
+        false -> {}
+    };
+    transition !consumed_ok {
+        true -> {},
+        false -> blocks? parse_request_frames(sock, cs, fuel - 1)
+    }
+
+    machine shift_wire(
+        buf: @mutable [u8; 10240],
+        from: u64,
+        count: u64,
+        idx: u64
+    )
+        requires from <= 10240 && count <= 10240 - from && idx <= count
+        terminates by count - idx
+    {
+        match idx < count && idx < 10240 && from + idx < 10240 {
+            true -> {
+                buf[idx] = buf[from + idx];
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> {},
+            false -> shift_wire(buf, from, count, idx + 1)
+        }
+    }
+}
+
+machine scan_streams<State>(
+    sock: @|net|::DatagramSocket,
+    cs: @mutable ConnState,
+    app_state: @mutable State,
+    handler: H3Handler<State>,
+    stats: @mutable ServeStats,
+    deadline_ms: u64,
+    slot: u64
+)
+    requires slot <= |qtr|::MAX_STREAMS
+    terminates by |qtr|::MAX_STREAMS - slot
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let active: bool8 = slot < |qtr|::MAX_STREAMS && !cs.fatal_error && cs.quic.transport.streams[slot].open;
+    let sid: u64 = match active {
+        true -> cs.quic.transport.streams[slot].stream_id,
+        false -> 0
+    };
+    let is_cli_uni: bool8 = active && ((sid & 3u64) == 2u64);
+    let is_cli_bidi: bool8 = active && ((sid & 3u64) == 0u64);
+    match is_cli_uni {
+        true -> blocks? process_control_stream(sock, cs, sid),
+        false -> {}
+    };
+    match is_cli_bidi {
+        true -> blocks? process_bidi_stream::<State>(sock, cs, app_state, handler, stats, deadline_ms, slot, sid),
+        false -> {}
+    };
+    transition slot >= |qtr|::MAX_STREAMS {
+        true -> {},
+        false -> blocks? scan_streams::<State>(sock, cs, app_state, handler, stats, deadline_ms, slot + 1)
+    }
+
+    machine process_bidi_stream<S>(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats_p: @mutable ServeStats,
+        dl: u64,
+        sl: u64,
+        stream_id: u64
+    )
+        requires sl < |qtr|::MAX_STREAMS
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        match !c.active_req_open {
+            true -> {
+                c.active_req_open = true;
+                c.active_req_sid = stream_id;
+                c.req_wire_len = 0;
+                c.req_headers_done = false;
+                c.req = H3Request { stream_id: stream_id, .. };
+            },
+            false -> {}
+        };
+        let is_cur: bool8 = c.active_req_open && c.active_req_sid == stream_id;
+        match is_cur {
+            true -> blocks? drain_and_respond::<S>(s, c, st_app, h, stats_p, dl, sl, stream_id),
+            false -> {}
+        };
+    }
+
+    machine drain_and_respond<S>(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats_p: @mutable ServeStats,
+        dl: u64,
+        sl: u64,
+        stream_id: u64
+    )
+        requires sl < |qtr|::MAX_STREAMS
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable chunk: [u8; 2048];
+        let cr: |qtr|::ConsumeResult = |qsess|::consume_stream_data(@mutable c.quic, stream_id, @mutable chunk[..]);
+        let got: u64 = cr.bytes_read;
+        match cr.window_updated {
+            true -> blocks? maybe_send_window_update(s, c, stream_id, cr.conn_max_data, cr.stream_max_data),
+            false -> {}
+        };
+        match got > 0 {
+            true -> {
+                let avail: u64 = match c.req_wire_len <= 10240 {
+                    true -> 10240 - c.req_wire_len,
+                    false -> 0
+                };
+                let take: u64 = match got < avail {
+                    true -> got,
+                    false -> avail
+                };
+                match take > 0 && take <= 2048 && c.req_wire_len + take <= 10240 {
+                    true -> {
+                        _ = |slice|::copy_range::<u8>(@chunk[0..take], @mutable c.req_wire[..], 0, c.req_wire_len, take);
+                        c.req_wire_len = c.req_wire_len + take;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        blocks? parse_request_frames(s, c, 16);
+        let fin_done: bool8 = !c.fatal_error && c.quic.transport.streams[sl].open && c.quic.transport.streams[sl].stream_id == stream_id && c.quic.transport.streams[sl].recv_has_fin
+            && c.quic.transport.streams[sl].recv_consumed == c.quic.transport.streams[sl].recv_final_size && c.req_headers_done;
+        match fin_done {
+            true -> {
+                c.resp = H3Response { status: 200u16, .. };
+                invoke h(st_app, @c.req, @mutable c.resp);
+                let enc_len: u64 = encode_h3_response(@c.resp, @mutable c.resp_wire[..]);
+                match enc_len > 0 && enc_len <= 10240 {
+                    true -> {
+                        _ = blocks? transmit_stream_1rtt(s, c, stats_p, stream_id, enc_len, 0, true, dl, 128);
+                    },
+                    false -> {}
+                };
+                _ = |qsess|::retire_stream(@mutable c.quic, stream_id);
+                c.active_req_open = false;
+                c.req_wire_len = 0;
+                c.req_headers_done = false;
+                c.requests_on_conn = c.requests_on_conn +| 1;
+                stats_p.requests_served = stats_p.requests_served +| 1;
+            },
+            false -> {}
+        };
+    }
+}
+
+data ConnOutcome [copy] {
+    served: bool8;
+    has_next_initial: bool8;
+    next_peer: |net|::EndpointAddress;
+    next_len: u64;
+}
+
+machine serve_connection<State>(
+    sock: @|net|::DatagramSocket,
+    cfg: @ServerConfig,
+    cs: @mutable ConnState,
+    app_state: @mutable State,
+    handler: H3Handler<State>,
+    stats: @mutable ServeStats,
+    conn_seq: u64,
+    first_peer: |net|::EndpointAddress,
+    first_len: u64,
+    overall_dl: u64
+) -> ConnOutcome
+    requires first_len > 0 && first_len <= 2048
+    ensures result.next_len <= 2048
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let scid_hash: [u8; 32] = derive_conn_material(@cfg.seed_entropy, conn_seq, @cs.rx_buf[0..first_len], 1u8);
+    mutable scid: [u8; 8];
+    _ = |slice|::copy_range::<u8>(@scid_hash[..], @mutable scid[..], 0, 0, 8);
+    let srand: [u8; 32] = derive_conn_material(@cfg.seed_entropy, conn_seq, @cs.rx_buf[0..first_len], 2u8);
+    let eph: [u8; 32] = derive_conn_material(@cfg.seed_entropy, conn_seq, @cs.rx_buf[0..first_len], 3u8);
+    let clen: u64 = match cfg.leaf_cert_len <= 2048 {
+        true -> cfg.leaf_cert_len,
+        false -> 2048
+    };
+    let ts0: u64 = next_ts(cs.last_ts);
+    cs.last_ts = ts0;
+    mutable priv32: [u8; 32];
+    _ = |slice|::copy_range::<u8>(@cfg.leaf_priv[..], @mutable priv32[..], 0, 0, 32);
+    let acc: |qsess|::StepOutcome = match {
+        cfg.key_kind == KEY_KIND_P256 ->
+            |qsess|::server_accept_initial_p256(
+                @mutable cs.quic,
+                @scid,
+                @srand,
+                @eph,
+                @cfg.leaf_cert_der[0..clen],
+                @priv32,
+                @cs.rx_buf[0..first_len],
+                ts0,
+                @mutable cs.tx_buf[..]
+            ),
+        cfg.key_kind == KEY_KIND_P384 ->
+            |qsess|::server_accept_initial_p384(
+                @mutable cs.quic,
+                @scid,
+                @srand,
+                @eph,
+                @cfg.leaf_cert_der[0..clen],
+                @cfg.leaf_priv,
+                @cs.rx_buf[0..first_len],
+                ts0,
+                @mutable cs.tx_buf[..]
+            ),
+        _ ->
+            |qsess|::server_accept_initial(
+                @mutable cs.quic,
+                @scid,
+                @srand,
+                @eph,
+                @cfg.leaf_cert_der[0..clen],
+                @priv32,
+                @cs.rx_buf[0..first_len],
+                ts0,
+                @mutable cs.tx_buf[..]
+            )
+    };
+    let flight_ok: bool8 = acc.ok && acc.flight_len > 0 && acc.flight_len <= 2048;
+    let sent_init: bool8 = match flight_ok {
+        true -> blocks? send_dgram(sock, first_peer, @cs.tx_buf[0..acc.flight_len]),
+        false -> false
+    };
+    match !flight_ok {
+        true -> {
+            stats.refused_initials = stats.refused_initials +| 1;
+        },
+        false -> {
+            cs.peer = first_peer;
+            cs.has_peer = true;
+            cs.h3 = |h3s|::init();
+            cs.ctrl_stream_seen = false;
+            cs.ctrl_type_parsed = false;
+            cs.ctrl_len = 0;
+            cs.active_req_open = false;
+            cs.req_wire_len = 0;
+            cs.req_headers_done = false;
+            cs.requests_on_conn = 0;
+            cs.fatal_error = false;
+        }
+    };
+    let idle_ms: u64 = match cfg.idle_timeout_ms > 0 {
+        true -> cfg.idle_timeout_ms,
+        false -> 2000
+    };
+    let fin_dl: u64 = now_ms() +| idle_ms;
+    transition !sent_init {
+        true -> ConnOutcome { .. },
+        false -> blocks? wait_finished::<State>(sock, cs, app_state, handler, stats, fin_dl, idle_ms, overall_dl, 64)
+    }
+
+    machine wait_finished<S>(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats_p: @mutable ServeStats,
+        idle_dl: u64,
+        idle_ms: u64,
+        ov_dl: u64,
+        fuel: u64
+    ) -> ConnOutcome
+        ensures result.next_len <= 2048
+        terminates by fuel
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let now: u64 = now_ms();
+        let expired: bool8 = fuel == 0 || now >= idle_dl || now >= ov_dl;
+        transition expired {
+            true -> ConnOutcome { .. },
+            false -> blocks? step_fin::<S>(s, c, st_app, h, stats_p, idle_dl, idle_ms, ov_dl, fuel)
+        }
+    }
+
+    machine step_fin<S>(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats_p: @mutable ServeStats,
+        idle_dl: u64,
+        idle_ms: u64,
+        ov_dl: u64,
+        fuel: u64
+    ) -> ConnOutcome
+        requires fuel > 0
+        ensures result.next_len <= 2048
+        terminates by fuel
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let din: DgramIn = blocks? wait_recv_dgram(s, 50u32, @mutable c.rx_buf);
+        let from_peer: bool8 = din.got && endpoints_equal(din.peer, c.peer) && din.length > 0 && din.length <= 2048;
+        let new_peer_initial: bool8 = din.got && !endpoints_equal(din.peer, c.peer) && din.length >= 1200 && din.length <= 2048 && (c.rx_buf[0] & 0x80u8) != 0u8;
+        let ts: u64 = next_ts(c.last_ts);
+        c.last_ts = ts;
+        let fin_res: |qsess|::StepOutcome = match from_peer {
+            true -> |qsess|::server_receive_client_finished(@mutable c.quic, @c.rx_buf[0..din.length], ts, @mutable c.tx_buf[..]),
+            false -> |qsess|::StepOutcome { ok: true, .. }
+        };
+        let done_now: bool8 = from_peer && fin_res.ok && fin_res.handshake_done && fin_res.flight_len > 0 && fin_res.flight_len <= 2048;
+        match done_now {
+            true -> {
+                _ = blocks? send_dgram(s, c.peer, @c.tx_buf[0..fin_res.flight_len]);
+                // Emit server HTTP/3 unidirectional control stream 3: stream type 0x00 + empty SETTINGS (0x04 0x00).
+                let srv_ctrl: [u8; 3] = [0x00u8, 0x04u8, 0x00u8];
+                let ts2: u64 = next_ts(c.last_ts);
+                c.last_ts = ts2;
+                let ctrl_len: u64 = |qsess|::send_stream_packet(@mutable c.quic, 3, @srv_ctrl[..], false, ts2, @mutable c.tx_buf[..]);
+                match ctrl_len > 0 && ctrl_len <= 2048 {
+                    true -> {
+                        _ = blocks? send_dgram(s, c.peer, @c.tx_buf[0..ctrl_len]);
+                    },
+                    false -> {}
+                };
+                // Process any streams already delivered via a coalesced 1-RTT packet!
+                blocks? scan_streams::<S>(s, c, st_app, h, stats_p, ov_dl, 0);
+                blocks? maybe_send_ack(s, c);
+            },
+            false -> {}
+        };
+        let act_dl: u64 = now_ms() +| idle_ms;
+        transition {
+            din.io_err -> ConnOutcome { .. },
+            new_peer_initial -> ConnOutcome {
+                    served: false,
+                    has_next_initial: true,
+                    next_peer: din.peer,
+                    next_len: din.length
+                },
+            done_now -> blocks? active_loop::<S>(s, c, st_app, h, stats_p, act_dl, idle_ms, ov_dl, 2048),
+            from_peer && !fin_res.ok -> ConnOutcome { .. },
+            _ -> blocks? wait_finished::<S>(s, c, st_app, h, stats_p, idle_dl, idle_ms, ov_dl, fuel - 1)
+        }
+    }
+
+    machine active_loop<S>(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats_p: @mutable ServeStats,
+        idle_dl: u64,
+        idle_ms: u64,
+        ov_dl: u64,
+        fuel: u64
+    ) -> ConnOutcome
+        ensures result.next_len <= 2048
+        terminates by fuel
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let now: u64 = now_ms();
+        let stop: bool8 = fuel == 0 || c.fatal_error || c.quic.transport.closed || now >= idle_dl || now >= ov_dl;
+        transition stop {
+            true -> ConnOutcome { served: true, .. },
+            false -> blocks? step_active::<S>(s, c, st_app, h, stats_p, idle_dl, idle_ms, ov_dl, fuel)
+        }
+    }
+
+    machine step_active<S>(
+        s: @|net|::DatagramSocket,
+        c: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats_p: @mutable ServeStats,
+        idle_dl: u64,
+        idle_ms: u64,
+        ov_dl: u64,
+        fuel: u64
+    ) -> ConnOutcome
+        requires fuel > 0
+        ensures result.next_len <= 2048
+        terminates by fuel
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let din: DgramIn = blocks? wait_recv_dgram(s, 50u32, @mutable c.rx_buf);
+        let from_peer: bool8 = din.got && endpoints_equal(din.peer, c.peer) && din.length > 0 && din.length <= 2048;
+        let is_short: bool8 = from_peer && (c.rx_buf[0] & 0x80u8) == 0u8;
+        let next_idle: u64 = match from_peer {
+            true -> now_ms() +| idle_ms,
+            false -> idle_dl
+        };
+        match is_short {
+            true -> {
+                let ts: u64 = next_ts(c.last_ts);
+                c.last_ts = ts;
+                let res: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable c.quic, @c.rx_buf[0..din.length], ts);
+                match res.ok {
+                    true -> {
+                        blocks? scan_streams::<S>(s, c, st_app, h, stats_p, ov_dl, 0);
+                        blocks? maybe_send_ack(s, c);
+                    },
+                    false -> {
+                        stats_p.bad_packets_ignored = stats_p.bad_packets_ignored +| 1;
+                    }
+                };
+            },
+            false ->
+                match din.got {
+                    true -> {
+                        stats_p.bad_packets_ignored = stats_p.bad_packets_ignored +| 1;
+                    },
+                    false -> {}
+                }
+        };
+        transition din.io_err {
+            true -> ConnOutcome { served: true, .. },
+            false -> blocks? active_loop::<S>(s, c, st_app, h, stats_p, next_idle, idle_ms, ov_dl, fuel - 1)
+        }
+    }
+}
+
+// Bind UDP `bind_addr` and serve HTTP/3 over QUIC v1 connections until `cfg.max_connections`
+// or `cfg.overall_timeout_ms` is reached. Always closes the UDP socket cleanly before returning.
+public machine serve_loop<State>(
+    bind_addr: |net|::EndpointAddress,
+    cfg: @ServerConfig,
+    app_state: @mutable State,
+    handler: H3Handler<State>
+) -> ServeStats
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let bres: |net|::DatagramSocketOutcome = blocks? |net|::NetworkService::bind_datagram(bind_addr);
+    transition move bres {
+        |net|::DatagramSocketOutcome::Error { kind } -> ServeStats { ok: false, .. },
+        |net|::DatagramSocketOutcome::Ok { socket } -> blocks? run_bound::<State>(socket, cfg, app_state, handler)
+    }
+
+    machine run_bound<S>(
+        sock: |net|::DatagramSocket,
+        c: @ServerConfig,
+        st_app: @mutable S,
+        h: H3Handler<S>
+    ) -> ServeStats
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable stats: ServeStats;
+        stats.ok = true;
+        mutable cs: ConnState;
+        let ov_ms: u64 = match c.overall_timeout_ms > 0 {
+            true -> c.overall_timeout_ms,
+            false -> 15000
+        };
+        let ov_dl: u64 = now_ms() +| ov_ms;
+        blocks? accept_loop::<S>(@sock, c, @mutable cs, st_app, h, @mutable stats, 1, ov_dl, false, |net|::ipv4_endpoint(0u8, 0u8, 0u8, 0u8, 0u16), 0);
+        _ = blocks? |net|::NetworkService::close_datagram(sock);
+        stats
+    }
+
+    machine accept_loop<S>(
+        s: @|net|::DatagramSocket,
+        c: @ServerConfig,
+        cs: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats: @mutable ServeStats,
+        conn_seq: u64,
+        ov_dl: u64,
+        has_pending: bool8,
+        pending_peer: |net|::EndpointAddress,
+        pending_len: u64
+    )
+        requires pending_len <= 2048
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let reached_cap: bool8 = c.max_connections > 0 && stats.connections_served >= c.max_connections;
+        let timed_out: bool8 = now_ms() >= ov_dl;
+        transition {
+            reached_cap || timed_out -> {},
+            has_pending && pending_len >= 1200 -> blocks? dispatch_initial::<S>(s, c, cs, st_app, h, stats, conn_seq, ov_dl, pending_peer, pending_len),
+            _ -> blocks? wait_initial::<S>(s, c, cs, st_app, h, stats, conn_seq, ov_dl)
+        }
+    }
+
+    machine dispatch_initial<S>(
+        s: @|net|::DatagramSocket,
+        c: @ServerConfig,
+        cs: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats: @mutable ServeStats,
+        conn_seq: u64,
+        ov_dl: u64,
+        peer: |net|::EndpointAddress,
+        pkt_len: u64
+    )
+        requires pkt_len > 0 && pkt_len <= 2048
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let res: ConnOutcome = blocks? serve_connection::<S>(s, c, cs, st_app, h, stats, conn_seq, peer, pkt_len, ov_dl);
+        match res.served {
+            true -> {
+                stats.connections_served = stats.connections_served +| 1;
+            },
+            false -> {}
+        };
+        blocks? accept_loop::<S>(s, c, cs, st_app, h, stats, conn_seq +| 1, ov_dl, res.has_next_initial, res.next_peer, res.next_len)
+    }
+
+    machine wait_initial<S>(
+        s: @|net|::DatagramSocket,
+        c: @ServerConfig,
+        cs: @mutable ConnState,
+        st_app: @mutable S,
+        h: H3Handler<S>,
+        stats: @mutable ServeStats,
+        conn_seq: u64,
+        ov_dl: u64
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let din: DgramIn = blocks? wait_recv_dgram(s, 50u32, @mutable cs.rx_buf);
+        let is_long: bool8 = din.got && din.length > 0 && din.length <= 2048 && (cs.rx_buf[0] & 0x80u8) != 0u8;
+        let ok_size: bool8 = is_long && din.length >= 1200;
+        let res: ConnOutcome = match ok_size {
+            true -> blocks? serve_connection::<S>(s, c, cs, st_app, h, stats, conn_seq, din.peer, din.length, ov_dl),
+            false -> ConnOutcome { .. }
+        };
+        match din.got && !ok_size {
+            true -> {
+                stats.refused_initials = stats.refused_initials +| 1;
+            },
+            false -> {}
+        };
+        match res.served {
+            true -> {
+                stats.connections_served = stats.connections_served +| 1;
+            },
+            false -> {}
+        };
+        transition din.io_err {
+            true -> {},
+            false -> blocks? accept_loop::<S>(s, c, cs, st_app, h, stats, conn_seq +| 1, ov_dl, res.has_next_initial, res.next_peer, res.next_len)
+        }
+    }
+}

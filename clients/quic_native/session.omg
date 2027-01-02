@@ -1255,6 +1255,68 @@ data ClientHelloScan {
     psk_id_len: u64;
     psk_binder: [u8; 32];
     psk_trunc_len: u64;
+    tp_max_data: u64;
+    tp_max_bidi: u64;
+    tp_max_uni: u64;
+}
+
+machine parse_client_tp_tlv(
+    tp: @[u8],
+    pos: u64,
+    out: @mutable ClientHelloScan,
+    fuel: u64
+)
+    requires pos <= tp.length
+    terminates by fuel
+    reaches none
+{
+    let pid: |qwire|::Integer = |qwire|::number(tp, pos);
+    let id_ok: bool8 = pid.width > 0 && pid.width <= tp.length - pos;
+    let after_id: u64 = match id_ok {
+        true -> pos + pid.width,
+        false -> tp.length
+    };
+    let plen: |qwire|::Integer = match id_ok {
+        true -> |qwire|::number(tp, after_id),
+        false -> |qwire|::Integer { .. }
+    };
+    let len_ok: bool8 = id_ok && plen.width > 0 && plen.width <= tp.length - after_id;
+    let vstart: u64 = match len_ok {
+        true -> after_id + plen.width,
+        false -> tp.length
+    };
+    let valid: bool8 = len_ok && plen.value <= tp.length - vstart;
+    let vend: u64 = match valid {
+        true -> vstart + plen.value,
+        false -> tp.length
+    };
+    let pval: |qwire|::Integer = match valid && (pid.value == 0x04u64 || pid.value == 0x05u64 || pid.value == 0x07u64) {
+        true -> |qwire|::number(@tp[vstart..vend], 0),
+        false -> |qwire|::Integer { .. }
+    };
+    let val_ok: bool8 = valid && pval.width > 0 && pval.width == plen.value;
+    match val_ok && pid.value == 0x04u64 && pval.value > out.tp_max_data {
+        true -> {
+            out.tp_max_data = pval.value;
+        },
+        false -> {}
+    };
+    match val_ok && pid.value == 0x05u64 && pval.value > out.tp_max_bidi {
+        true -> {
+            out.tp_max_bidi = pval.value;
+        },
+        false -> {}
+    };
+    match val_ok && pid.value == 0x07u64 && pval.value > out.tp_max_uni {
+        true -> {
+            out.tp_max_uni = pval.value;
+        },
+        false -> {}
+    };
+    transition {
+        pos == tp.length || !valid || fuel == 0 -> {},
+        _ -> parse_client_tp_tlv(tp, vend, out, fuel - 1)
+    }
 }
 
 machine scan_client_hello_exts(
@@ -1324,6 +1386,7 @@ machine scan_client_hello_exts(
     match valid_e && etype == EXT_QUIC_TRANSPORT_PARAMS {
         true -> {
             out.has_tp = true;
+            parse_client_tp_tlv(@bytes[body..next_pos], 0, out, 48);
         },
         false -> {}
     };
@@ -1933,6 +1996,24 @@ machine server_accept_initial_core(
     {
         mutable scan: ClientHelloScan;
         scan_client_hello_exts(ch, ext_start, ext_end, @mutable scan, 32);
+        match scan.tp_max_data > s.transport.peer_max_data {
+            true -> {
+                s.transport.peer_max_data = scan.tp_max_data;
+            },
+            false -> {}
+        };
+        match scan.tp_max_bidi > 0 {
+            true -> {
+                s.peer_stream_max_bidi = scan.tp_max_bidi;
+            },
+            false -> {}
+        };
+        match scan.tp_max_uni > 0 {
+            true -> {
+                s.peer_stream_max_uni = scan.tp_max_uni;
+            },
+            false -> {}
+        };
         let shared: [u8; 32] = |dh|::x25519(@s.local_scalar, @scan.peer_pub);
         let bad_dh: bool8 = |dh|::is_all_zero32(@shared);
         let err_code: u8 = match bad_dh {
@@ -5357,17 +5438,43 @@ public machine server_receive_client_finished(
         ensures result.flight_len <= dst.length
     {
         |qtr|::on_datagram_received(@mutable s.transport, 1, dgram.length);
+        // External QUIC clients (e.g. aioquic, ngtcp2) may coalesce [Initial(ACK) || Handshake(Finished) || 1-RTT]
+        // or send a standalone Initial(ACK) before Handshake(Finished). Skip leading Initial packet cleanly.
+        let lead: |qwire|::Packet = |qwire|::read(dgram, dgram.length);
+        let is_lead_init: bool8 = (lead.status in |qwire|::Status::Complete) && lead.kind == |qwire|::INITIAL && lead.extent > 0 && lead.extent <= dgram.length;
+        transition {
+            is_lead_init && lead.extent == dgram.length -> StepOutcome { ok: true, flight_len: 0, handshake_done: false, .. },
+            is_lead_init -> open_hs_slice(s, @dgram[lead.extent..dgram.length], now, dst),
+            _ -> open_hs_slice(s, dgram, now, dst)
+        }
+    }
+
+    machine open_hs_slice(
+        s: @mutable QuicSession,
+        hs_dgram: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_WAIT_FINISHED && s.require_cert == 0u8 && hs_dgram.length > 0 && dst.length >= 64
+        ensures result.flight_len <= dst.length
+    {
+        let hs_pkt: |qwire|::Packet = |qwire|::read(hs_dgram, hs_dgram.length);
+        let hs_end: u64 = match (hs_pkt.status in |qwire|::Status::Complete) && hs_pkt.extent > 0 && hs_pkt.extent <= hs_dgram.length {
+            true -> hs_pkt.extent,
+            false -> hs_dgram.length
+        };
         mutable plain: [u8; 4096];
-        let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_long_packet(@s.rx_hs_keys, dgram, 0, false, @mutable plain, 0);
+        let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_long_packet(@s.rx_hs_keys, @hs_dgram[0..hs_end], 0, false, @mutable plain, 0);
         transition !ures.ok || ures.packet_kind != |qwire|::HANDSHAKE {
             true -> fail_srv2(s, ERR_BAD_AEAD),
-            false -> verify_cli_fin(s, @plain[0..ures.plaintext_len], now, dst)
+            false -> verify_cli_fin(s, @plain[0..ures.plaintext_len], @hs_dgram[hs_end..hs_dgram.length], now, dst)
         }
     }
 
     machine verify_cli_fin(
         s: @mutable QuicSession,
         plain: @[u8],
+        trailing_1rtt: @[u8],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
@@ -5377,13 +5484,14 @@ public machine server_receive_client_finished(
         let cspan: CryptoSpan = find_crypto_in_payload(plain, 0, CryptoSpan { .. }, 32);
         transition !cspan.found || cspan.length != 36 {
             true -> fail_srv2(s, ERR_BAD_FINISHED),
-            false -> check_mac(s, @plain[cspan.offset..(cspan.offset + 36)], now, dst)
+            false -> check_mac(s, @plain[cspan.offset..(cspan.offset + 36)], trailing_1rtt, now, dst)
         }
     }
 
     machine check_mac(
         s: @mutable QuicSession,
         cf: @[u8],
+        trailing_1rtt: @[u8],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
@@ -5404,12 +5512,13 @@ public machine server_receive_client_finished(
         };
         transition !ok || s.app_keys_ready != 1u8 {
             true -> fail_srv2(s, ERR_BAD_FINISHED),
-            false -> emit_handshake_done(s, now, dst)
+            false -> emit_handshake_done(s, trailing_1rtt, now, dst)
         }
     }
 
     machine emit_handshake_done(
         s: @mutable QuicSession,
+        trailing_1rtt: @[u8],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
@@ -5426,17 +5535,18 @@ public machine server_receive_client_finished(
         let pkt_len: u64 = |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase != 0u8, pn, 1, @hd_payload[..], dst);
         transition pkt_len == 0 {
             true -> fail_srv2(s, ERR_PROTOCOL),
-            false -> mark_server_established(s, pkt_len, now)
+            false -> mark_server_established(s, pkt_len, trailing_1rtt, now)
         }
     }
 
     machine mark_server_established(
         s: @mutable QuicSession,
         pkt_len: u64,
+        trailing_1rtt: @[u8],
         now: u64
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_WAIT_FINISHED && s.require_cert == 0u8 && s.app_keys_ready == 1u8
-        ensures result.ok && result.handshake_done && result.flight_len == pkt_len && s.state == STATE_ESTABLISHED
+        ensures result.ok && result.handshake_done && result.flight_len == pkt_len
     {
         |qtr|::discard_space(@mutable s.transport, |qtr|::SPACE_INITIAL);
         |qtr|::discard_space(@mutable s.transport, |qtr|::SPACE_HANDSHAKE);
@@ -5444,6 +5554,12 @@ public machine server_receive_client_finished(
         s.transport.active_path.validated = true;
         _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_APPLICATION, pkt_len, true, true, now);
         s.state = STATE_ESTABLISHED;
+        match trailing_1rtt.length > 0 && (trailing_1rtt[0] & 0x80u8) == 0u8 {
+            true -> {
+                _ = receive_1rtt_packet(s, trailing_1rtt, now);
+            },
+            false -> {}
+        };
         StepOutcome {
             ok: true,
             flight_len: pkt_len,
@@ -5613,10 +5729,33 @@ public machine send_stream_packet(
             _ -> 2048
         };
         _ = |qtr|::open_stream(@mutable s.transport, sid, peer_st_win);
+        raise_stream_send_limit(@mutable s.transport, sid, peer_st_win, 0);
         let credit_err: u64 = |qtr|::stream_consume_send_credit(@mutable s.transport, sid, payload.length, is_fin);
         transition credit_err != |qtr|::ERR_NONE {
             true -> 0,
             false -> build_1rtt(s, sid, payload, is_fin, now, dst)
+        }
+    }
+
+    machine raise_stream_send_limit(
+        c: @mutable |qtr|::Connection,
+        sid: u64,
+        limit: u64,
+        idx: u64
+    )
+        requires idx <= |qtr|::MAX_STREAMS
+        terminates by |qtr|::MAX_STREAMS - idx
+    {
+        let hit: bool8 = idx < |qtr|::MAX_STREAMS && c.streams[idx].open && c.streams[idx].stream_id == sid;
+        match hit && limit > c.streams[idx].send_max_data {
+            true -> {
+                c.streams[idx].send_max_data = limit;
+            },
+            false -> {}
+        };
+        transition idx >= |qtr|::MAX_STREAMS || hit {
+            true -> {},
+            false -> raise_stream_send_limit(c, sid, limit, idx + 1)
         }
     }
 
