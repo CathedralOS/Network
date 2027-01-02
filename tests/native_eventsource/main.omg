@@ -1,0 +1,809 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {network_native_eventsource}/client.omg as es;
+use {network_native_https}/tls13_channel.omg as channel;
+use {network_eventsource}/schedule.omg as control;
+use {network_sse}/stream.omg as sse;
+use {network_racing}/race.omg;
+use {network_tls13}/handshake.omg as tls;
+
+const GRANT_P256: [u8; 33] = "https://events.fixture.test:35471";
+const GRANT_P384: [u8; 33] = "https://events.fixture.test:35472";
+const GRANT_RSA: [u8; 33] = "https://events.fixture.test:35473";
+const GRANT_CHK: [u8; 33] = "https://events.fixture.test:35474";
+
+data ParsedArgs {
+    ok: bool8;
+    p256_ca: [u8; 65];
+    p256_wrong: [u8; 65];
+    p384_ca: [u8; 97];
+    p384_wrong: [u8; 97];
+    rsa_ca: [u8; 512];
+    rsa_wrong: [u8; 512];
+    now_utc: i64;
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> (ch - 97u8) + 10u8,
+        ch >= 65u8 && ch <= 70u8 -> (ch - 65u8) + 10u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8],
+    byte_count: u64,
+    idx: u64
+) -> bool8
+    reaches none
+    requires byte_count <= 512 && byte_count <= dst.length && idx <= byte_count
+    terminates by byte_count - idx
+{
+    let ok_len: bool8 = src.length == byte_count * 2;
+    let pos: u64 = idx * 2;
+    let in_range: bool8 = ok_len && idx < byte_count && pos + 1 < src.length;
+    let hi: u8 = match in_range {
+        true -> hex_nibble(src[pos]),
+        false -> 255u8
+    };
+    let lo: u8 = match in_range {
+        true -> hex_nibble(src[pos + 1]),
+        false -> 255u8
+    };
+    let valid_byte: bool8 = in_range && hi <= 15u8 && lo <= 15u8;
+    match valid_byte {
+        true -> {
+            dst[idx] = (hi * 16u8) | lo;
+        },
+        false -> {}
+    };
+    transition {
+        !ok_len -> false,
+        idx >= byte_count -> true,
+        !valid_byte -> false,
+        _ -> decode_hex(src, dst, byte_count, idx + 1)
+    }
+}
+
+machine parse_i64(
+    src: @[u8],
+    idx: u64,
+    acc: i64
+) -> i64
+    reaches none
+    requires idx <= src.length
+    terminates by src.length - idx
+{
+    transition {
+        src.length == 0 || src.length > 18 -> 0i64,
+        idx >= src.length -> acc,
+        src[idx] < 48u8 || src[idx] > 57u8 -> 0i64,
+        _ -> parse_i64(src, idx + 1, acc *| 10i64 +| ((src[idx] - 48u8) as i64))
+    }
+}
+
+machine read_hex_arg(
+    arg_index: u64,
+    dst: @mutable [u8],
+    expected_bytes: u64
+) -> bool8
+    requires expected_bytes <= dst.length && expected_bytes <= 512
+{
+    mutable buf: [u8; 1040];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let ok: bool8 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length == expected_bytes * 2 {
+                true -> decode_hex(@buf[0..length], dst, expected_bytes, 0),
+                false -> false
+            },
+        _ -> false
+    };
+    ok
+}
+
+machine read_i64_arg(
+    arg_index: u64
+) -> i64 {
+    mutable buf: [u8; 32];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let val: i64 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length <= 18 {
+                true -> parse_i64(@buf[0..length], 0, 0i64),
+                false -> 0i64
+            },
+        _ -> 0i64
+    };
+    val
+}
+
+machine parse_args(
+) -> ParsedArgs {
+    mutable out: ParsedArgs;
+    let ok1: bool8 = read_hex_arg(1, @mutable out.p256_ca[..], 65);
+    let ok2: bool8 = read_hex_arg(2, @mutable out.p256_wrong[..], 65);
+    out.now_utc = read_i64_arg(3);
+    let ok4: bool8 = read_hex_arg(4, @mutable out.p384_ca[..], 97);
+    let ok5: bool8 = read_hex_arg(5, @mutable out.p384_wrong[..], 97);
+    let ok6: bool8 = read_hex_arg(6, @mutable out.rsa_ca[..], 256);
+    let ok7: bool8 = read_hex_arg(7, @mutable out.rsa_wrong[..], 256);
+    out.ok = ok1 && ok2 && out.now_utc > 1700000000i64 && ok4 && ok5 && ok6 && ok7;
+    out
+}
+
+machine fill_seq(
+    dst: @mutable [u8],
+    seed: u8,
+    idx: u64
+)
+    reaches none
+    requires idx <= dst.length
+    terminates by dst.length - idx
+{
+    transition idx < dst.length {
+        true -> one(dst, seed, idx),
+        false -> {}
+    }
+
+    machine one(
+        dst: @mutable [u8],
+        seed: u8,
+        idx: u64
+    )
+        reaches none
+        requires idx < dst.length
+        terminates by dst.length - idx
+    {
+        dst[idx] = (seed +% (((idx *% 31u64) & 0xffu64) as u8)) ^ 0x3cu8;
+        fill_seq(dst, seed, idx + 1);
+    }
+}
+
+machine fill_entropy(
+    seed: u8
+) -> |channel|::Entropy
+    reaches none
+{
+    mutable e: |channel|::Entropy;
+    fill_seq(@mutable e.client_random[..], seed, 0);
+    fill_seq(@mutable e.x25519_scalar[..], seed +% 53u8, 0);
+    fill_seq(@mutable e.p256_scalar[..], seed +% 107u8, 0);
+    e.x25519_scalar[0] = e.x25519_scalar[0] | 1u8;
+    e.p256_scalar[31] = e.p256_scalar[31] | 1u8;
+    e
+}
+
+machine p256_policy(
+    ca: @[u8; 65],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable p: |channel|::SecurityPolicy;
+    p.anchor.kind = |es|::KEY_KIND_P256;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable p.anchor.p256[..], 0, 0, 65);
+    p.has_utc_time = true;
+    p.utc_now_unix = utc;
+    p.preferred_cipher = cipher;
+    p.entropy = fill_entropy(seed);
+    p
+}
+
+machine p384_policy(
+    ca: @[u8; 97],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable p: |channel|::SecurityPolicy;
+    p.anchor.kind = |es|::KEY_KIND_P384;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable p.anchor.p384[..], 0, 0, 97);
+    p.has_utc_time = true;
+    p.utc_now_unix = utc;
+    p.preferred_cipher = cipher;
+    p.entropy = fill_entropy(seed);
+    p
+}
+
+machine rsa_policy(
+    ca: @[u8; 512],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable p: |channel|::SecurityPolicy;
+    p.anchor.kind = |es|::KEY_KIND_RSA;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable p.anchor.rsa_modulus[..], 0, 0, 256);
+    p.anchor.rsa_modulus_len = 256;
+    p.anchor.rsa_exponent = 65537;
+    p.has_utc_time = true;
+    p.utc_now_unix = utc;
+    p.preferred_cipher = cipher;
+    p.entropy = fill_entropy(seed);
+    p
+}
+
+machine loopback_v4(
+    port: u16
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.grant = 1;
+    c.family = 4;
+    c.octets[0] = 127;
+    c.octets[3] = 1;
+    c.port = port;
+    c
+}
+
+machine loopback_v6(
+    port: u16
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.grant = 1;
+    c.family = 6;
+    c.octets[15] = 1;
+    c.port = port;
+    c
+}
+
+machine default_retry_policy(
+    max_attempts: u32
+) -> |control|::Policy
+    reaches none
+{
+    |control|::Policy {
+        initial_ms: 15u32,
+        minimum_ms: 10u32,
+        maximum_ms: 500u32,
+        max_attempts: max_attempts
+    }
+}
+
+// Wait until monotonic clock reaches `target_ms` (bounded spin for tiny 10..20ms test delays).
+machine wait_until(
+    target_ms: u64,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let cur: u64 = |es|::now();
+    transition cur >= target_ms || fuel == 0 {
+        true -> {},
+        false -> wait_until(target_ms, fuel - 1)
+    }
+}
+
+// --- Event Verifiers ---
+const CHECK_EVENTS: u8 = 1;
+const CHECK_P384: u8 = 2;
+const CHECK_RSA: u8 = 3;
+const CHECK_RESUME: u8 = 4;
+const CHECK_CHUNKED: u8 = 5;
+const CHECK_CANCEL: u8 = 6;
+
+data CaptureState [copy] {
+    mode: u8;
+    count: u64;
+    ok: bool8;
+}
+
+Recorder satisfies |es|::Listener<CaptureState> {
+    machine on_event(
+        state: @mutable CaptureState,
+        ev: @|sse|::Event
+    ) -> bool8
+        reaches none
+    {
+        let klen: u64 = ev.kind_length;
+        let plen: u64 = ev.length;
+        let ilen: u64 = ev.id.length;
+        let valid_bounds: bool8 = klen <= 256 && plen <= 8192 && ilen <= 1024;
+        let kind: @[u8] = match valid_bounds {
+            true -> @ev.kind[..klen],
+            false -> ""
+        };
+        let payload: @[u8] = match valid_bounds {
+            true -> @ev.payload[..plen],
+            false -> ""
+        };
+        let id: @[u8] = match valid_bounds {
+            true -> @ev.id.bytes[..ilen],
+            false -> ""
+        };
+        let idx: u64 = state.count;
+        state.count = idx +| 1;
+        let keep: bool8 = match {
+            !valid_bounds -> {
+                state.ok = false;
+                false
+            },
+            state.mode == CHECK_EVENTS -> {
+                let good: bool8 = match {
+                    idx == 0 -> |slice|::bytes_equal(kind, "notice") && |slice|::bytes_equal(id, "1") && |slice|::bytes_equal(payload, "alpha\nbeta"),
+                    idx == 1 -> |slice|::bytes_equal(kind, "message") && |slice|::bytes_equal(id, "2") && |slice|::bytes_equal(payload, "gamma"),
+                    _ -> false
+                };
+                state.ok = state.ok && good;
+                true
+            },
+            state.mode == CHECK_P384 -> {
+                state.ok = state.ok && idx == 0 && |slice|::bytes_equal(id, "p384") && |slice|::bytes_equal(payload, "ok-p384");
+                true
+            },
+            state.mode == CHECK_RSA -> {
+                state.ok = state.ok && idx == 0 && |slice|::bytes_equal(id, "rsa") && |slice|::bytes_equal(payload, "ok-rsa");
+                true
+            },
+            state.mode == CHECK_RESUME -> {
+                let good: bool8 = match {
+                    idx == 0 -> |slice|::bytes_equal(id, "r1") && |slice|::bytes_equal(payload, "first"),
+                    idx == 1 -> |slice|::bytes_equal(id, "r2") && |slice|::bytes_equal(payload, "second"),
+                    _ -> false
+                };
+                state.ok = state.ok && good;
+                true
+            },
+            state.mode == CHECK_CHUNKED -> {
+                let good: bool8 = match {
+                    idx == 0 -> |slice|::bytes_equal(id, "c1") && |slice|::bytes_equal(payload, "split-1"),
+                    idx == 1 -> |slice|::bytes_equal(id, "c1") && |slice|::bytes_equal(payload, "split-2"),
+                    _ -> false
+                };
+                state.ok = state.ok && good;
+                true
+            },
+            state.mode == CHECK_CANCEL -> {
+                state.ok = state.ok && idx == 0 && |slice|::bytes_equal(id, "stop1") && |slice|::bytes_equal(payload, "stop-me");
+                false
+            },
+            _ -> true
+        };
+        keep
+    }
+}
+
+machine run_single(
+    grant: @[u8],
+    addr: @[u8],
+    ep: |race|::Candidate,
+    proto: u8,
+    pol: @|channel|::SecurityPolicy,
+    mode: u8,
+    timeout_ms: u32,
+    st: @mutable CaptureState
+) -> |es|::Result
+    blocks?
+    terminates?
+{
+    mutable sub: |es|::Subscription;
+    st.mode = mode;
+    st.count = 0;
+    st.ok = true;
+    let opened: bool8 = |es|::open(@mutable sub, grant, addr, ep, proto, default_retry_policy(3u32), timeout_ms);
+    transition !opened {
+        true -> |es|::Result { phase: |es|::FAILED, reason: |es|::REASON_REFUSED, .. },
+        false -> blocks? |es|::step::<CaptureState,
+        Recorder>(@mutable sub, st, pol)
+    }
+}
+
+machine run_resume_flow(
+    ep: |race|::Candidate,
+    proto: u8,
+    ca: @[u8; 65],
+    utc: i64,
+    seed: u8
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable sub: |es|::Subscription;
+    mutable st: CaptureState = CaptureState { mode: CHECK_RESUME, count: 0, ok: true };
+    let opened: bool8 = |es|::open(@mutable sub, @GRANT_P256[..], "https://events.fixture.test:35471/resume", ep, proto, default_retry_policy(4u32), 5000u32);
+    let p1: |channel|::SecurityPolicy = p256_policy(ca, utc, 0u16, seed);
+    let r1: |es|::Result = match opened {
+        true -> blocks? |es|::step::<CaptureState,
+        Recorder>(@mutable sub, @mutable st, @p1), false -> |es|::Result { .. }
+    };
+    let ok1: bool8 = opened && r1.attempted && r1.phase == |es|::WAITING && r1.delivered == 1 && st.count == 1 && st.ok && sub.schedule.stream.retry_ms == 10;
+    // Calling step immediately before due must NOT open a socket (attempted == false).
+    let r_early: |es|::Result = blocks? |es|::step::<CaptureState, Recorder>(@mutable sub, @mutable st, @p1);
+    let ok_early: bool8 = !r_early.attempted && r_early.phase == |es|::WAITING;
+    wait_until(r1.due +| 2, 50000000);
+    // Attempt 2: sends Last-Event-ID: r1 -> gets r2 / "second".
+    let p2: |channel|::SecurityPolicy = p256_policy(ca, utc, 0u16, seed +% 1u8);
+    let r2: |es|::Result = blocks? |es|::step::<CaptureState, Recorder>(@mutable sub, @mutable st, @p2);
+    let ok2: bool8 = r2.attempted && r2.phase == |es|::WAITING && r2.delivered == 2 && st.count == 2 && st.ok;
+    wait_until(r2.due +| 2, 50000000);
+    // Attempt 3: sends Last-Event-ID: r2 -> nginx returns 204 -> permanent CLOSED.
+    let p3: |channel|::SecurityPolicy = p256_policy(ca, utc, 0u16, seed +% 2u8);
+    let r3: |es|::Result = blocks? |es|::step::<CaptureState, Recorder>(@mutable sub, @mutable st, @p3);
+    let ok3: bool8 = r3.attempted && r3.phase == |es|::CLOSED && r3.status == 204u32 && r3.delivered == 2 && st.count == 2 && st.ok;
+    ok1 && ok_early && ok2 && ok3
+}
+
+machine run_part1(
+    a: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable st: CaptureState;
+    // 1. HTTP/1.1 IPv4 P-256 + AES-128-GCM /events (BOM + comment + multi-line + retry: 50)
+    let p1: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 1u8);
+    let r1: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/events",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p1,
+        CHECK_EVENTS,
+        5000,
+        @mutable st
+    );
+    let ok1: bool8 = r1.attempted && r1.phase == |es|::WAITING && r1.status == 200u32 && r1.delivered == 2 && st.count == 2 && st.ok && r1.cipher_suite == |tls|::CIPHER_AES_128_GCM_SHA256;
+    // 2. HTTP/2 IPv4 P-256 + AES-256-GCM /events
+    let p2: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 2u8);
+    let r2: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/events",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP2,
+        @p2,
+        CHECK_EVENTS,
+        5000,
+        @mutable st
+    );
+    let ok2: bool8 = r2.attempted && r2.phase == |es|::WAITING && r2.status == 200u32 && r2.delivered == 2 && st.count == 2 && st.ok && r2.cipher_suite == |tls|::CIPHER_AES_256_GCM_SHA384;
+    // 3. HTTP/2 IPv6 [::1] P-256 + ChaCha20-Poly1305 /events
+    let p3: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, |tls|::CIPHER_CHACHA20_POLY1305_SHA256, 3u8);
+    let r3: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/events",
+        loopback_v6(35471),
+        |es|::PROTO_HTTP2,
+        @p3,
+        CHECK_EVENTS,
+        5000,
+        @mutable st
+    );
+    let ok3: bool8 = r3.attempted && r3.phase == |es|::WAITING && r3.status == 200u32 && r3.delivered == 2 && st.count == 2 && st.ok && r3.cipher_suite == |tls|::CIPHER_CHACHA20_POLY1305_SHA256;
+    // 4. HTTP/1.1 IPv4 P-384 2-cert
+    let p4: |channel|::SecurityPolicy = p384_policy(@a.p384_ca, a.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 4u8);
+    let r4: |es|::Result = blocks? run_single(
+        @GRANT_P384[..],
+        "https://events.fixture.test:35472/events",
+        loopback_v4(35472),
+        |es|::PROTO_HTTP11,
+        @p4,
+        CHECK_P384,
+        5000,
+        @mutable st
+    );
+    let ok4: bool8 = r4.attempted && r4.phase == |es|::WAITING && r4.status == 200u32 && r4.delivered == 1 && st.count == 1 && st.ok;
+    // 5. HTTP/2 IPv4 RSA-2048 2-cert
+    let p5: |channel|::SecurityPolicy = rsa_policy(@a.rsa_ca, a.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 5u8);
+    let r5: |es|::Result = blocks? run_single(
+        @GRANT_RSA[..],
+        "https://events.fixture.test:35473/events",
+        loopback_v4(35473),
+        |es|::PROTO_HTTP2,
+        @p5,
+        CHECK_RSA,
+        5000,
+        @mutable st
+    );
+    let ok5: bool8 = r5.attempted && r5.phase == |es|::WAITING && r5.status == 200u32 && r5.delivered == 1 && st.count == 1 && st.ok;
+    // 6. HTTP/1.1 3-step Last-Event-ID resume + retry delay + 204 CLOSED (3 sockets)
+    let ok6: bool8 = blocks? run_resume_flow(loopback_v4(35471), |es|::PROTO_HTTP11, @a.p256_ca, a.now_utc, 10u8);
+    // 7. HTTP/2 3-step Last-Event-ID resume + retry delay + 204 CLOSED (3 sockets)
+    let ok7: bool8 = blocks? run_resume_flow(loopback_v4(35471), |es|::PROTO_HTTP2, @a.p256_ca, a.now_utc, 20u8);
+    // 8. HTTP/1.1 chunked mid-line streaming
+    let p8: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 30u8);
+    let r8: |es|::Result = blocks? run_single(
+        @GRANT_CHK[..],
+        "https://events.fixture.test:35474/chunked",
+        loopback_v4(35474),
+        |es|::PROTO_HTTP11,
+        @p8,
+        CHECK_CHUNKED,
+        5000,
+        @mutable st
+    );
+    let ok8: bool8 = r8.attempted && r8.phase == |es|::WAITING && r8.delivered == 2 && st.count == 2 && st.ok;
+    // 9. HTTP/1.1 real-time listener early cancel while peer stays open
+    let p9: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 31u8);
+    let r9: |es|::Result = blocks? run_single(
+        @GRANT_CHK[..],
+        "https://events.fixture.test:35474/cancel-live",
+        loopback_v4(35474),
+        |es|::PROTO_HTTP11,
+        @p9,
+        CHECK_CANCEL,
+        5000,
+        @mutable st
+    );
+    let ok9: bool8 = r9.attempted && r9.phase == |es|::CANCELLED && r9.delivered == 1 && st.count == 1 && st.ok;
+    transition {
+        !ok1 -> 1i32,
+        !ok2 -> 2i32,
+        !ok3 -> 3i32,
+        !ok4 -> 4i32,
+        !ok5 -> 5i32,
+        !ok6 -> 6i32,
+        !ok7 -> 7i32,
+        !ok8 -> 8i32,
+        !ok9 -> 9i32,
+        _ -> 0i32
+    }
+}
+
+machine run_part2(
+    a: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable st: CaptureState;
+    // 10. HTTP/1.1 immediate 204 No Content -> CLOSED
+    let p10: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 40u8);
+    let r10: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/stop204",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p10,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok10: bool8 = r10.attempted && r10.phase == |es|::CLOSED && r10.status == 204u32 && r10.delivered == 0;
+    // 11. HTTP/2 immediate 204 No Content -> CLOSED
+    let p11: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 41u8);
+    let r11: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/stop204",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP2,
+        @p11,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok11: bool8 = r11.attempted && r11.phase == |es|::CLOSED && r11.status == 204u32 && r11.delivered == 0;
+    // 12. Pre-connect refusals (0 sockets): grant mismatch, port mismatch, non-https
+    mutable bad_sub: |es|::Subscription;
+    let ok12: bool8 = !|es|::open(
+        @mutable bad_sub,
+        "https://other.fixture.test:35471",
+        "https://events.fixture.test:35471/events",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        default_retry_policy(2u32),
+        5000
+    ) && !|es|::open(
+        @mutable bad_sub,
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/events",
+        loopback_v4(35472),
+        |es|::PROTO_HTTP11,
+        default_retry_policy(2u32),
+        5000
+    ) && !|es|::open(
+        @mutable bad_sub,
+        "http://events.fixture.test:35471",
+        "http://events.fixture.test:35471/events",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        default_retry_policy(2u32),
+        5000
+    );
+    // 13. HTTP/1.1 wrong Content-Type -> FAILED/REASON_RESPONSE
+    let p13: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 43u8);
+    let r13: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/wrong-ct",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p13,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok13: bool8 = r13.attempted && r13.phase == |es|::FAILED && r13.reason == |es|::REASON_RESPONSE;
+    // 14. HTTP/2 wrong Content-Type -> FAILED/REASON_RESPONSE
+    let p14: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 44u8);
+    let r14: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/wrong-ct",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP2,
+        @p14,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok14: bool8 = r14.attempted && r14.phase == |es|::FAILED && r14.reason == |es|::REASON_RESPONSE;
+    // 15. HTTP/1.1 duplicate Content-Type -> FAILED/REASON_RESPONSE
+    let p15: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 45u8);
+    let r15: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/dup-ct",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p15,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok15: bool8 = r15.attempted && r15.phase == |es|::FAILED && r15.reason == |es|::REASON_RESPONSE;
+    // 16. HTTP/1.1 Content-Encoding: gzip -> FAILED/REASON_RESPONSE
+    let p16: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 46u8);
+    let r16: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/gzip-ct",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p16,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok16: bool8 = r16.attempted && r16.phase == |es|::FAILED && r16.reason == |es|::REASON_RESPONSE;
+    // 17. HTTP/2 Content-Encoding: gzip -> FAILED/REASON_RESPONSE
+    let p17: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 47u8);
+    let r17: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/gzip-ct",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP2,
+        @p17,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok17: bool8 = r17.attempted && r17.phase == |es|::FAILED && r17.reason == |es|::REASON_RESPONSE;
+    // 18. HTTP/1.1 500 status -> FAILED/REASON_RESPONSE
+    let p18: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 48u8);
+    let r18: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/status500",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p18,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok18: bool8 = r18.attempted && r18.phase == |es|::FAILED && r18.reason == |es|::REASON_RESPONSE;
+    // 19. Wrong P-256 CA -> FAILED/REASON_TRANSPORT
+    let p19: |channel|::SecurityPolicy = p256_policy(@a.p256_wrong, a.now_utc, 0u16, 49u8);
+    let r19: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/events",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p19,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok19: bool8 = r19.attempted && r19.phase == |es|::FAILED && r19.reason == |es|::REASON_TRANSPORT && r19.tls_error != 0u8;
+    // 20. Wrong P-384 CA -> FAILED/REASON_TRANSPORT
+    let p20: |channel|::SecurityPolicy = p384_policy(@a.p384_wrong, a.now_utc, 0u16, 50u8);
+    let r20: |es|::Result = blocks? run_single(
+        @GRANT_P384[..],
+        "https://events.fixture.test:35472/events",
+        loopback_v4(35472),
+        |es|::PROTO_HTTP11,
+        @p20,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok20: bool8 = r20.attempted && r20.phase == |es|::FAILED && r20.reason == |es|::REASON_TRANSPORT;
+    // 21. Wrong RSA CA -> FAILED/REASON_TRANSPORT
+    let p21: |channel|::SecurityPolicy = rsa_policy(@a.rsa_wrong, a.now_utc, 0u16, 51u8);
+    let r21: |es|::Result = blocks? run_single(
+        @GRANT_RSA[..],
+        "https://events.fixture.test:35473/events",
+        loopback_v4(35473),
+        |es|::PROTO_HTTP2,
+        @p21,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok21: bool8 = r21.attempted && r21.phase == |es|::FAILED && r21.reason == |es|::REASON_TRANSPORT;
+    // 22. Expired UTC & wrong SAN hostname -> FAILED/REASON_TRANSPORT
+    let p22a: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc +| 864000i64, 0u16, 52u8);
+    let r22a: |es|::Result = blocks? run_single(
+        @GRANT_P256[..],
+        "https://events.fixture.test:35471/events",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p22a,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let p22b: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 53u8);
+    let r22b: |es|::Result = blocks? run_single(
+        "https://wrong.fixture.test:35471",
+        "https://wrong.fixture.test:35471/events",
+        loopback_v4(35471),
+        |es|::PROTO_HTTP11,
+        @p22b,
+        0u8,
+        5000,
+        @mutable st
+    );
+    let ok22: bool8 = r22a.phase == |es|::FAILED && r22a.reason == |es|::REASON_TRANSPORT && r22b.phase == |es|::FAILED && r22b.reason == |es|::REASON_TRANSPORT;
+    // 23. Timeout on silent chunked peer (/hang)
+    let p23: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 54u8);
+    let r23: |es|::Result = blocks? run_single(
+        @GRANT_CHK[..],
+        "https://events.fixture.test:35474/hang",
+        loopback_v4(35474),
+        |es|::PROTO_HTTP11,
+        @p23,
+        0u8,
+        250,
+        @mutable st
+    );
+    let ok23: bool8 = r23.attempted && r23.phase == |es|::FAILED && r23.reason == |es|::REASON_TIMEOUT;
+    transition {
+        !ok10 -> 10i32,
+        !ok11 -> 11i32,
+        !ok12 -> 12i32,
+        !ok13 -> 13i32,
+        !ok14 -> 14i32,
+        !ok15 -> 15i32,
+        !ok16 -> 16i32,
+        !ok17 -> 17i32,
+        !ok18 -> 18i32,
+        !ok19 -> 19i32,
+        !ok20 -> 20i32,
+        !ok21 -> 21i32,
+        !ok22 -> 22i32,
+        !ok23 -> 23i32,
+        _ -> 0i32
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    let parsed: ParsedArgs = parse_args();
+    let code: i32 = match parsed.ok {
+        false -> 99i32,
+        true -> {
+            let c1: i32 = blocks? run_part1(@parsed);
+            match c1 != 0i32 {
+                true -> c1,
+                false -> blocks? run_part2(@parsed)
+            }
+        }
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
