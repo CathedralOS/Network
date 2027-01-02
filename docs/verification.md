@@ -161,6 +161,17 @@ Use trusted dependencies and keep the test peers isolated.
   cases across IPv4/IPv6 DoT, HTTP/1.1 & HTTP/2 `POST`/`GET ?dns=` DoH, and
   RFC 9250 DoQ over 2-cert ECDSA P-256, ECDSA P-384, and RSA-2048 chains plus
   28/28 cleanly closed TCP/UDP sockets under `ulimit -s 3072`.
+- [Pure-Omega authoritative DNS server (UDP, TCP, DoT, DoH & DoQ)](../hosted/native_dns_server/)
+  serves one shared `clients/dns/server.omg::Zone` with zero OpenSSL, `libsoup`,
+  `libquiche`, or `libc` on either server or client (`ldd` == `not a dynamic
+  executable`). Run `make -f tests/native_dns_server/Makefile check` to verify 54
+  live cases across UDP4/6 (`A`/`AAAA`/`TXT`/case-insensitive/`NODATA`/`NXDOMAIN`/
+  `FORMERR`/`NOTIMP`/short-packet refusal), pipelined TCP, DoT TLS 1.3 (`ALPN dot`),
+  DoH HTTP/1.1 & HTTP/2 (`POST`/`GET ?dns=` + `415`/`404`/`400`/`405`), and DoQ
+  QUIC v1 (`ALPN doq`, 3 persistent streams + garbage 1-RTT resilience + non-zero QID
+  `DOQ_PROTOCOL_ERROR (0x2)` close) against both external `curl`/Python `ssl`/`aioquic`
+  and pure-Omega static `hosted/native_dns` over ECDSA P-256 IPv4/IPv6 & ECDSA P-384
+  under `ulimit -s 3072`.
 - [Pure-Omega proxy tunneling (SOCKS5, HTTP CONNECT & nested TLS 1.3-in-TLS 1.3 HTTPS CONNECT)](../hosted/native_proxy/)
   uses live `nginx` TLS 1.3 HTTP/1.1 + HTTP/2 (2-cert ECDSA P-384 origin) and 5
   independent local proxy listeners (including a 2-cert ECDSA P-256 TLS 1.3 HTTPS

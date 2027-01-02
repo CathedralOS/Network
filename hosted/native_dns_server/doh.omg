@@ -1,0 +1,187 @@
+// 100% pure-Omega RFC 8484 DNS-over-HTTPS (DoH) server over HTTPS/1.1 & HTTP/2 (`ALPN h2`):
+// Delegates TLS 1.3, HTTP/1.1 keep-alive, and HTTP/2 multiplexing directly to `hosted/native_server`.
+// Enforces:
+//   - Exact endpoint path match (default `/dns-query`), refusing other paths with 404
+//   - `POST` requires exact case-insensitive `Content-Type: application/dns-message` (else 415)
+//     and >= 12 byte DNS wire body (else 400)
+//   - `GET` requires strict canonical RFC 4648 §5 unpadded Base64URL `?dns=<wire>` via
+//     `protocols/dns/doh.omg::decode_get_target` (refusing missing/duplicate/padded/malformed with 400)
+//   - Other HTTP methods refused with 405 Method Not Allowed
+//   - Successful replies emit `200 OK` + `Content-Type: application/dns-message` + exact wire bytes.
+use {network_dns}/doh.omg as doh_wire;
+use {network_dns_client}/server.omg as dns_srv;
+use {network_native_server}/server.omg as srv;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as clock;
+
+public data DohState [copy] {
+    zone: |dns_srv|::Zone;
+    endpoint_path: [u8; 64];
+    endpoint_path_len: u64;
+    doh_post_ok: u64;
+    doh_get_ok: u64;
+    doh_refusals: u64;
+}
+
+public data DohResult [copy] {
+    server: |srv|::ServerStats;
+    doh_post_ok: u64;
+    doh_get_ok: u64;
+    doh_refusals: u64;
+}
+
+machine doh_http_handler(
+    st: @mutable DohState,
+    _info: @|srv|::RequestInfo,
+    method: @[u8],
+    target: @[u8],
+    content_type: @[u8],
+    body: @[u8],
+    resp_body: @mutable [u8]
+) -> |srv|::ResponseSpec
+    reaches none
+{
+    mutable spec: |srv|::ResponseSpec;
+    let plen: u64 = match st.endpoint_path_len > 0 && st.endpoint_path_len <= 64 {
+        true -> st.endpoint_path_len,
+        false -> 0
+    };
+    let ep: @[u8] = @st.endpoint_path[0..plen];
+    let is_post: bool8 = |slice|::bytes_equal(method, "POST");
+    let is_get: bool8 = |slice|::bytes_equal(method, "GET");
+    let post_path_ok: bool8 = plen > 0 && |slice|::bytes_equal(target, ep);
+    let get_prefix_ok: bool8 = plen > 0 && target.length > plen && |slice|::bytes_equal(@target [0..plen], ep) && target [plen] == 63u8;
+    let get_bare_path: bool8 = plen > 0 && |slice|::bytes_equal(target, ep);
+
+    match {
+        is_post && !post_path_ok -> {
+            st.doh_refusals = st.doh_refusals +| 1;
+            spec.status_code = 404u16;
+            |srv|::set_content_type(@mutable spec, "text/plain");
+            spec.body_len = 0;
+        },
+        is_post && !|doh_wire|::is_dns_message_media_type(content_type) -> {
+            st.doh_refusals = st.doh_refusals +| 1;
+            spec.status_code = 415u16;
+            |srv|::set_content_type(@mutable spec, "text/plain");
+            spec.body_len = 0;
+        },
+        is_post -> {
+            match body.length >= 12 && body.length <= 4096 {
+                true -> {
+                    let rep: |dns_srv|::ReplyResult = |dns_srv|::handle_query(@st.zone, body, resp_body);
+                    match rep.written >= 12 {
+                        true -> {
+                            st.doh_post_ok = st.doh_post_ok +| 1;
+                            spec.status_code = 200u16;
+                            |srv|::set_content_type(@mutable spec, "application/dns-message");
+                            spec.body_len = rep.written;
+                        },
+                        false -> {
+                            st.doh_refusals = st.doh_refusals +| 1;
+                            spec.status_code = 400u16;
+                            |srv|::set_content_type(@mutable spec, "text/plain");
+                            spec.body_len = 0;
+                        }
+                    };
+                },
+                false -> {
+                    st.doh_refusals = st.doh_refusals +| 1;
+                    spec.status_code = 400u16;
+                    |srv|::set_content_type(@mutable spec, "text/plain");
+                    spec.body_len = 0;
+                }
+            };
+        },
+        is_get && !get_prefix_ok && !get_bare_path -> {
+            st.doh_refusals = st.doh_refusals +| 1;
+            spec.status_code = 404u16;
+            |srv|::set_content_type(@mutable spec, "text/plain");
+            spec.body_len = 0;
+        },
+        is_get -> {
+            mutable qbuf: [u8; 4096];
+            let qlen: u64 = |doh_wire|::decode_get_target(target, ep, @mutable qbuf[..]);
+            match qlen >= 12 && qlen <= 4096 {
+                true -> {
+                    let rep: |dns_srv|::ReplyResult = |dns_srv|::handle_query(@st.zone, @qbuf[0..qlen], resp_body);
+                    match rep.written >= 12 {
+                        true -> {
+                            st.doh_get_ok = st.doh_get_ok +| 1;
+                            spec.status_code = 200u16;
+                            |srv|::set_content_type(@mutable spec, "application/dns-message");
+                            spec.body_len = rep.written;
+                        },
+                        false -> {
+                            st.doh_refusals = st.doh_refusals +| 1;
+                            spec.status_code = 400u16;
+                            |srv|::set_content_type(@mutable spec, "text/plain");
+                            spec.body_len = 0;
+                        }
+                    };
+                },
+                false -> {
+                    st.doh_refusals = st.doh_refusals +| 1;
+                    spec.status_code = 400u16;
+                    |srv|::set_content_type(@mutable spec, "text/plain");
+                    spec.body_len = 0;
+                }
+            };
+        },
+        _ -> {
+            st.doh_refusals = st.doh_refusals +| 1;
+            spec.status_code = 405u16;
+            |srv|::set_content_type(@mutable spec, "text/plain");
+            spec.body_len = 0;
+        }
+    };
+    spec
+}
+
+machine doh_ws_noop(
+    _st: @mutable DohState,
+    _target: @[u8],
+    _opcode: u8,
+    _payload: @[u8],
+    _reply_out: @mutable [u8]
+) -> |srv|::WsReply
+    reaches none
+{
+    |srv|::WsReply { close_after: true, close_code: 1008u16, .. }
+}
+
+// Serve RFC 8484 DNS-over-HTTPS (HTTP/1.1 & HTTP/2 `ALPN h2`) on `config.bind_address`.
+public machine serve_doh(
+    config: @|srv|::ServerConfig,
+    endpoint_path: @[u8],
+    zone: @|dns_srv|::Zone
+) -> DohResult
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable st: DohState;
+    st.zone = $zone;
+    let elen: u64 = match endpoint_path.length > 0 && endpoint_path.length <= 64 {
+        true -> endpoint_path.length,
+        false -> 10
+    };
+    match endpoint_path.length > 0 && endpoint_path.length <= 64 {
+        true -> {
+            _ = |slice|::copy_range::<u8>(endpoint_path, @mutable st.endpoint_path[..], 0, 0, elen);
+            st.endpoint_path_len = elen;
+        },
+        false -> {
+            _ = |slice|::copy_range::<u8>("/dns-query", @mutable st.endpoint_path[..], 0, 0, 10);
+            st.endpoint_path_len = 10;
+        }
+    };
+    let sstats: |srv|::ServerStats = blocks? |srv|::serve::<DohState>(config, @mutable st, doh_http_handler, doh_ws_noop);
+    DohResult {
+        server: sstats,
+        doh_post_ok: st.doh_post_ok,
+        doh_get_ok: st.doh_get_ok,
+        doh_refusals: st.doh_refusals
+    }
+}
