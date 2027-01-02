@@ -12,20 +12,20 @@ filesystem reads**:
   [`protocols/url`](../../protocols/url/), explicit numeric endpoint grants and
   target port match via [`clients/racing`](../../clients/racing/), HTTP method
   token syntax, extra-header framing (with RFC 9113 §8.2.2 forbidden-header
-  refusal for HTTP/2), typed trust anchor (`KEY_KIND_ED25519` or
-  `KEY_KIND_P256`), and a shared monotonic deadline.
+  refusal for HTTP/2), typed trust anchor (`KEY_KIND_ED25519`,
+  `KEY_KIND_P256`, or `KEY_KIND_RSA` 2048..4096-bit), and a shared monotonic deadline.
 - **Dialer:** [`hosted/racing`](../racing/) races approved IPv4/IPv6 candidates
   and guarantees socket closure on every return path.
 - **Pure-Omega TLS 1.3 transport (`tls13_channel.omg`):** Drives
   [`clients/tls13`](../../clients/tls13/) (`client_begin_dual_ecdh`, offering
   both X25519 + NIST P-256 `secp256r1` ECDHE in 1 RTT, Ed25519 + ECDSA P-256
-  `0x0403` 1- and 2-cert CA→intermediate→leaf chains, and all three RFC 8446
-  AEAD cipher suites) directly over `{system}` `ConnectedFlow` with strict
-  monotonic readiness polling, explicit UTC validity checks, explicit caller
-  entropy, O(1) stack buffers (`ChannelBuffers`), mandatory ALPN `"h2"`
-  enforcement for HTTP/2, and zero plaintext release before full handshake
-  authentication (`STATE_ESTABLISHED` + `cert_verified == 1` + `cv_verified == 1`
-  + `time_verified == 1`).
+  `0x0403` + RSASSA-PSS `0x0804`/`0x0805` 1- and 2-cert CA→intermediate→leaf
+  chains, and all three RFC 8446 AEAD cipher suites) directly over `{system}`
+  `ConnectedFlow` with strict monotonic readiness polling, explicit UTC validity
+  checks, explicit caller entropy, O(1) stack buffers (`ChannelBuffers`),
+  mandatory ALPN `"h2"` enforcement for HTTP/2, and zero plaintext release
+  before full handshake authentication (`STATE_ESTABLISHED` +
+  `cert_verified == 1` + `cv_verified == 1` + `time_verified == 1`).
 - **HTTP/1.1 & HTTP/2:** Drives [`clients/http/streaming.omg`](../../clients/http/streaming.omg),
   [`clients/http/server.omg`](../../clients/http/server.omg), and
   [`clients/http/http2/session.omg`](../../clients/http/http2/session.omg) for
@@ -39,7 +39,7 @@ filesystem reads**:
   preserving HPACK dynamic table state and connection flow-control windows)
   while enforcing strict origin pinning on every request.
 
-Verify live against non-root `nginx` serving a 2-cert ECDSA P-256 chain
-(including single-connection `$connection_requests` keep-alive and HTTP/2
+Verify live against non-root `nginx` serving 2-cert ECDSA P-256 and RSA-2048
+chains (including single-connection `$connection_requests` keep-alive and HTTP/2
 multi-stream reuse plus the `ldd` static-ELF `not a dynamic executable` check
 under a strict 3 MiB stack) with `make -f tests/native_https/Makefile check`.

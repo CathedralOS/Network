@@ -9,8 +9,9 @@
 - **Zero `ForeignCodeExecution` and zero `FilesystemContentRead`:** only
   explicit `{system}` UDP network and monotonic clock grants.
 - **Zero ambient secrets or clock:** callers pass explicit `TrustAnchor`
-  (Ed25519 or ECDSA P-256 CA pin), explicit `Entropy` (refused if all-zero),
-  and explicit `utc_unix_seconds` (> 0) for RFC 5280 certificate validity.
+  (Ed25519, ECDSA P-256, or RSA 2048..4096-bit CA pin), explicit `Entropy`
+  (refused if all-zero), and explicit `utc_unix_seconds` (> 0) for RFC 5280
+  certificate validity.
 - **Compile-time socket-leak prevention:** `open` and `open_0rtt` return a
   linear `DatagramHandle` that must be consumed by `close`.
 - **Bounded caller-owned state:** `SessionState` holds the QUIC session and
@@ -42,5 +43,5 @@
 
 - Static verification: `omega --check --verify hosted/native_http3/build.omg`
 - Live independent peer verification: `make -f tests/native_http3/Makefile check`
-  (static ELF verified against local `aioquic` HTTP/3 server over a 2-cert
-  ECDSA P-256 chain under `ulimit -s 3072`).
+  (static ELF verified against local `aioquic` HTTP/3 servers over 2-cert
+  ECDSA P-256 and RSA-2048 chains under `ulimit -s 3072`).

@@ -34,14 +34,29 @@ check:
 	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$$d/wrong_ca.key" 2>/dev/null; \
 	  wrong_hex=$$(openssl pkey -in "$$d/wrong_ca.key" -pubout -outform DER | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
 	  test "$${#wrong_hex}" -eq 130 && test "$$ca_hex" != "$$wrong_hex"; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$$d/rsa_ca.key" 2>/dev/null; \
+	  openssl req -x509 -new -key "$$d/rsa_ca.key" -sha256 -days 2 -subj /CN=NativeH3RsaRoot -addext 'basicConstraints=critical,CA:TRUE' -out "$$d/rsa_ca.pem" 2>/dev/null; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$$d/rsa_inter.key" 2>/dev/null; \
+	  openssl req -new -key "$$d/rsa_inter.key" -subj /CN=NativeH3RsaInter -out "$$d/rsa_inter.csr" 2>/dev/null; \
+	  openssl x509 -req -in "$$d/rsa_inter.csr" -CA "$$d/rsa_ca.pem" -CAkey "$$d/rsa_ca.key" -CAcreateserial -sha256 -days 2 -extfile "$$d/inter.cnf" -out "$$d/rsa_inter.pem" 2>/dev/null; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$$d/rsa_leaf.key" 2>/dev/null; \
+	  openssl req -new -key "$$d/rsa_leaf.key" -subj /CN=app.native.test -out "$$d/rsa_leaf.csr" 2>/dev/null; \
+	  openssl x509 -req -in "$$d/rsa_leaf.csr" -CA "$$d/rsa_inter.pem" -CAkey "$$d/rsa_inter.key" -CAcreateserial -sha256 -days 1 -extfile "$$d/san.cnf" -out "$$d/rsa_leaf.pem" 2>/dev/null; \
+	  cat "$$d/rsa_leaf.pem" "$$d/rsa_inter.pem" >"$$d/rsa_chain.pem"; \
+	  rsa_ca_hex=$$(openssl rsa -in "$$d/rsa_ca.key" -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
+	  test "$${#rsa_ca_hex}" -eq 512; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$$d/rsa_wrong.key" 2>/dev/null; \
+	  rsa_wrong_hex=$$(openssl rsa -in "$$d/rsa_wrong.key" -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
+	  test "$${#rsa_wrong_hex}" -eq 512 && test "$$rsa_ca_hex" != "$$rsa_wrong_hex"; \
 	  now_utc=$$(( $$(date -u +%s) + 10 )); \
 	  "$$py" tests/native_http3/aioquic_server.py "$$d/chain.pem" "$$d/leaf.key" "$$d/port_main" --0rtt & peers+=($$!); \
 	  "$$py" tests/native_http3/aioquic_server.py "$$d/chain.pem" "$$d/leaf.key" "$$d/port_retry" --v1-only --retry --key-update & peers+=($$!); \
-	  for pf in "$$d/port_main" "$$d/port_retry"; do \
+	  "$$py" tests/native_http3/aioquic_server.py "$$d/rsa_chain.pem" "$$d/rsa_leaf.key" "$$d/port_rsa" & peers+=($$!); \
+	  for pf in "$$d/port_main" "$$d/port_retry" "$$d/port_rsa"; do \
 	    for _ in $$(seq 1 50); do [[ -s "$$pf" ]] && break; sleep 0.1; done; \
 	    test -s "$$pf"; \
 	  done; \
-	  p_main=$$(cat "$$d/port_main"); p_retry=$$(cat "$$d/port_retry"); \
-	  code=0; (ulimit -s 3072; timeout 30 build/native_http3/pure_http3 "$$p_main" "$$p_retry" "$$ca_hex" "$$wrong_hex" "$$now_utc") </dev/null || code=$$?; \
+	  p_main=$$(cat "$$d/port_main"); p_retry=$$(cat "$$d/port_retry"); p_rsa=$$(cat "$$d/port_rsa"); \
+	  code=0; (ulimit -s 3072; timeout 30 build/native_http3/pure_http3 "$$p_main" "$$p_retry" "$$ca_hex" "$$wrong_hex" "$$now_utc" "$$p_rsa" "$$rsa_ca_hex" "$$rsa_wrong_hex") </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then echo "pure_http3 failed with code $$code" >&2; exit "$$code"; fi; \
-	  echo "pure_http3 (100% static, zero-libquiche, zero-OpenSSL, 2-cert ECDSA P-256, 6-stream persistent reuse, 0-RTT PSK, VN+Retry+KeyUpdate, full refusals) live aioquic verification passed!"
+	  echo "pure_http3 (100% static, zero-libquiche, zero-OpenSSL, 2-cert ECDSA P-256 & RSA-2048, 6-stream persistent reuse, 0-RTT PSK, VN+Retry+KeyUpdate, full refusals) live aioquic verification passed!"
