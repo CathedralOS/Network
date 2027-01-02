@@ -1,0 +1,396 @@
+// 100% pure-Omega DNS-over-TLS (RFC 7858) stub over pure-Omega TLS 1.3
+// (hosted/native_https/tls13_channel.omg + clients/tls13 + clients/dns).
+// ZERO ForeignCodeExecution, ZERO OpenSSL, ZERO libc.
+// One authenticated TLS 1.3 session is reused across CNAME follow-ups.
+use {network_dns}/rrset.omg as rr;
+use {network_dns}/stream.omg;
+use {network_dns_client}/resolver.omg;
+use {network_dns_client}/cache.omg;
+use {network_dns_client}/session.omg;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_native_https}/tls13_channel.omg as channel;
+use {system}/network/network.omg as net;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = |channel|::OK;
+public const REFUSED: u8 = |channel|::REFUSED;
+public const CONNECT_FAILED: u8 = 3;
+public const TLS_FAILED: u8 = |channel|::TLS_FAILED;
+public const IO_FAILED: u8 = |channel|::IO_FAILED;
+public const INVALID_REPLY: u8 = |channel|::INVALID;
+public const LIMIT: u8 = |channel|::LIMIT;
+public const TIMEOUT: u8 = |channel|::TIMEOUT;
+
+public data Result [copy] {
+    outcome: u8;
+    attempts: u64;
+    cached: bool8;
+    tls_error: u8;
+    cipher_suite: u16;
+    negotiated_group: u16;
+    answer: |rr|::Result;
+}
+
+data Frame {
+    used: u64;
+    bytes: [u8; 65537];
+}
+
+data DotContext {
+    lookup: |resolver|::Lookup;
+    local: |cache|::Cache;
+    frame: Frame;
+}
+
+machine hex_digit(
+    n: u8
+) -> u8
+    reaches none
+{
+    let v: u8 = n & 15u8;
+    transition v < 10u8 {
+        true -> 48u8 + v,
+        false -> 87u8 + v
+    }
+}
+
+public machine build_trust_tag(
+    anchor: @|channel|::TrustAnchor,
+    out: @mutable [u8; 67]
+)
+    reaches none
+{
+    out[0] = 47u8;
+    out[1] = 48u8 +| (anchor.kind & 7u8);
+    out[2] = 47u8;
+    encode_32(anchor, out, 0);
+
+    machine encode_32(
+        a: @|channel|::TrustAnchor,
+        dst: @mutable [u8; 67],
+        idx: u64
+    )
+        requires idx <= 32
+        terminates by 32u64 - idx
+    {
+        let b: u8 = match {
+            idx >= 32 -> 0u8,
+            a.kind == 1u8 -> a.ed25519[idx],
+            a.kind == 2u8 -> a.p256[idx + 1],
+            a.kind == 4u8 -> a.p384[idx + 1],
+            _ -> a.rsa_modulus[idx]
+        };
+        match idx < 32 {
+            true -> {
+                dst[3 + idx * 2] = hex_digit(b >> 4u8);
+                dst[4 + idx * 2] = hex_digit(b & 15u8);
+            },
+            false -> {}
+        };
+        transition idx >= 32 {
+            true -> {},
+            false -> encode_32(a, dst, idx + 1)
+        }
+    }
+}
+
+machine valid_server(
+    server: @[u8]
+) -> bool8
+    reaches none
+{
+    server.length > 0 && server.length <= 253 && scan(server, 0)
+
+    machine scan(
+        bytes: @[u8],
+        idx: u64
+    ) -> bool8
+        requires idx <= bytes.length
+        terminates by bytes.length - idx
+    {
+        transition {
+            idx >= bytes.length -> true,
+            bytes[idx] <= 32u8 || bytes[idx] >= 127u8 -> false,
+            _ -> scan(bytes, idx + 1)
+        }
+    }
+}
+
+public machine resolve(
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable storage: |session|::Session;
+    let scope: |session|::Scope = |session|::Scope { partition: 0, epoch: 0 };
+    blocks? run(@mutable storage, scope, false, grant, endpoint, server, policy, name, kind, timeout_ms)
+}
+
+public machine resolve_cached(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? run(storage, scope, true, grant, endpoint, server, policy, name, kind, timeout_ms)
+}
+
+machine run(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    share: bool8,
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable resolution: Result;
+    mutable ctx: DotContext;
+    let start: u64 = |channel|::now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let rpol: |resolver|::Policy = |resolver|::Policy {
+        peer: endpoint.grant,
+        allow_tcp: false,
+        attempts: 1,
+        timeout: 301
+    };
+    let anchor_ok: bool8 = policy.anchor.kind == 1u8 || policy.anchor.kind == 2u8 || policy.anchor.kind == 3u8 || policy.anchor.kind == 4u8;
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && start < deadline && |slice|::bytes_equal(grant, server) && valid_server(server)
+        && anchor_ok && |resolver|::begin(@mutable ctx.lookup, @mutable ctx.local, name, kind, rpol, start / 1000);
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    let route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, start, deadline);
+    let peer: |session|::Peer = |session|::Peer {
+        transport: |session|::TLS,
+        grant: endpoint.grant,
+        family: endpoint.family,
+        octets: endpoint.octets,
+        port: endpoint.port,
+        scope: endpoint.scope
+    };
+    mutable trust_tag: [u8; 67];
+    build_trust_tag(@policy.anchor, @mutable trust_tag);
+    // Session pinning binds transport, endpoint, SNI server identity, and pinned trust anchor.
+    let admitted: bool8 = valid && route.status == |race|::RUNNING && (!share || |session|::admit(storage, scope, peer, server, @trust_tag[..], start / 1000));
+    resolution.cached = share && admitted && |cache|::get(
+        @mutable storage.answers,
+        endpoint.grant,
+        @ctx.lookup.original,
+        kind,
+        start / 1000,
+        @mutable resolution.answer
+    );
+    resolution.outcome = match {
+        !admitted -> REFUSED,
+        resolution.cached -> OK,
+        _ -> blocks? dial_and_resolve(@mutable resolution, @mutable ctx, endpoint, server, policy, deadline)
+    };
+    match resolution.outcome == OK && !resolution.cached {
+        true -> {
+            resolution.answer = ctx.lookup.result;
+            let received: u64 = |channel|::now() / 1000;
+            resolution.answer.ttl = |cache|::remaining(ctx.lookup.result.ttl, start / 1000, received);
+            match share {
+                true -> |cache|::put(@mutable storage.answers, endpoint.grant, @ctx.lookup.original, kind, received, @resolution.answer),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    resolution
+}
+
+machine dial_and_resolve(
+    resolution: @mutable Result,
+    ctx: @mutable DotContext,
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let now: u64 = |channel|::now();
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, now, deadline);
+    transition route.status == |race|::RUNNING {
+        true -> blocks? connect(@mutable route, |dial|::Live::Idle { }, resolution, ctx, server, policy),
+        false -> REFUSED
+    }
+}
+
+machine connect(
+    route: @mutable |race|::Race,
+    pending: |dial|::Live,
+    resolution: @mutable Result,
+    ctx: @mutable DotContext,
+    server: @[u8],
+    policy: @|channel|::SecurityPolicy
+) -> u8
+    blocks?
+    terminates?
+{
+    let step_res: |dial|::Progress = blocks? |dial|::step(route, pending, 250);
+    let failed_outcome: u8 = match |channel|::now() >= route.deadline {
+        true -> TIMEOUT,
+        false -> CONNECT_FAILED
+    };
+    transition step_res {
+        |dial|::Progress::Failed -> failed_outcome,
+        |dial|::Progress::More { sockets } -> blocks? connect(route, sockets, resolution, ctx, server, policy),
+        |dial|::Progress::Open { flow } -> blocks? session_loop(flow, resolution, ctx, server, policy, route.deadline)
+    }
+}
+
+// Perform ONE pure-Omega TLS 1.3 handshake and reuse it across CNAME follow-ups.
+machine session_loop(
+    flow: |net|::ConnectedFlow,
+    resolution: @mutable Result,
+    ctx: @mutable DotContext,
+    server: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable buf: |channel|::ChannelBuffers;
+    let hs: |channel|::SessionResult = blocks? |channel|::handshake(@mutable buf, @flow, server, "dot", false, policy, deadline);
+    resolution.tls_error = hs.tls_error;
+    resolution.cipher_suite = hs.cipher_suite;
+    resolution.negotiated_group = hs.negotiated_group;
+    let status: u8 = match hs.status == |channel|::OK {
+        true -> {
+            let qst: u8 = blocks? ask_loop(@mutable buf, @flow, resolution, ctx, deadline);
+            match qst == OK {
+                true -> {
+                    blocks? |channel|::close(@mutable buf, @flow, deadline);
+                },
+                false -> {}
+            };
+            qst
+        },
+        false -> hs.status
+    };
+    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_flow(flow);
+    transition status == OK && !(closed in |net|::NetworkUnitOutcome::Ok) {
+        true -> IO_FAILED,
+        false -> status
+    }
+}
+
+machine ask_loop(
+    buf: @mutable |channel|::ChannelBuffers,
+    flow: @|net|::ConnectedFlow,
+    resolution: @mutable Result,
+    ctx: @mutable DotContext,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let now: u64 = |channel|::now();
+    mutable question: [u8; 275];
+    let attempt: u64 = resolution.attempts;
+    let qlen: u64 = match attempt < 9 && !ctx.lookup.tcp {
+        true -> |resolver|::prepare(@mutable ctx.lookup, @mutable question[2..], (attempt + 1) as u16, now / 1000),
+        false -> 0
+    };
+    let framed: u64 = |stream|::prefix(@mutable question[..], qlen);
+    let generation: u64 = ctx.lookup.generation;
+    let sent_ok: bool8 = framed > 0 && framed <= 275 && |resolver|::sent(@mutable ctx.lookup, generation, now / 1000, true);
+    ctx.frame.used = 0;
+    let ex_status: u8 = match {
+        now >= deadline -> TIMEOUT,
+        !sent_ok || attempt >= 9 -> INVALID_REPLY,
+        _ -> {
+            resolution.attempts = attempt + 1;
+            let sr: |channel|::SessionResult = blocks? |channel|::exchange::<DotContext, Result, receive_dot>(
+                buf,
+                flow,
+                @question[0..framed],
+                deadline,
+                ctx,
+                resolution
+            );
+            resolution.tls_error = sr.tls_error;
+            sr.status
+        }
+    };
+    let recv_ok: bool8 = ex_status == |channel|::OK && ctx.frame.used >= 14 && ctx.frame.used <= 65537 && |resolver|::receive(
+        @mutable ctx.lookup,
+        @mutable ctx.local,
+        generation,
+        ctx.lookup.policy.peer,
+        false,
+        |channel|::now() / 1000,
+        @ctx.frame.bytes[2..ctx.frame.used]
+    );
+    let follow: bool8 = recv_ok && (ctx.lookup.phase in |resolver|::Phase::Ready) && resolution.attempts < 9;
+    transition {
+        ex_status != |channel|::OK -> ex_status,
+        !recv_ok -> INVALID_REPLY,
+        ctx.lookup.phase in |resolver|::Phase::Complete -> OK,
+        follow -> blocks? ask_loop(buf, flow, resolution, ctx, deadline),
+        _ -> INVALID_REPLY
+    }
+}
+
+machine receive_dot(
+    ctx: @mutable DotContext,
+    resolution: @mutable Result,
+    cipher_suite: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    resolution.cipher_suite = cipher_suite;
+    let used: u64 = ctx.frame.used;
+    let fits: bool8 = used <= 65537 && bytes.length <= 65537 - used;
+    let copied: bool8 = match bytes.length == 0 {
+        true -> true,
+        false -> fits && |slice|::copy_bytes_range(bytes, @mutable ctx.frame.bytes[..], 0, used, bytes.length)
+    };
+    let total: u64 = match copied {
+        true -> used +| bytes.length,
+        false -> used
+    };
+    ctx.frame.used = total;
+    let parsed: |stream|::Frame = match total <= 65537 {
+        true -> |stream|::decode(@ctx.frame.bytes[0..total], eof),
+        false -> |stream|::Frame { status: |stream|::INVALID, .. }
+    };
+    let st: u8 = match {
+        |channel|::now() >= deadline -> TIMEOUT,
+        !copied -> LIMIT,
+        parsed.status == |stream|::SHORT -> |channel|::MORE,
+        parsed.status == |stream|::OK && parsed.consumed == total -> |channel|::OK,
+        _ -> INVALID_REPLY
+    };
+    |channel|::Step { status: st, write: 0 }
+}

@@ -1,0 +1,348 @@
+// 100% pure-Omega DNS-over-HTTPS (RFC 8484) stub over hosted/native_https
+// (HTTP/1.1 & HTTP/2 ALPN h2 over pure-Omega TLS 1.3).
+// ZERO ForeignCodeExecution, ZERO OpenSSL, ZERO libsoup/GLib, ZERO libc.
+// Supports both POST (`application/dns-message`) and GET (`?dns=<base64url>`),
+// reusing a single persistent HTTPS connection across CNAME follow-ups.
+use {network_dns}/rrset.omg as rr;
+use {network_dns}/doh.omg as wire;
+use {network_dns_client}/resolver.omg;
+use {network_dns_client}/cache.omg;
+use {network_dns_client}/session.omg;
+use {network_url}/target.omg as url;
+use {network_racing}/race.omg;
+use {network_native_https}/client.omg as https;
+use {network_native_https}/tls13_channel.omg as channel;
+use dot.omg as dot_helper;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 1;
+public const REFUSED: u8 = 2;
+public const TRANSPORT: u8 = 3;
+public const HTTP_STATUS: u8 = 4;
+public const MEDIA: u8 = 5;
+public const INVALID_REPLY: u8 = 6;
+public const TIMEOUT: u8 = 7;
+public const TLS_FAILED: u8 = 8;
+
+public const METHOD_POST: u8 = 1;
+public const METHOD_GET: u8 = 2;
+
+public const PROTO_HTTP11: u8 = |https|::PROTO_HTTP11;
+public const PROTO_HTTP2: u8 = |https|::PROTO_HTTP2;
+
+public data Result [copy] {
+    outcome: u8;
+    protocol: u8;
+    http_status: u64;
+    tls_error: u8;
+    cipher_suite: u16;
+    attempts: u64;
+    cached: bool8;
+    answer: |rr|::Result;
+}
+
+data DohContext {
+    lookup: |resolver|::Lookup;
+    local: |cache|::Cache;
+    session: |https|::SessionState;
+    body: [u8; 65535];
+}
+
+const POST_HEADERS: [u8; 72] = "Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n";
+const GET_HEADERS: [u8; 33] = "Accept: application/dns-message\r\n";
+
+public machine resolve(
+    protocol: u8,
+    method: u8,
+    grant: @[u8],
+    address: @[u8],
+    endpoint: |race|::Candidate,
+    policy: @|https|::SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable storage: |session|::Session;
+    let scope: |session|::Scope = |session|::Scope { partition: 0, epoch: 0 };
+    blocks? run(@mutable storage, scope, false, protocol, method, grant, address, endpoint, policy, name, kind, timeout_ms)
+}
+
+public machine resolve_cached(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    protocol: u8,
+    method: u8,
+    grant: @[u8],
+    address: @[u8],
+    endpoint: |race|::Candidate,
+    policy: @|https|::SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? run(storage, scope, true, protocol, method, grant, address, endpoint, policy, name, kind, timeout_ms)
+}
+
+machine run(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    share: bool8,
+    protocol: u8,
+    method: u8,
+    grant: @[u8],
+    address: @[u8],
+    endpoint: |race|::Candidate,
+    policy: @|https|::SecurityPolicy,
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable resolution: Result;
+    resolution.protocol = protocol;
+    mutable ctx: DohContext;
+    let start: u64 = |channel|::now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let target: |url|::Target = |url|::prepare(address);
+    let origin_len: u64 = target.origin_length;
+    let host_len: u64 = target.host_length;
+    let path_len: u64 = target.path_length;
+    let rpol: |resolver|::Policy = |resolver|::Policy {
+        peer: endpoint.grant,
+        allow_tcp: false,
+        attempts: 1,
+        timeout: 301
+    };
+    let valid_proto: bool8 = protocol == PROTO_HTTP11 || protocol == PROTO_HTTP2;
+    let valid_method: bool8 = method == METHOD_POST || method == METHOD_GET;
+    let valid_target: bool8 = target.status == |url|::OK && target.tls && target.host_kind == |url|::DOMAIN && origin_len > 0 && origin_len <= 267
+        && |slice|::bytes_equal(@target.origin[..origin_len], grant) && host_len > 0 && host_len <= 253 && path_len > 0 && path_len <= 512 && endpoint.port == target.port;
+    let valid: bool8 = valid_proto && valid_method && valid_target && timeout_ms > 0 && timeout_ms <= 300000 && start < deadline && |resolver|::begin(
+        @mutable ctx.lookup,
+        @mutable ctx.local,
+        name,
+        kind,
+        rpol,
+        start / 1000
+    );
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    let route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, start, deadline);
+    let peer: |session|::Peer = |session|::Peer {
+        transport: |session|::HTTPS,
+        grant: endpoint.grant,
+        family: endpoint.family,
+        octets: endpoint.octets,
+        port: endpoint.port,
+        scope: endpoint.scope
+    };
+    mutable trust_tag: [u8; 67];
+    |dot_helper|::build_trust_tag(@policy.anchor, @mutable trust_tag);
+    let admitted: bool8 = valid && route.status == |race|::RUNNING && (!share || |session|::admit(
+        storage,
+        scope,
+        peer,
+        @target.origin[..origin_len],
+        @trust_tag[..],
+        start / 1000
+    ));
+    resolution.cached = share && admitted && |cache|::get(
+        @mutable storage.answers,
+        endpoint.grant,
+        @ctx.lookup.original,
+        kind,
+        start / 1000,
+        @mutable resolution.answer
+    );
+    resolution.outcome = match {
+        !admitted -> REFUSED,
+        resolution.cached -> OK,
+        _ -> blocks? exchange_persistent(@mutable resolution, @mutable ctx, protocol, method, grant, @target, endpoint, policy, timeout_ms, deadline)
+    };
+    match resolution.outcome == OK && !resolution.cached {
+        true -> {
+            resolution.answer = ctx.lookup.result;
+            let received: u64 = |channel|::now() / 1000;
+            resolution.answer.ttl = |cache|::remaining(ctx.lookup.result.ttl, start / 1000, received);
+            match share {
+                true -> |cache|::put(@mutable storage.answers, endpoint.grant, @ctx.lookup.original, kind, received, @resolution.answer),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    resolution
+}
+
+machine build_get_url(
+    target: @|url|::Target,
+    dns_wire: @[u8],
+    out: @mutable [u8]
+) -> u64
+    reaches none
+    ensures result <= out.length
+{
+    let olen: u64 = target.origin_length;
+    let plen: u64 = target.path_length;
+    let out_len: u64 = out.length;
+    let ok_base: bool8 = olen > 0 && olen <= 267 && plen > 0 && plen <= 512 && olen < out_len;
+    let copied_origin: bool8 = ok_base && |slice|::copy_bytes_range(@target.origin[0..olen], out, 0, 0, olen);
+    let path_written: u64 = match copied_origin && olen <= out_len {
+        true -> |wire|::encode_get_path(@target.path[0..plen], dns_wire, @mutable out[olen..out_len]),
+        false -> 0
+    };
+    transition copied_origin && path_written > 0 && olen <= out_len && path_written <= out_len - olen {
+        true -> olen + path_written,
+        false -> 0
+    }
+}
+
+machine build_post_url(
+    target: @|url|::Target,
+    out: @mutable [u8]
+) -> u64
+    reaches none
+    ensures result <= out.length
+{
+    let olen: u64 = target.origin_length;
+    let plen: u64 = target.path_length;
+    let ok_base: bool8 = olen > 0 && olen <= 267 && plen > 0 && plen <= 512 && olen + plen <= out.length;
+    let copied: bool8 = ok_base && |slice|::copy_bytes_range(@target.origin[0..olen], out, 0, 0, olen) && |slice|::copy_bytes_range(
+        @target.path[0..plen],
+        out,
+        0,
+        olen,
+        plen
+    );
+    transition copied {
+        true -> olen + plen,
+        false -> 0
+    }
+}
+
+machine exchange_persistent(
+    resolution: @mutable Result,
+    ctx: @mutable DohContext,
+    protocol: u8,
+    method: u8,
+    grant: @[u8],
+    target: @|url|::Target,
+    endpoint: |race|::Candidate,
+    policy: @|https|::SecurityPolicy,
+    timeout_ms: u32,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let budget: |https|::Window = |https|::Window { preferred: endpoint.family, delay_ms: 50, deadline: deadline };
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    let opened: |https|::Opened = blocks? |https|::open(@mutable ctx.session, protocol, grant, @entries[..], policy, budget);
+    resolution.tls_error = opened.response.tls_error;
+    resolution.cipher_suite = opened.response.cipher_suite;
+    let open_rc: u8 = map_https_outcome(opened.response.outcome);
+    let outcome: u8 = match opened.response.outcome == |https|::OK {
+        true -> blocks? ask_loop(@opened.handle, resolution, ctx, method, target, budget),
+        false -> open_rc
+    };
+    blocks? |https|::close(opened.handle, @mutable ctx.session, budget);
+    outcome
+}
+
+machine map_https_outcome(
+    code: u8
+) -> u8
+    reaches none
+{
+    transition {
+        code == |https|::OK -> OK,
+        code == |https|::REFUSED -> REFUSED,
+        code == |https|::TLS_FAILED -> TLS_FAILED,
+        code == |https|::TIMEOUT -> TIMEOUT,
+        _ -> TRANSPORT
+    }
+}
+
+machine ask_loop(
+    handle: @|https|::ConnectionHandle,
+    resolution: @mutable Result,
+    ctx: @mutable DohContext,
+    method: u8,
+    target: @|url|::Target,
+    budget: |https|::Window
+) -> u8
+    blocks?
+    terminates?
+{
+    let now: u64 = |channel|::now();
+    mutable question: [u8; 512];
+    let attempt: u64 = resolution.attempts;
+    let qlen: u64 = match attempt < 9 && !ctx.lookup.tcp {
+        true -> |resolver|::prepare(@mutable ctx.lookup, @mutable question[..], 0, now / 1000),
+        false -> 0
+    };
+    let generation: u64 = ctx.lookup.generation;
+    let sent_ok: bool8 = qlen >= 12 && qlen <= 512 && |resolver|::sent(@mutable ctx.lookup, generation, now / 1000, true);
+    mutable req_url: [u8; 2048];
+    let url_len: u64 = match {
+        !sent_ok -> 0,
+        method == METHOD_GET -> build_get_url(target, @question[0..qlen], @mutable req_url[..]),
+        _ -> build_post_url(target, @mutable req_url[..])
+    };
+    let resp: |https|::Response = match {
+        now >= budget.deadline -> |https|::Response { outcome: |https|::TIMEOUT, .. },
+        !sent_ok || attempt >= 9 || url_len == 0 -> |https|::Response { outcome: |https|::REFUSED, .. },
+        method == METHOD_GET -> {
+            resolution.attempts = attempt + 1;
+            blocks? |https|::send(handle, @mutable ctx.session, "GET", @req_url[0..url_len], @GET_HEADERS[..], "", budget, @mutable ctx.body[..])
+        },
+        _ -> {
+            resolution.attempts = attempt + 1;
+            blocks? |https|::send(
+                handle,
+                @mutable ctx.session,
+                "POST",
+                @req_url[0..url_len],
+                @POST_HEADERS[..],
+                @question[0..qlen],
+                budget,
+                @mutable ctx.body[..]
+            )
+        }
+    };
+    resolution.http_status = resp.status;
+    resolution.tls_error = resp.tls_error;
+    resolution.cipher_suite = resp.cipher_suite;
+    let ct_ok: bool8 = !resp.duplicate_content_type && resp.content_type_length <= 128 && |wire|::is_dns_message_media_type(@resp.content_type[0..resp.content_type_length]);
+    let step_err: u8 = match {
+        resp.outcome != |https|::OK -> map_https_outcome(resp.outcome),
+        resp.status != 200 -> HTTP_STATUS,
+        !ct_ok -> MEDIA,
+        resp.length < 12 || resp.length > 65535 -> INVALID_REPLY,
+        _ -> OK
+    };
+    let recv_ok: bool8 = step_err == OK && resp.length <= 65535 && |resolver|::receive(
+        @mutable ctx.lookup,
+        @mutable ctx.local,
+        generation,
+        ctx.lookup.policy.peer,
+        false,
+        |channel|::now() / 1000,
+        @ctx.body[0..resp.length]
+    );
+    let follow: bool8 = recv_ok && (ctx.lookup.phase in |resolver|::Phase::Ready) && resolution.attempts < 9;
+    transition {
+        step_err != OK -> step_err,
+        !recv_ok -> INVALID_REPLY,
+        ctx.lookup.phase in |resolver|::Phase::Complete -> OK,
+        follow -> blocks? ask_loop(handle, resolution, ctx, method, target, budget),
+        _ -> INVALID_REPLY
+    }
+}

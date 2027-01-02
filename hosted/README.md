@@ -45,6 +45,15 @@ Choose the narrowest entry that fits the application.
   and `{system}` `NetworkServe`, verified as a 100% static ELF against `curl`,
   `openssl s_client`, Python `wsproto`, and pure-Omega `native_https`/`native_wss`
   clients in [tests/native_server](../tests/native_server/)).
+- **Pure-Omega static encrypted DNS — DoT, DoH & DoQ (zero OpenSSL, zero `libsoup`, zero `libquiche`, zero `libc`):**
+  Use [native DNS](native_dns/) (RFC 7858 DoT over
+  [tls13_channel.omg](native_https/tls13_channel.omg), RFC 8484 DoH `POST` and
+  `GET ?dns=<base64url>` over [native HTTPS](native_https/) HTTP/1.1 & HTTP/2,
+  and RFC 9250 DoQ over [clients/quic_native](../clients/quic_native/) with zero
+  `ForeignCodeExecution` and zero `FilesystemContentRead`, verified as a 100%
+  static ELF against live `dnsmasq`, `nginx`, OpenSSL 3, and `aioquic` over
+  2-cert ECDSA P-256, ECDSA P-384, and RSA-2048 chains in
+  [tests/native_dns](../tests/native_dns/)).
 - **First-party libsoup-free HTTPS (OpenSSL 3 TLS):** Use [unified HTTPS](unified/)
   (full-method streaming HTTP/1.1 + HTTP/2 directly over [tls_flow](tls_flow/)
   with zero `libsoup-3.0`/`libglib-2.0` linkage, verified in
@@ -61,8 +70,9 @@ Choose the narrowest entry that fits the application.
 | Pure-Omega WebSocket over TLS 1.3 with zero `libsoup` and zero OpenSSL | [Native WSS](native_wss/) over [tls13_channel](native_https/tls13_channel.omg), [clients/websocket](../clients/websocket/), and [protocols/websocket](../protocols/websocket/) |
 | Pure-Omega EventSource (HTTP/1.1 & HTTP/2 SSE) over TLS 1.3 with zero `libsoup` and zero OpenSSL | [Native EventSource](native_eventsource/) over [tls13_channel](native_https/tls13_channel.omg), [clients/eventsource](../clients/eventsource/), and [protocols/sse](../protocols/sse/) |
 | Pure-Omega TLS 1.3 server (HTTPS/1.1 + HTTP/2 + gRPC + SSE + WSS) with zero OpenSSL | [Native server](native_server/) over [clients/tls13](../clients/tls13/), [clients/http](../clients/http/), [clients/http/http2](../clients/http/http2/), and [protocols/websocket](../protocols/websocket/) |
+| Pure-Omega encrypted DNS (DoT, DoH, DoQ) with zero OpenSSL/`libsoup`/`libquiche` | [Native DNS](native_dns/) over [tls13_channel](native_https/tls13_channel.omg), [native HTTPS](native_https/), and [clients/quic_native](../clients/quic_native/) |
 | Full-method streaming HTTPS without `libsoup` (OpenSSL 3 TLS) | [Unified HTTPS](unified/) over [TLS flow](tls_flow/) and [racing](racing/) |
-| Resolve through a trusted peer | [DNS over TLS](dot/), [HTTPS](doh/) or [QUIC](doq/) |
+| Resolve through a trusted peer (OpenSSL/`libsoup`/`libquiche` fallbacks) | [DNS over TLS](dot/), [HTTPS](doh/) or [QUIC](doq/) |
 | Verify names locally | [DNSSEC](dnssec/), [validated HTTPS](validated_https/) and [validated navigation](validated_navigation/) |
 | Restrict the destination or TLS policy | [TLS guard](tls_guard/), [routed HTTPS](routed_https/) or [routed browser](routed_browser/) |
 | Apply host-assisted web policy | [IDNA](idna/), [PSL](psl/), [HSTS](hsts/) and [CORS](cors/) |

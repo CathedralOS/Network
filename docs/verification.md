@@ -154,6 +154,13 @@ Use trusted dependencies and keep the test peers isolated.
 - [DNS over TLS](../hosted/dot/) exercises IPv4 and IPv6 with Unbound
   and OpenSSL. Use `make -f tests/dot/Makefile trace` with strace for
   the TCP closure counts and absence of datagram sockets.
+- [Pure-Omega encrypted DNS (DoT, DoH & DoQ)](../hosted/native_dns/) uses
+  `dnsmasq`, `nginx`, OpenSSL 3, and `aioquic` with zero OpenSSL, `libsoup`,
+  `libquiche`, or `libc` linked into the client (`ldd` == `not a dynamic
+  executable`). Run `make -f tests/native_dns/Makefile trace` to verify 33 live
+  cases across IPv4/IPv6 DoT, HTTP/1.1 & HTTP/2 `POST`/`GET ?dns=` DoH, and
+  RFC 9250 DoQ over 2-cert ECDSA P-256, ECDSA P-384, and RSA-2048 chains plus
+  28/28 cleanly closed TCP/UDP sockets under `ulimit -s 3072`.
 - [Routed HTTPS](../hosted/routed_https/) requires the Linux poll and
   clock compiler fixes. Stock Omega b74e4359 passed with Unbound, nginx,
   OpenSSL and IPv6 loopback.

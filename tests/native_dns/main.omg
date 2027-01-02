@@ -1,0 +1,695 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {network_dns}/rrset.omg as rr;
+use {network_dns}/wire.omg as dns_wire;
+use {network_dns_client}/session.omg as dns_sess;
+use {network_racing}/race.omg;
+use {network_tls13}/handshake.omg as tls;
+use {network_quic_native}/session.omg as qsess;
+use {network_native_https}/tls13_channel.omg as channel;
+use {network_native_dns}/dot.omg;
+use {network_native_dns}/doh.omg;
+use {network_native_dns}/doq.omg;
+
+const SERVER: [u8; 17] = "resolver.dns.test";
+const ORIGIN_P256: [u8; 31] = "https://resolver.dns.test:28443";
+const URL_P256: [u8; 41] = "https://resolver.dns.test:28443/dns-query";
+const URL_MEDIA: [u8; 43] = "https://resolver.dns.test:28443/wrong-media";
+const URL_404: [u8; 41] = "https://resolver.dns.test:28443/not-found";
+const ORIGIN_P384: [u8; 31] = "https://resolver.dns.test:28444";
+const URL_P384: [u8; 41] = "https://resolver.dns.test:28444/dns-query";
+
+data ParsedArgs {
+    ok: bool8;
+    p256_ca: [u8; 65];
+    p256_wrong: [u8; 65];
+    p384_ca: [u8; 97];
+    p384_wrong: [u8; 97];
+    rsa_ca: [u8; 512];
+    rsa_wrong: [u8; 512];
+    now_utc: i64;
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> (ch - 97u8) + 10u8,
+        ch >= 65u8 && ch <= 70u8 -> (ch - 65u8) + 10u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8],
+    byte_count: u64,
+    idx: u64
+) -> bool8
+    reaches none
+    requires byte_count <= 512 && byte_count <= dst.length && idx <= byte_count
+    terminates by byte_count - idx
+{
+    let ok_len: bool8 = src.length == byte_count * 2;
+    let pos: u64 = idx * 2;
+    let in_range: bool8 = ok_len && idx < byte_count && pos + 1 < src.length;
+    let hi: u8 = match in_range {
+        true -> hex_nibble(src[pos]),
+        false -> 255u8
+    };
+    let lo: u8 = match in_range {
+        true -> hex_nibble(src[pos + 1]),
+        false -> 255u8
+    };
+    let valid_byte: bool8 = in_range && hi <= 15u8 && lo <= 15u8;
+    match valid_byte {
+        true -> {
+            dst[idx] = (hi * 16u8) | lo;
+        },
+        false -> {}
+    };
+    transition {
+        !ok_len -> false,
+        idx >= byte_count -> true,
+        !valid_byte -> false,
+        _ -> decode_hex(src, dst, byte_count, idx + 1)
+    }
+}
+
+machine parse_i64(
+    src: @[u8],
+    idx: u64,
+    acc: i64
+) -> i64
+    reaches none
+    requires idx <= src.length
+    terminates by src.length - idx
+{
+    transition {
+        src.length == 0 || src.length > 18 -> 0i64,
+        idx >= src.length -> acc,
+        src[idx] < 48u8 || src[idx] > 57u8 -> 0i64,
+        _ -> parse_i64(src, idx + 1, acc *| 10i64 +| ((src[idx] - 48u8) as i64))
+    }
+}
+
+machine read_hex_arg(
+    arg_index: u64,
+    dst: @mutable [u8],
+    expected_bytes: u64
+) -> bool8
+    requires expected_bytes <= dst.length && expected_bytes <= 512
+{
+    mutable buf: [u8; 1040];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let ok: bool8 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length == expected_bytes * 2 {
+                true -> decode_hex(@buf[0..length], dst, expected_bytes, 0),
+                false -> false
+            },
+        _ -> false
+    };
+    ok
+}
+
+machine read_i64_arg(
+    arg_index: u64
+) -> i64 {
+    mutable buf: [u8; 32];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let val: i64 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length <= 18 {
+                true -> parse_i64(@buf[0..length], 0, 0i64),
+                false -> 0i64
+            },
+        _ -> 0i64
+    };
+    val
+}
+
+machine parse_all_args(
+    out: @mutable ParsedArgs
+) -> bool8 {
+    let ok1: bool8 = read_hex_arg(1, @mutable out.p256_ca[..], 65);
+    let ok2: bool8 = read_hex_arg(2, @mutable out.p256_wrong[..], 65);
+    out.now_utc = read_i64_arg(3);
+    let ok4: bool8 = read_hex_arg(4, @mutable out.p384_ca[..], 97);
+    let ok5: bool8 = read_hex_arg(5, @mutable out.p384_wrong[..], 97);
+    let ok6: bool8 = read_hex_arg(6, @mutable out.rsa_ca[..], 256);
+    let ok7: bool8 = read_hex_arg(7, @mutable out.rsa_wrong[..], 256);
+    out.ok = ok1 && ok2 && out.now_utc > 1700000000i64 && ok4 && ok5 && ok6 && ok7;
+    out.ok
+}
+
+machine fill_32(
+    arr: @mutable [u8; 32],
+    base: u8,
+    idx: u64
+)
+    reaches none
+    requires idx <= 32
+    terminates by 32u64 - idx
+{
+    match idx < 32 {
+        true -> {
+            arr[idx] = base +% ((idx as u8) *% 19u8) +% 7u8;
+        },
+        false -> {}
+    };
+    transition idx >= 32 {
+        true -> {},
+        false -> fill_32(arr, base, idx + 1)
+    }
+}
+
+machine fill_8(
+    arr: @mutable [u8; 8],
+    base: u8,
+    idx: u64
+)
+    reaches none
+    requires idx <= 8
+    terminates by 8u64 - idx
+{
+    match idx < 8 {
+        true -> {
+            arr[idx] = base +% ((idx as u8) *% 13u8) +% 3u8;
+        },
+        false -> {}
+    };
+    transition idx >= 8 {
+        true -> {},
+        false -> fill_8(arr, base, idx + 1)
+    }
+}
+
+machine make_tls_entropy(
+    seed: u8
+) -> |channel|::Entropy
+    reaches none
+{
+    mutable ent: |channel|::Entropy;
+    fill_32(@mutable ent.client_random, seed, 0);
+    fill_32(@mutable ent.x25519_scalar, seed +| 41u8, 0);
+    fill_32(@mutable ent.p256_scalar, seed +| 83u8, 0);
+    ent.x25519_scalar[0] = (ent.x25519_scalar[0] & 0xf8u8) | 0x08u8;
+    ent.x25519_scalar[31] = (ent.x25519_scalar[31] & 0x7fu8) | 0x40u8;
+    ent.p256_scalar[0] = 0x15u8;
+    ent.p256_scalar[31] = ent.p256_scalar[31] | 0x01u8;
+    ent
+}
+
+machine make_tls_p256(
+    ca: @[u8; 65],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |channel|::SecurityPolicy;
+    pol.anchor.kind = 2u8;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable pol.anchor.p256[..], 0, 0, 65);
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc;
+    pol.preferred_cipher = cipher;
+    pol.entropy = make_tls_entropy(seed);
+    pol
+}
+
+machine make_tls_p384(
+    ca: @[u8; 97],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |channel|::SecurityPolicy;
+    pol.anchor.kind = 4u8;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable pol.anchor.p384[..], 0, 0, 97);
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc;
+    pol.preferred_cipher = cipher;
+    pol.entropy = make_tls_entropy(seed);
+    pol
+}
+
+machine make_tls_rsa(
+    ca: @[u8; 512],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |channel|::SecurityPolicy;
+    pol.anchor.kind = 3u8;
+    _ = |slice|::copy_bytes_range(@ca[0..256], @mutable pol.anchor.rsa_modulus[..], 0, 0, 256);
+    pol.anchor.rsa_modulus_len = 256;
+    pol.anchor.rsa_exponent = 65537;
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc;
+    pol.preferred_cipher = cipher;
+    pol.entropy = make_tls_entropy(seed);
+    pol
+}
+
+machine make_doq_p256(
+    ca: @[u8; 65],
+    utc: i64,
+    seed: u8
+) -> |doq|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |doq|::SecurityPolicy;
+    pol.trust.key_kind = |doq|::KEY_KIND_P256;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable pol.trust.p256_key[..], 0, 0, 65);
+    fill_8(@mutable pol.entropy.local_cid, seed, 0);
+    fill_8(@mutable pol.entropy.initial_dcid, seed +| 23u8, 0);
+    fill_32(@mutable pol.entropy.client_random, seed +| 51u8, 0);
+    fill_32(@mutable pol.entropy.ephemeral_private, seed +| 77u8, 0);
+    pol.entropy.ephemeral_private[0] = (pol.entropy.ephemeral_private[0] & 0xf8u8) | 0x08u8;
+    pol.entropy.ephemeral_private[31] = (pol.entropy.ephemeral_private[31] & 0x7fu8) | 0x40u8;
+    pol.utc_unix_seconds = utc;
+    pol.quic_version = |doq|::QUIC_V1;
+    pol
+}
+
+machine make_doq_p384(
+    ca: @[u8; 97],
+    utc: i64,
+    seed: u8
+) -> |doq|::SecurityPolicy
+    reaches none
+{
+    mutable pol: |doq|::SecurityPolicy;
+    pol.trust.key_kind = |doq|::KEY_KIND_P384;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable pol.trust.p384_key[..], 0, 0, 97);
+    fill_8(@mutable pol.entropy.local_cid, seed, 0);
+    fill_8(@mutable pol.entropy.initial_dcid, seed +| 29u8, 0);
+    fill_32(@mutable pol.entropy.client_random, seed +| 59u8, 0);
+    fill_32(@mutable pol.entropy.ephemeral_private, seed +| 89u8, 0);
+    pol.entropy.ephemeral_private[0] = (pol.entropy.ephemeral_private[0] & 0xf8u8) | 0x08u8;
+    pol.entropy.ephemeral_private[31] = (pol.entropy.ephemeral_private[31] & 0x7fu8) | 0x40u8;
+    pol.utc_unix_seconds = utc;
+    pol.quic_version = |doq|::QUIC_V1;
+    pol
+}
+
+machine peer(
+    port: u16,
+    ipv6: bool8,
+    grant_id: u64
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.grant = grant_id;
+    c.port = port;
+    match ipv6 {
+        true -> {
+            c.family = 6;
+            c.octets[15] = 1;
+        },
+        false -> {
+            c.family = 4;
+            c.octets[0] = 127;
+            c.octets[3] = 1;
+        }
+    };
+    c
+}
+
+machine is_app_v4(
+    ans: @|rr|::Result
+) -> bool8
+    reaches none
+{
+    ans.status == |dns_wire|::OK && ans.count == 1 && ans.addresses[0].length == 4 && ans.addresses[0].bytes[0] == 192u8 && ans.addresses[0].bytes[1] == 0u8
+        && ans.addresses[0].bytes[2] == 2u8 && ans.addresses[0].bytes[3] == 42u8
+}
+
+machine is_app_v6(
+    ans: @|rr|::Result
+) -> bool8
+    reaches none
+{
+    ans.status == |dns_wire|::OK && ans.count == 1 && ans.addresses[0].length == 16 && ans.addresses[0].bytes[0] == 0x20u8 && ans.addresses[0].bytes[1] == 0x01u8
+        && ans.addresses[0].bytes[2] == 0x0du8 && ans.addresses[0].bytes[3] == 0xb8u8 && ans.addresses[0].bytes[15] == 0x42u8
+}
+
+machine test_dot(
+    pa: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    let exp_utc: i64 = pa.now_utc +| (86400i64 *| 30i64);
+    let pol_p256: |channel|::SecurityPolicy = make_tls_p256(@pa.p256_ca, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 1u8);
+    let pol_p256_cc: |channel|::SecurityPolicy = make_tls_p256(@pa.p256_ca, pa.now_utc, |tls|::CIPHER_CHACHA20_POLY1305_SHA256, 2u8);
+    let pol_p256_bad: |channel|::SecurityPolicy = make_tls_p256(@pa.p256_wrong, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 3u8);
+    let pol_p256_exp: |channel|::SecurityPolicy = make_tls_p256(@pa.p256_ca, exp_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 4u8);
+    let pol_p384: |channel|::SecurityPolicy = make_tls_p384(@pa.p384_ca, pa.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 5u8);
+    let pol_rsa: |channel|::SecurityPolicy = make_tls_rsa(@pa.rsa_ca, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 6u8);
+
+    mutable cache_sess: |dns_sess|::Session;
+    let scope: |dns_sess|::Scope = |dns_sess|::Scope { partition: 1, epoch: 1 };
+
+    let r_a: |dot|::Result = blocks? |dot|::resolve_cached(
+        @mutable cache_sess,
+        scope,
+        @SERVER[..],
+        peer(28853, false, 11),
+        @SERVER[..],
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_a_hit: |dot|::Result = blocks? |dot|::resolve_cached(
+        @mutable cache_sess,
+        scope,
+        @SERVER[..],
+        peer(28853, false, 11),
+        @SERVER[..],
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_aaaa_v6: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28853, true, 12), @SERVER[..], @pol_p256_cc, "app.dns.test", 28, 5000);
+    let r_cname: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28853, false, 13), @SERVER[..], @pol_p256, "alias.dns.test", 1, 5000);
+    let r_nx: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28853, false, 14), @SERVER[..], @pol_p256, "missing.dns.test", 1, 5000);
+    let r_nodata: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28853, false, 15), @SERVER[..], @pol_p256, "onlyv4.dns.test", 28, 5000);
+    let r_p384: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28854, false, 16), @SERVER[..], @pol_p384, "app.dns.test", 1, 5000);
+    let r_rsa: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28855, false, 17), @SERVER[..], @pol_rsa, "app.dns.test", 1, 5000);
+
+    let r_grant: |dot|::Result = blocks? |dot|::resolve("other.dns.test", peer(28853, false, 18), @SERVER[..], @pol_p256, "app.dns.test", 1, 5000);
+    let r_san: |dot|::Result = blocks? |dot|::resolve("wrong.dns.test", peer(28853, false, 19), "wrong.dns.test", @pol_p256, "app.dns.test", 1, 5000);
+    let r_badca: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28853, false, 20), @SERVER[..], @pol_p256_bad, "app.dns.test", 1, 5000);
+    let r_exp: |dot|::Result = blocks? |dot|::resolve(@SERVER[..], peer(28853, false, 21), @SERVER[..], @pol_p256_exp, "app.dns.test", 1, 5000);
+
+    let ok_a: bool8 = is_app_v4(@r_a.answer);
+    let ok_hit: bool8 = is_app_v4(@r_a_hit.answer);
+    let ok_v6: bool8 = is_app_v6(@r_aaaa_v6.answer);
+    let ok_cn: bool8 = is_app_v4(@r_cname.answer);
+    let ok_p384: bool8 = is_app_v4(@r_p384.answer);
+    let ok_rsa: bool8 = is_app_v4(@r_rsa.answer);
+    transition {
+        r_a.outcome != |dot|::OK || r_a.cached || r_a.attempts != 1 || !ok_a -> 10,
+        r_a_hit.outcome != |dot|::OK || !r_a_hit.cached || r_a_hit.attempts != 0 || !ok_hit -> 11,
+        r_aaaa_v6.outcome != |dot|::OK || !ok_v6 || r_aaaa_v6.cipher_suite != |tls|::CIPHER_CHACHA20_POLY1305_SHA256 -> 12,
+        r_cname.outcome != |dot|::OK || !ok_cn -> 13,
+        r_nx.outcome != |dot|::OK || r_nx.answer.status != |dns_wire|::NXDOMAIN -> 14,
+        r_nodata.outcome != |dot|::OK || r_nodata.answer.status != |dns_wire|::NO_DATA -> 15,
+        r_p384.outcome != |dot|::OK || !ok_p384 || r_p384.cipher_suite != |tls|::CIPHER_AES_256_GCM_SHA384 -> 16,
+        r_rsa.outcome != |dot|::OK || !ok_rsa -> 17,
+        r_grant.outcome != |dot|::REFUSED -> 18,
+        r_san.outcome != |dot|::TLS_FAILED -> 19,
+        r_badca.outcome != |dot|::TLS_FAILED -> 20,
+        r_exp.outcome != |dot|::TLS_FAILED || r_exp.tls_error != |tls|::ERR_CERT_EXPIRED -> 21,
+        _ -> 0
+    }
+}
+
+machine test_doh(
+    pa: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    let exp_utc: i64 = pa.now_utc +| (86400i64 *| 30i64);
+    let pol_p256: |channel|::SecurityPolicy = make_tls_p256(@pa.p256_ca, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 21u8);
+    let pol_p256_bad: |channel|::SecurityPolicy = make_tls_p256(@pa.p256_wrong, pa.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 22u8);
+    let pol_p256_exp: |channel|::SecurityPolicy = make_tls_p256(@pa.p256_ca, exp_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 23u8);
+    let pol_p384: |channel|::SecurityPolicy = make_tls_p384(@pa.p384_ca, pa.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 24u8);
+
+    mutable cache_sess: |dns_sess|::Session;
+    let scope: |dns_sess|::Scope = |dns_sess|::Scope { partition: 2, epoch: 1 };
+
+    let h2_post: |doh|::Result = blocks? |doh|::resolve_cached(
+        @mutable cache_sess,
+        scope,
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 31),
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let h2_hit: |doh|::Result = blocks? |doh|::resolve_cached(
+        @mutable cache_sess,
+        scope,
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 31),
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let h2_get: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_GET,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 32),
+        @pol_p256,
+        "app.dns.test",
+        28,
+        5000
+    );
+    let h1_post: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP11,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 33),
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let h2_cname: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 34),
+        @pol_p256,
+        "alias.dns.test",
+        1,
+        5000
+    );
+    let h2_nx: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_GET,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 35),
+        @pol_p256,
+        "missing.dns.test",
+        1,
+        5000
+    );
+    let h2_p384: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P384[..],
+        @URL_P384[..],
+        peer(28444, false, 36),
+        @pol_p384,
+        "app.dns.test",
+        1,
+        5000
+    );
+
+    let r_media: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_MEDIA[..],
+        peer(28443, false, 37),
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_404: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_404[..],
+        peer(28443, false, 38),
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_grant: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        "https://other.dns.test:28443",
+        @URL_P256[..],
+        peer(28443, false, 39),
+        @pol_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_badca: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 40),
+        @pol_p256_bad,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_exp: |doh|::Result = blocks? |doh|::resolve(
+        |doh|::PROTO_HTTP2,
+        |doh|::METHOD_POST,
+        @ORIGIN_P256[..],
+        @URL_P256[..],
+        peer(28443, false, 41),
+        @pol_p256_exp,
+        "app.dns.test",
+        1,
+        5000
+    );
+
+    let ok_p: bool8 = is_app_v4(@h2_post.answer);
+    let ok_h: bool8 = is_app_v4(@h2_hit.answer);
+    let ok_g: bool8 = is_app_v6(@h2_get.answer);
+    let ok_h1: bool8 = is_app_v4(@h1_post.answer);
+    let ok_c: bool8 = is_app_v4(@h2_cname.answer);
+    let ok_p3: bool8 = is_app_v4(@h2_p384.answer);
+    transition {
+        h2_post.outcome != |doh|::OK || h2_post.cached || h2_post.http_status != 200 || !ok_p -> 30,
+        h2_hit.outcome != |doh|::OK || !h2_hit.cached || h2_hit.attempts != 0 || !ok_h -> 31,
+        h2_get.outcome != |doh|::OK || h2_get.http_status != 200 || !ok_g -> 32,
+        h1_post.outcome != |doh|::OK || h1_post.http_status != 200 || !ok_h1 -> 33,
+        h2_cname.outcome != |doh|::OK || !ok_c -> 34,
+        h2_nx.outcome != |doh|::OK || h2_nx.answer.status != |dns_wire|::NXDOMAIN -> 35,
+        h2_p384.outcome != |doh|::OK || !ok_p3 || h2_p384.cipher_suite != |tls|::CIPHER_AES_256_GCM_SHA384 -> 36,
+        r_media.outcome != |doh|::MEDIA -> 37,
+        r_404.outcome != |doh|::HTTP_STATUS || r_404.http_status != 404 -> 38,
+        r_grant.outcome != |doh|::REFUSED -> 39,
+        r_badca.outcome != |doh|::TLS_FAILED -> 40,
+        r_exp.outcome != |doh|::TLS_FAILED || r_exp.tls_error != |tls|::ERR_CERT_EXPIRED -> 41,
+        _ -> 0
+    }
+}
+
+machine test_doq(
+    pa: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    let exp_utc: i64 = pa.now_utc +| (86400i64 *| 30i64);
+    let q_p256: |doq|::SecurityPolicy = make_doq_p256(@pa.p256_ca, pa.now_utc, 41u8);
+    let q_p256_b: |doq|::SecurityPolicy = make_doq_p256(@pa.p256_ca, pa.now_utc, 42u8);
+    let q_p256_c: |doq|::SecurityPolicy = make_doq_p256(@pa.p256_ca, pa.now_utc, 43u8);
+    let q_p256_d: |doq|::SecurityPolicy = make_doq_p256(@pa.p256_ca, pa.now_utc, 44u8);
+    let q_p256_bad: |doq|::SecurityPolicy = make_doq_p256(@pa.p256_wrong, pa.now_utc, 45u8);
+    let q_p256_exp: |doq|::SecurityPolicy = make_doq_p256(@pa.p256_ca, exp_utc, 46u8);
+    let q_p256_qid: |doq|::SecurityPolicy = make_doq_p256(@pa.p256_ca, pa.now_utc, 47u8);
+    let q_p384: |doq|::SecurityPolicy = make_doq_p384(@pa.p384_ca, pa.now_utc, 48u8);
+
+    mutable cache_sess: |dns_sess|::Session;
+    let scope: |dns_sess|::Scope = |dns_sess|::Scope { partition: 3, epoch: 1 };
+
+    let r_a: |doq|::Result = blocks? |doq|::resolve_cached(
+        @mutable cache_sess,
+        scope,
+        @SERVER[..],
+        peer(28856, false, 51),
+        @SERVER[..],
+        @q_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_hit: |doq|::Result = blocks? |doq|::resolve_cached(
+        @mutable cache_sess,
+        scope,
+        @SERVER[..],
+        peer(28856, false, 51),
+        @SERVER[..],
+        @q_p256,
+        "app.dns.test",
+        1,
+        5000
+    );
+    let r_aaaa: |doq|::Result = blocks? |doq|::resolve(@SERVER[..], peer(28856, false, 52), @SERVER[..], @q_p256_b, "app.dns.test", 28, 5000);
+    let r_cname: |doq|::Result = blocks? |doq|::resolve(@SERVER[..], peer(28856, false, 53), @SERVER[..], @q_p256_c, "alias.dns.test", 1, 5000);
+    let r_nx: |doq|::Result = blocks? |doq|::resolve(@SERVER[..], peer(28856, false, 54), @SERVER[..], @q_p256_d, "missing.dns.test", 1, 5000);
+    let r_p384: |doq|::Result = blocks? |doq|::resolve(@SERVER[..], peer(28857, false, 55), @SERVER[..], @q_p384, "app.dns.test", 1, 5000);
+
+    let r_badca: |doq|::Result = blocks? |doq|::resolve(@SERVER[..], peer(28856, false, 56), @SERVER[..], @q_p256_bad, "app.dns.test", 1, 5000);
+    let r_exp: |doq|::Result = blocks? |doq|::resolve(@SERVER[..], peer(28856, false, 57), @SERVER[..], @q_p256_exp, "app.dns.test", 1, 5000);
+    let r_badqid: |doq|::Result = blocks? |doq|::resolve(@SERVER[..], peer(28858, false, 58), @SERVER[..], @q_p256_qid, "app.dns.test", 1, 5000);
+
+    let ok_a: bool8 = is_app_v4(@r_a.answer);
+    let ok_h: bool8 = is_app_v4(@r_hit.answer);
+    let ok_v6: bool8 = is_app_v6(@r_aaaa.answer);
+    let ok_cn: bool8 = is_app_v4(@r_cname.answer);
+    let ok_p3: bool8 = is_app_v4(@r_p384.answer);
+    transition {
+        r_a.outcome != |doq|::OK || r_a.cached || r_a.attempts != 1 || !ok_a -> 50,
+        r_hit.outcome != |doq|::OK || !r_hit.cached || r_hit.attempts != 0 || !ok_h -> 51,
+        r_aaaa.outcome != |doq|::OK || !ok_v6 -> 52,
+        r_cname.outcome != |doq|::OK || !ok_cn -> 53,
+        r_nx.outcome != |doq|::OK || r_nx.answer.status != |dns_wire|::NXDOMAIN -> 54,
+        r_p384.outcome != |doq|::OK || !ok_p3 -> 55,
+        r_badca.outcome != |doq|::HANDSHAKE -> 56,
+        r_exp.outcome != |doq|::HANDSHAKE || r_exp.quic_error != |qsess|::ERR_CERT_EXPIRED -> 57,
+        r_badqid.outcome != |doq|::INVALID_REPLY -> 58,
+        _ -> 0
+    }
+}
+
+machine run_all(
+    pa: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    let c1: i32 = blocks? test_dot(pa);
+    let c2: i32 = match c1 == 0 {
+        true -> blocks? test_doh(pa),
+        false -> c1
+    };
+    let c3: i32 = match c2 == 0 {
+        true -> blocks? test_doq(pa),
+        false -> c2
+    };
+    c3
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable pa: ParsedArgs;
+    let code: i32 = match parse_all_args(@mutable pa) {
+        true -> blocks? run_all(@pa),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
