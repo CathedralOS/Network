@@ -1,0 +1,403 @@
+// Live 100% pure-Omega static TLS 1.3 multi-protocol server test fixture:
+//   Args: <mode: p256|p384|p256_v6> <port> <max_connections> <leaf_scalar_hex> <leaf_cert_der_hex>
+//   Binds listener, prints "READY\n", serves HTTPS/1.1 + HTTP/2 + gRPC + SSE + RFC 6455 WSS,
+//   closes listener cleanly, prints stats, and exits 0.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+use {network_tls13}/handshake.omg as tls;
+use {network_websocket}/wire.omg as ws;
+use {network_native_server}/tls13_server.omg as chan;
+use {network_native_server}/server.omg as srv;
+
+data HandlerState [copy] {
+    handled: u64;
+}
+
+machine hex_nibble(
+    b: u8
+) -> u8
+    reaches none
+{
+    transition {
+        b >= 48u8 && b <= 57u8 -> b - 48u8,
+        b >= 97u8 && b <= 102u8 -> b - 87u8,
+        b >= 65u8 && b <= 70u8 -> b - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    hex: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let pair_count: u64 = hex.length / 2;
+    let valid_len: bool8 = (hex.length & 1) == 0 && pair_count <= 4096 && pair_count * 2 == hex.length && pair_count <= out.length;
+    transition !valid_len {
+        true -> 0,
+        false -> walk(hex, out, pair_count, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        dst: @mutable [u8],
+        count: u64,
+        idx: u64
+    ) -> u64
+        requires count <= 4096 && count <= dst.length && count * 2 <= src.length && idx <= count
+        ensures result <= dst.length
+        terminates by count - idx
+    {
+        let pos: u64 = idx * 2;
+        let in_r: bool8 = idx < count && pos + 1 < src.length;
+        let hi: u8 = match in_r {
+            true -> hex_nibble(src[pos]),
+            false -> 255u8
+        };
+        let lo: u8 = match in_r {
+            true -> hex_nibble(src[pos + 1]),
+            false -> 255u8
+        };
+        let bad: bool8 = idx < count && (!in_r || hi > 15u8 || lo > 15u8);
+        match idx < count && !bad {
+            true -> {
+                dst[idx] = (hi * 16u8) | lo;
+            },
+            false -> {}
+        };
+        transition {
+            idx == count -> count,
+            bad -> 0,
+            _ -> walk(src, dst, count, idx + 1)
+        }
+    }
+}
+
+machine parse_u64(
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    transition bytes.length == 0 || bytes.length > 10 {
+        true -> 0,
+        false -> walk(bytes, 0, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= src.length
+        terminates by src.length - idx
+    {
+        let ok: bool8 = idx < src.length && src[idx] >= 48u8 && src[idx] <= 57u8;
+        let next: u64 = match ok {
+            true -> acc *| 10 +| ((src[idx] -| 48u8) as u64),
+            false -> acc
+        };
+        transition {
+            idx == src.length -> acc,
+            !ok -> 0,
+            _ -> walk(src, idx + 1, next)
+        }
+    }
+}
+
+machine put_bytes(
+    out: @mutable [u8],
+    pos: u64,
+    src: @[u8]
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    let fits: bool8 = src.length <= out.length - pos;
+    let ok: bool8 = fits && |slice|::copy_range::<u8>(src, out, 0, pos, src.length);
+    transition ok {
+        true -> pos + src.length,
+        false -> pos
+    }
+}
+
+machine put_dec(
+    out: @mutable [u8],
+    pos: u64,
+    v: u64
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    mutable digits: [u8; 20];
+    let start: u64 = enc(@mutable digits, v, 20);
+    put_bytes(out, pos, @digits[start..20])
+
+    machine enc(
+        d: @mutable [u8; 20],
+        x: u64,
+        end: u64
+    ) -> u64
+        requires end <= 20
+        ensures result <= 20
+        terminates by end
+    {
+        let p: u64 = match end == 0 {
+            true -> 0,
+            false -> {
+                d[end - 1] = (48 + x % 10) as u8;
+                match x < 10 {
+                    true -> end - 1,
+                    false -> enc(d, x / 10, end - 1)
+                }
+            }
+        };
+        p
+    }
+}
+
+machine on_http(
+    state: @mutable HandlerState,
+    info: @|srv|::RequestInfo,
+    method: @[u8],
+    target: @[u8],
+    content_type: @[u8],
+    body: @[u8],
+    resp_body: @mutable [u8]
+) -> |srv|::ResponseSpec
+    reaches none
+{
+    state.handled = state.handled +| 1;
+    mutable spec: |srv|::ResponseSpec;
+    let is_health: bool8 = |slice|::bytes_equal(target, "/health");
+    let is_echo: bool8 = |slice|::bytes_equal(target, "/echo");
+    let is_sse: bool8 = |slice|::bytes_equal(target, "/sse");
+    let is_grpc: bool8 = |slice|::bytes_equal(target, "/grpc.Echo/Say");
+    match {
+        is_health -> {
+            spec.status_code = 200u16;
+            spec.mode = |srv|::RESP_BODY;
+            |srv|::set_content_type(@mutable spec, "text/plain");
+            spec.body_len = put_bytes(resp_body, 0, "omega-native-tls13-ok");
+        },
+        is_echo -> {
+            spec.status_code = 200u16;
+            spec.mode = |srv|::RESP_BODY;
+            |srv|::set_content_type(@mutable spec, "text/plain");
+            let p0: u64 = put_bytes(resp_body, 0, "echo:");
+            spec.body_len = put_bytes(resp_body, p0, body);
+        },
+        is_sse -> {
+            spec.status_code = 200u16;
+            spec.mode = |srv|::RESP_SSE;
+            |srv|::set_sse_event(@mutable spec, "tick");
+            spec.body_len = put_bytes(resp_body, 0, "omega-sse-live");
+        },
+        is_grpc -> {
+            spec.status_code = 200u16;
+            spec.mode = |srv|::RESP_GRPC;
+            |srv|::set_content_type(@mutable spec, "application/grpc");
+            |srv|::set_trailer(@mutable spec, "grpc-status", "0");
+            spec.body_len = put_bytes(resp_body, 0, body);
+        },
+        _ -> {
+            spec.status_code = 404u16;
+            spec.mode = |srv|::RESP_BODY;
+            |srv|::set_content_type(@mutable spec, "text/plain");
+            spec.body_len = put_bytes(resp_body, 0, "not-found");
+        }
+    };
+    spec
+}
+
+machine on_ws(
+    state: @mutable HandlerState,
+    target: @[u8],
+    opcode: u8,
+    payload: @[u8],
+    reply_out: @mutable [u8]
+) -> |srv|::WsReply
+    reaches none
+{
+    state.handled = state.handled +| 1;
+    let rep: |srv|::WsReply = match opcode == |ws|::TEXT {
+        true -> {
+            let p0: u64 = put_bytes(reply_out, 0, "ws-echo:");
+            let p1: u64 = put_bytes(reply_out, p0, payload);
+            |srv|::WsReply {
+                send_reply: true,
+                close_after: false,
+                reply_opcode: |ws|::TEXT,
+                reply_len: p1,
+                close_code: 1000u16
+            }
+        },
+        false -> {
+            let p1: u64 = put_bytes(reply_out, 0, payload);
+            |srv|::WsReply {
+                send_reply: true,
+                close_after: false,
+                reply_opcode: |ws|::BINARY,
+                reply_len: p1,
+                close_code: 1000u16
+            }
+        }
+    };
+    rep
+}
+
+machine read_arg_buf(
+    index: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches |io|::ProcessArguments
+{
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, out);
+    let n: u64 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= out.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    n
+}
+
+machine fill_seed32(
+    seed: u8
+) -> [u8; 32]
+    reaches none
+{
+    mutable b: [u8; 32];
+    step(@mutable b, seed, 0);
+    b
+
+    machine step(
+        dst: @mutable [u8; 32],
+        s: u8,
+        i: u64
+    )
+        requires i <= 32
+        terminates by 32 - i
+    {
+        match i < 32 {
+            true -> {
+                dst[i] = (((s as u64) + i * 17 + 5) & 0xffu64) as u8;
+            },
+            false -> {}
+        };
+        transition i >= 32 {
+            true -> {},
+            false -> step(dst, s, i + 1)
+        }
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |proc|::ProcessExit + |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable mode_buf: [u8; 32];
+    mutable port_buf: [u8; 16];
+    mutable maxc_buf: [u8; 16];
+    mutable key_hex: [u8; 128];
+    mutable cert_hex: [u8; 4096];
+
+    let mode_len: u64 = read_arg_buf(1, @mutable mode_buf[..]);
+    let port_len: u64 = read_arg_buf(2, @mutable port_buf[..]);
+    let maxc_len: u64 = read_arg_buf(3, @mutable maxc_buf[..]);
+    let key_hex_len: u64 = read_arg_buf(4, @mutable key_hex[..]);
+    let cert_hex_len: u64 = read_arg_buf(5, @mutable cert_hex[..]);
+
+    let is_p256: bool8 = |slice|::bytes_equal(@mode_buf[0..mode_len], "p256");
+    let is_p384: bool8 = |slice|::bytes_equal(@mode_buf[0..mode_len], "p384");
+    let is_p256_v6: bool8 = |slice|::bytes_equal(@mode_buf[0..mode_len], "p256_v6");
+
+    let port_v: u64 = parse_u64(@port_buf[0..port_len]);
+    let maxc_v: u64 = parse_u64(@maxc_buf[0..maxc_len]);
+
+    mutable cfg: |srv|::ServerConfig;
+    cfg.backlog = 32u32;
+    cfg.max_connections = maxc_v;
+    cfg.accept_timeout_ms = 20000;
+    cfg.io_timeout_ms = 10000;
+    cfg.identity.alpn_mode = |tls|::SERVER_ALPN_H2_OR_H1;
+    cfg.base_entropy.server_random = fill_seed32(0x31u8);
+    cfg.base_entropy.eph_x25519_scalar = fill_seed32(0x57u8);
+    cfg.base_entropy.eph_p256_scalar = fill_seed32(0x73u8);
+
+    let key_ok: bool8 = match {
+        is_p256 || is_p256_v6 -> {
+            cfg.identity.key_kind = |chan|::KEY_P256;
+            decode_hex(@key_hex[0..key_hex_len], @mutable cfg.identity.leaf_p256_scalar[..]) == 32
+        },
+        is_p384 -> {
+            cfg.identity.key_kind = |chan|::KEY_P384;
+            decode_hex(@key_hex[0..key_hex_len], @mutable cfg.identity.leaf_p384_scalar[..]) == 48
+        },
+        _ -> false
+    };
+    let cert_len: u64 = decode_hex(@cert_hex[0..cert_hex_len], @mutable cfg.identity.leaf_cert_der[..]);
+    cfg.identity.leaf_cert_len = cert_len;
+
+    let port_ok: bool8 = port_v > 0 && port_v <= 65535;
+    let port_u16: u16 = match port_ok {
+        true -> port_v as u16,
+        false -> 0u16
+    };
+    cfg.bind_address = match is_p256_v6 {
+        true -> |net|::ipv6_loopback(port_u16),
+        false -> |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_u16)
+    };
+
+    let code: i32 = match !key_ok || cert_len == 0 || !port_ok || maxc_v == 0 {
+        true -> 2i32,
+        false -> {
+            let bound: |net|::ListenerOutcome = blocks? |net|::NetworkService::bind_listener(cfg.bind_address, cfg.backlog);
+            match bound {
+                |net|::ListenerOutcome::Error { kind } -> 3i32,
+                |net|::ListenerOutcome::Ok { listener } -> {
+                    _ = |console|::Console::write_stdout_bytes("READY\n");
+                    mutable hstate: HandlerState;
+                    let st: |srv|::ServerStats = blocks? |srv|::serve_on_listener::<HandlerState>(@listener, @cfg, @mutable hstate, on_http, on_ws);
+                    _ = blocks? |net|::NetworkService::close_listener(move listener);
+
+                    mutable line: [u8; 256];
+                    let p0: u64 = put_bytes(@mutable line[..], 0, "STATS ok=");
+                    let p1: u64 = put_dec(@mutable line[..], p0, st.handshakes_ok);
+                    let p2: u64 = put_bytes(@mutable line[..], p1, " fail=");
+                    let p3: u64 = put_dec(@mutable line[..], p2, st.handshakes_failed);
+                    let p4: u64 = put_bytes(@mutable line[..], p3, " h1=");
+                    let p5: u64 = put_dec(@mutable line[..], p4, st.http1_requests);
+                    let p6: u64 = put_bytes(@mutable line[..], p5, " h2=");
+                    let p7: u64 = put_dec(@mutable line[..], p6, st.http2_requests);
+                    let p8: u64 = put_bytes(@mutable line[..], p7, " ws=");
+                    let p9: u64 = put_dec(@mutable line[..], p8, st.websocket_upgrades);
+                    let p10: u64 = put_bytes(@mutable line[..], p9, " wsf=");
+                    let p11: u64 = put_dec(@mutable line[..], p10, st.websocket_frames);
+                    let p12: u64 = put_bytes(@mutable line[..], p11, " ref=");
+                    let p13: u64 = put_dec(@mutable line[..], p12, st.refusals);
+                    let p14: u64 = put_bytes(@mutable line[..], p13, "\n");
+                    _ = |console|::Console::write_stdout_bytes(@line[0..p14]);
+                    match st.status == |chan|::OK && st.handshakes_ok > 0 {
+                        true -> 0i32,
+                        false -> 4i32
+                    }
+                }
+            }
+        }
+    };
+    |proc|::ProcessExit::exit_process(code)
+}

@@ -1,0 +1,570 @@
+// Pure-Omega hosted TLS 1.3 server channel over {system} ConnectedFlow:
+// ZERO ForeignCodeExecution, ZERO OpenSSL (libssl/libcrypto), ZERO libc, ZERO ambient clock/RNG/filesystem.
+// Drives clients/tls13 server handshakes (ECDSA P-256, ECDSA P-384, Ed25519 leaf certificates;
+// X25519 / secp256r1 / secp384r1 ECDHE; RFC 7301 ALPN h2/http/1.1; all 3 RFC 8446 AEAD cipher suites)
+// with explicit monotonic deadlines and fixed O(1) caller-owned buffers.
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+use {network_tls13}/handshake.omg as tls;
+use {network_tls13}/record.omg as rec;
+use {omega}/language/core/authority/network_authority.omg as auth;
+
+public const MORE: u8 = 0;
+public const OK: u8 = 1;
+public const CLOSED: u8 = 2;
+public const TLS_FAILED: u8 = 6;
+public const IO_FAILED: u8 = 7;
+public const INVALID: u8 = 8;
+public const LIMIT: u8 = 9;
+public const TIMEOUT: u8 = 10;
+
+public const KEY_P256: u8 = 1;
+public const KEY_P384: u8 = 2;
+public const KEY_ED25519: u8 = 3;
+
+const RX_CAPACITY: u64 = 32768;
+const MAX_RECORD_PLAIN: u64 = 16384;
+
+public data ServerIdentity [copy] {
+    key_kind: u8;
+    leaf_p256_scalar: [u8; 32];
+    leaf_p384_scalar: [u8; 48];
+    leaf_ed25519_seed: [u8; 32];
+    leaf_cert_der: [u8; 2048];
+    leaf_cert_len: u64;
+    alpn_mode: u8;
+}
+
+public data ServerEntropy [copy] {
+    server_random: [u8; 32];
+    eph_x25519_scalar: [u8; 32];
+    eph_p256_scalar: [u8; 32];
+    eph_p384_scalar: [u8; 48];
+}
+
+public data ReadOutcome [copy] {
+    status: u8;
+    length: u64;
+}
+
+public data ServerChannelBuffers {
+    conn: |tls|::Connection;
+    rx: [u8; 32768];
+    rx_pos: u64;
+    rx_len: u64;
+    app: [u8; 16384];
+    rec: [u8; 16645];
+    flight: [u8; 4096];
+    sent: u64;
+    received: u64;
+}
+
+public machine now(
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let ticks: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (ticks / rate) *| 1000 +| (((ticks % rate) *| 1000) / rate),
+        false -> 0xffffffffffffffff
+    }
+}
+
+public machine wait_listener(
+    listener: @|net|::ListenerSocket,
+    deadline: u64
+) -> u8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network
+{
+    mutable slots: [|poll|::Slot; 1];
+    let remaining: u64 = deadline -| now();
+    let ready: u8 = match {
+        remaining == 0 || remaining > 300000 -> TIMEOUT,
+        !|poll|::Readiness::watch(@mutable slots[..], 0, @listener.socket, true, false) -> IO_FAILED,
+        _ ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], remaining as u32) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count == 1 {
+                        true -> MORE,
+                        false -> TIMEOUT
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match kind in |net|::NetworkErrorKind::Interrupted {
+                        true -> MORE,
+                        false -> IO_FAILED
+                    }
+            }
+    };
+    ready
+}
+
+machine wait_io(
+    flow: @|net|::ConnectedFlow,
+    read: bool8,
+    deadline: u64
+) -> u8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network
+{
+    mutable slots: [|poll|::Slot; 1];
+    let remaining: u64 = deadline -| now();
+    let ready: u8 = match {
+        remaining == 0 || remaining > 300000 -> TIMEOUT,
+        !|poll|::Readiness::watch(@mutable slots[..], 0, @flow.socket, read, !read) -> IO_FAILED,
+        _ ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], remaining as u32) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count == 1 {
+                        true -> MORE,
+                        false -> TIMEOUT
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match kind in |net|::NetworkErrorKind::Interrupted {
+                        true -> MORE,
+                        false -> IO_FAILED
+                    }
+            }
+    };
+    ready
+}
+
+machine send_all(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    deadline: u64,
+    sent_offset: u64
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+{
+    let remaining: u64 = bytes.length -| sent_offset;
+    let result: |net|::TransferOutcome = match sent_offset < bytes.length && now() < deadline {
+        true -> blocks? |net|::NetworkService::send_flow(flow, @bytes[sent_offset..]),
+        false -> |net|::TransferOutcome::Error { kind: |net|::NetworkErrorKind::TimedOut { } }
+    };
+    let sent: u64 = match result {
+        |net|::TransferOutcome::Ok { count } -> count,
+        _ -> 0
+    };
+    let status: u8 = match result {
+        |net|::TransferOutcome::Error { kind } ->
+            match kind {
+                |net|::NetworkErrorKind::WouldBlock -> blocks? wait_io(flow, false, deadline),
+                |net|::NetworkErrorKind::Interrupted -> MORE,
+                |net|::NetworkErrorKind::TimedOut -> TIMEOUT,
+                _ -> IO_FAILED
+            },
+        |net|::TransferOutcome::Ok { count } ->
+            match {
+                count == 0 || count > remaining -> IO_FAILED,
+                count == remaining -> OK,
+                _ -> MORE
+            }
+    };
+    transition status == MORE {
+        true -> blocks? send_all(flow, bytes, deadline, sent_offset +| sent),
+        false -> status
+    }
+}
+
+machine compact_rx(
+    buf: @mutable ServerChannelBuffers
+)
+    reaches none
+{
+    let pos: u64 = buf.rx_pos;
+    let len: u64 = buf.rx_len;
+    let valid: bool8 = pos > 0 && pos <= len && len <= RX_CAPACITY;
+    let rem: u64 = match valid {
+        true -> len - pos,
+        false -> 0
+    };
+    match {
+        pos == len && len <= RX_CAPACITY -> {
+            buf.rx_pos = 0;
+            buf.rx_len = 0;
+        },
+        valid -> {
+            shift_bytes(@mutable buf.rx, pos, rem, 0);
+            buf.rx_pos = 0;
+            buf.rx_len = rem;
+        },
+        _ -> {}
+    };
+
+    machine shift_bytes(
+        arr: @mutable [u8; 32768],
+        src_off: u64,
+        count: u64,
+        idx: u64
+    )
+        requires src_off <= 32768 && count <= 32768 && count <= 32768 - src_off && idx <= count
+        terminates by count - idx
+    {
+        match idx < count {
+            true -> {
+                let s: u64 = src_off + idx;
+                arr[idx] = arr[s];
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> {},
+            false -> shift_bytes(arr, src_off, count, idx + 1)
+        }
+    }
+}
+
+machine recv_more(
+    buf: @mutable ServerChannelBuffers,
+    flow: @|net|::ConnectedFlow,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    compact_rx(buf);
+    let used: u64 = buf.rx_len;
+    let space: u64 = RX_CAPACITY -| used;
+    let to_read: u64 = match space > 16384 {
+        true -> 16384,
+        false -> space
+    };
+    let res: u8 = match {
+        now() >= deadline -> TIMEOUT,
+        used >= RX_CAPACITY || to_read == 0 -> LIMIT,
+        _ ->
+            match blocks? |net|::NetworkService::receive_flow(flow, @mutable buf.rx[used..RX_CAPACITY], to_read) {
+                |net|::TransferOutcome::Error { kind } ->
+                    match kind {
+                        |net|::NetworkErrorKind::WouldBlock -> {
+                            let w: u8 = blocks? wait_io(flow, true, deadline);
+                            match w == MORE {
+                                true -> blocks? recv_more(buf, flow, deadline),
+                                false -> w
+                            }
+                        },
+                        |net|::NetworkErrorKind::Interrupted -> blocks? recv_more(buf, flow, deadline),
+                        |net|::NetworkErrorKind::TimedOut -> TIMEOUT,
+                        _ -> IO_FAILED
+                    },
+                |net|::TransferOutcome::Ok { count } ->
+                    match {
+                        count == 0 -> CLOSED,
+                        count > space -> IO_FAILED,
+                        _ -> {
+                            buf.rx_len = used + count;
+                            buf.received = buf.received +| count;
+                            MORE
+                        }
+                    }
+            }
+    };
+    res
+}
+
+// Reset channel buffers and execute the full server-side TLS 1.3 handshake over `flow`.
+// On OK, `buf.conn` is STATE_ESTABLISHED with negotiated cipher_suite, group, and ALPN,
+// and any coalesced client application records remain buffered in `buf.rx[rx_pos..rx_len]`.
+public machine accept_handshake(
+    flow: @|net|::ConnectedFlow,
+    identity: @ServerIdentity,
+    entropy: @ServerEntropy,
+    deadline: u64,
+    buf: @mutable ServerChannelBuffers
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    buf.rx_pos = 0;
+    buf.rx_len = 0;
+    buf.sent = 0;
+    buf.received = 0;
+    let cert_valid: bool8 = identity.leaf_cert_len > 0 && identity.leaf_cert_len <= 2048;
+    transition !cert_valid {
+        true -> INVALID,
+        false -> blocks? read_client_hello(flow, identity, entropy, deadline, buf)
+    }
+
+    machine read_client_hello(
+        flow: @|net|::ConnectedFlow,
+        identity: @ServerIdentity,
+        entropy: @ServerEntropy,
+        deadline: u64,
+        buf: @mutable ServerChannelBuffers
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let have5: bool8 = buf.rx_len >= 5 && buf.rx_len <= RX_CAPACITY;
+        let rtype: u8 = match have5 {
+            true -> buf.rx[0],
+            false -> 0u8
+        };
+        let rlen: u64 = match have5 {
+            true -> ((buf.rx[3] as u64) << 8) | (buf.rx[4] as u64),
+            false -> 0
+        };
+        let total: u64 = 5 +| rlen;
+        let too_big: bool8 = have5 && (rtype != |rec|::RECORD_HANDSHAKE || rlen > |rec|::MAX_CIPHERTEXT || total > RX_CAPACITY);
+        let ready: bool8 = have5 && !too_big && total <= buf.rx_len;
+        let outcome: u8 = match {
+            too_big -> TLS_FAILED,
+            ready -> blocks? emit_server_flight(flow, identity, entropy, deadline, buf, total),
+            _ -> {
+                let r: u8 = blocks? recv_more(buf, flow, deadline);
+                match r == MORE {
+                    true -> blocks? read_client_hello(flow, identity, entropy, deadline, buf),
+                    false ->
+                        match r == CLOSED {
+                            true -> TLS_FAILED,
+                            false -> r
+                        }
+                }
+            }
+        };
+        outcome
+    }
+
+    machine emit_server_flight(
+        flow: @|net|::ConnectedFlow,
+        identity: @ServerIdentity,
+        entropy: @ServerEntropy,
+        deadline: u64,
+        buf: @mutable ServerChannelBuffers,
+        ch_total: u64
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let valid: bool8 = ch_total <= buf.rx_len && buf.rx_len <= RX_CAPACITY && identity.leaf_cert_len > 0 && identity.leaf_cert_len <= 2048;
+        let cert_len: u64 = match valid {
+            true -> identity.leaf_cert_len,
+            false -> 0
+        };
+        let flen: u64 = match {
+            !valid -> 0,
+            identity.key_kind == KEY_P256 ->
+                |tls|::server_accept_client_hello_p256_alpn(
+                    @mutable buf.conn,
+                    @entropy.server_random,
+                    @entropy.eph_x25519_scalar,
+                    @entropy.eph_p256_scalar,
+                    @identity.leaf_p256_scalar,
+                    @identity.leaf_cert_der[0..cert_len],
+                    identity.alpn_mode,
+                    @buf.rx[0..ch_total],
+                    @mutable buf.flight[..]
+                ),
+            identity.key_kind == KEY_P384 ->
+                |tls|::server_accept_client_hello_p384_alpn(
+                    @mutable buf.conn,
+                    @entropy.server_random,
+                    @entropy.eph_x25519_scalar,
+                    @entropy.eph_p384_scalar,
+                    @identity.leaf_p384_scalar,
+                    @identity.leaf_cert_der[0..cert_len],
+                    identity.alpn_mode,
+                    @buf.rx[0..ch_total],
+                    @mutable buf.flight[..]
+                ),
+            identity.key_kind == KEY_ED25519 ->
+                |tls|::server_accept_client_hello_ed25519(
+                    @mutable buf.conn,
+                    @entropy.server_random,
+                    @entropy.eph_x25519_scalar,
+                    @identity.leaf_ed25519_seed,
+                    @identity.leaf_cert_der[0..cert_len],
+                    @buf.rx[0..ch_total],
+                    @mutable buf.flight[..]
+                ),
+            _ -> 0
+        };
+        let outcome: u8 = match flen == 0 || flen > 4096 {
+            true -> TLS_FAILED,
+            false -> {
+                buf.rx_pos = ch_total;
+                let sent_ok: u8 = blocks? send_all(flow, @buf.flight[0..flen], deadline, 0);
+                match sent_ok != OK {
+                    true -> sent_ok,
+                    false -> {
+                        buf.sent = buf.sent +| flen;
+                        blocks? wait_client_finished(flow, deadline, buf)
+                    }
+                }
+            }
+        };
+        outcome
+    }
+
+    machine wait_client_finished(
+        flow: @|net|::ConnectedFlow,
+        deadline: u64,
+        buf: @mutable ServerChannelBuffers
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        let valid_buf: bool8 = buf.rx_pos <= buf.rx_len && buf.rx_len <= RX_CAPACITY;
+        let ev: |tls|::StepEvent = match valid_buf {
+            true -> |tls|::server_step(@mutable buf.conn, @buf.rx[buf.rx_pos..buf.rx_len], @mutable buf.app[..]),
+            false -> |tls|::StepEvent { kind: |tls|::EV_ERROR, error: |tls|::ERR_PROTOCOL, .. }
+        };
+        let avail: u64 = match valid_buf {
+            true -> buf.rx_len - buf.rx_pos,
+            false -> 0
+        };
+        let advance_ok: bool8 = valid_buf && ev.consumed <= avail;
+        match advance_ok && ev.consumed > 0 {
+            true -> {
+                buf.rx_pos = buf.rx_pos + ev.consumed;
+            },
+            false -> {}
+        };
+        let outcome: u8 = match {
+            !advance_ok -> TLS_FAILED,
+            ev.kind == |tls|::EV_ESTABLISHED -> OK,
+            ev.kind == |tls|::EV_HANDSHAKE_PROGRESS -> blocks? wait_client_finished(flow, deadline, buf),
+            ev.kind == |tls|::EV_NEED_MORE -> {
+                let r: u8 = blocks? recv_more(buf, flow, deadline);
+                match r == MORE {
+                    true -> blocks? wait_client_finished(flow, deadline, buf),
+                    false ->
+                        match r == CLOSED {
+                            true -> TLS_FAILED,
+                            false -> r
+                        }
+                }
+            },
+            _ -> TLS_FAILED
+        };
+        outcome
+    }
+}
+
+// Encrypt and transmit `plaintext` in <= 16384-byte TLS 1.3 application records.
+public machine write_app(
+    flow: @|net|::ConnectedFlow,
+    buf: @mutable ServerChannelBuffers,
+    plaintext: @[u8],
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+{
+    blocks? write_chunk(flow, buf, plaintext, 0, deadline)
+
+    machine write_chunk(
+        flow: @|net|::ConnectedFlow,
+        buf: @mutable ServerChannelBuffers,
+        src: @[u8],
+        offset: u64,
+        deadline: u64
+    ) -> u8
+        requires offset <= src.length
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let rem: u64 = src.length - offset;
+        let chunk: u64 = match rem > MAX_RECORD_PLAIN {
+            true -> MAX_RECORD_PLAIN,
+            false -> rem
+        };
+        let outcome: u8 = match chunk == 0 {
+            true -> OK,
+            false -> {
+                let w: u64 = |tls|::write_app_data(@mutable buf.conn, @src[offset..(offset + chunk)], @mutable buf.rec[..]);
+                match w == 0 || w > 16645 {
+                    true -> TLS_FAILED,
+                    false -> {
+                        let s: u8 = blocks? send_all(flow, @buf.rec[0..w], deadline, 0);
+                        match s != OK {
+                            true -> s,
+                            false -> {
+                                buf.sent = buf.sent +| w;
+                                blocks? write_chunk(flow, buf, src, offset + chunk, deadline)
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        outcome
+    }
+}
+
+// Emit TLS 1.3 close_notify alert if still established.
+public machine write_close(
+    flow: @|net|::ConnectedFlow,
+    buf: @mutable ServerChannelBuffers,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+{
+    let w: u64 = |tls|::write_close_notify(@mutable buf.conn, @mutable buf.rec[..]);
+    let res: u8 = match w > 0 && w <= 16645 {
+        true -> blocks? send_all(flow, @buf.rec[0..w], deadline, 0),
+        false -> OK
+    };
+    res
+}
+
+// Read the next decrypted TLS 1.3 application data record into `buf.app[0..result.length]`.
+public machine read_app(
+    flow: @|net|::ConnectedFlow,
+    buf: @mutable ServerChannelBuffers,
+    deadline: u64
+) -> ReadOutcome
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    let valid_buf: bool8 = buf.rx_pos <= buf.rx_len && buf.rx_len <= RX_CAPACITY;
+    let ev: |tls|::StepEvent = match valid_buf {
+        true -> |tls|::server_step(@mutable buf.conn, @buf.rx[buf.rx_pos..buf.rx_len], @mutable buf.app[..]),
+        false -> |tls|::StepEvent { kind: |tls|::EV_ERROR, error: |tls|::ERR_PROTOCOL, .. }
+    };
+    let avail: u64 = match valid_buf {
+        true -> buf.rx_len - buf.rx_pos,
+        false -> 0
+    };
+    let advance_ok: bool8 = valid_buf && ev.consumed <= avail;
+    match advance_ok && ev.consumed > 0 {
+        true -> {
+            buf.rx_pos = buf.rx_pos + ev.consumed;
+        },
+        false -> {}
+    };
+    let out: ReadOutcome = match {
+        !advance_ok -> ReadOutcome { status: TLS_FAILED, length: 0 },
+        ev.kind == |tls|::EV_APP_DATA ->
+            match ev.app_data_len == 0 {
+                true -> blocks? read_app(flow, buf, deadline),
+                false -> ReadOutcome { status: OK, length: ev.app_data_len }
+            },
+        ev.kind == |tls|::EV_CLOSE_NOTIFY -> ReadOutcome { status: CLOSED, length: 0 },
+        ev.kind == |tls|::EV_HANDSHAKE_PROGRESS -> blocks? read_app(flow, buf, deadline),
+        ev.kind == |tls|::EV_NEED_MORE -> {
+            let r: u8 = blocks? recv_more(buf, flow, deadline);
+            match r == MORE {
+                true -> blocks? read_app(flow, buf, deadline),
+                false -> ReadOutcome { status: r, length: 0 }
+            }
+        },
+        _ -> ReadOutcome { status: TLS_FAILED, length: 0 }
+    };
+    out
+}

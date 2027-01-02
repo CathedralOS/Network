@@ -1,0 +1,1483 @@
+// 100% pure-Omega hosted TLS 1.3 multi-protocol server over {system} NetworkService:
+//   - Serves HTTPS/1.1 (`ALPN http/1.1` / fallback), HTTP/2 + gRPC (`ALPN h2`),
+//     RFC 6455 WebSocket upgrades (`101 Switching Protocols` + mandatory client masking),
+//     and Server-Sent Events (SSE) on a single pure-Omega TLS 1.3 listener.
+//   - ZERO ForeignCodeExecution, ZERO OpenSSL, ZERO libsoup-3.0, ZERO libc,
+//     ZERO outbound dial / DNS / filesystem / ambient entropy authority.
+//   - Every accepted ConnectedFlow and ListenerSocket is deterministically closed
+//     before returning, and per-connection ephemeral ECDHE scalars are freshly derived
+//     via SHA-256 from caller-supplied seed entropy + monotonic connection sequence.
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {network_tls13}/sha256.omg as kdf;
+use {network_http_client}/server.omg as h1s;
+use {network_http2_client}/server.omg as h2s;
+use {network_http2}/hpack.omg;
+use {network_websocket}/wire.omg as ws;
+use {network_websocket}/server.omg as wss;
+use {network_ws_client}/challenge.omg as wsc;
+use tls13_server.omg as chan;
+
+public const PROTO_HTTP1: u8 = 1;
+public const PROTO_HTTP2: u8 = 2;
+
+public const RESP_BODY: u8 = 0;
+public const RESP_SSE: u8 = 1;
+public const RESP_GRPC: u8 = 2;
+
+const RX_CAP: u64 = 32768;
+const TX_CAP: u64 = 16384;
+const BODY_CAP: u64 = 16384;
+const MAX_H2_PENDING: u64 = 8;
+const H2_BODY_CAP: u64 = 4096;
+
+public data ServerConfig [copy] {
+    bind_address: |net|::EndpointAddress;
+    backlog: u32;
+    max_connections: u64;
+    accept_timeout_ms: u64;
+    io_timeout_ms: u64;
+    identity: |chan|::ServerIdentity;
+    base_entropy: |chan|::ServerEntropy;
+}
+
+public data RequestInfo [copy] {
+    protocol: u8;
+    stream_id: u64;
+    cipher_suite: u16;
+    negotiated_group: u16;
+}
+
+public data ResponseSpec [copy] {
+    status_code: u16;
+    mode: u8;
+    content_type: [u8; 64];
+    content_type_len: u64;
+    body_len: u64;
+    trailer_name: [u8; 32];
+    trailer_name_len: u64;
+    trailer_value: [u8; 32];
+    trailer_value_len: u64;
+    sse_event: [u8; 32];
+    sse_event_len: u64;
+}
+
+public data WsReply [copy] {
+    send_reply: bool8;
+    close_after: bool8;
+    reply_opcode: u8;
+    reply_len: u64;
+    close_code: u16;
+}
+
+public data HttpHandler<State> = machine(
+    state: @mutable State,
+    info: @RequestInfo,
+    method: @[u8],
+    target: @[u8],
+    content_type: @[u8],
+    body: @[u8],
+    resp_body: @mutable [u8]
+) -> ResponseSpec reaches none;
+
+public data WsHandler<State> = machine(state: @mutable State, target: @[u8], opcode: u8, payload: @[u8], reply_out: @mutable [u8]) -> WsReply reaches none;
+
+public data ServerStats [copy] {
+    status: u8;
+    connections_accepted: u64;
+    handshakes_ok: u64;
+    handshakes_failed: u64;
+    http1_requests: u64;
+    http2_requests: u64;
+    websocket_upgrades: u64;
+    websocket_frames: u64;
+    refusals: u64;
+}
+
+data H2PendingStream [copy] {
+    active: bool8;
+    stream_id: u64;
+    method: [u8; 16];
+    method_len: u64;
+    target: [u8; 256];
+    target_len: u64;
+    content_type: [u8; 64];
+    content_type_len: u64;
+    body: [u8; 4096];
+    body_len: u64;
+}
+
+data ServerRuntime {
+    tls_buf: |chan|::ServerChannelBuffers;
+    rx: [u8; 32768];
+    rx_pos: u64;
+    rx_len: u64;
+    tx: [u8; 16384];
+    req_body: [u8; 16384];
+    resp_body: [u8; 16384];
+    ws_target: [u8; 256];
+    ws_target_len: u64;
+    h2_sess: |h2s|::ServerSession;
+    h2_block: |hpack|::Block;
+    h2_pending: [H2PendingStream; 8];
+}
+
+// Helper: populate a ResponseSpec copy-buffer field safely.
+public machine set_content_type(
+    spec: @mutable ResponseSpec,
+    ct: @[u8]
+)
+    reaches none
+{
+    let n: u64 = match ct.length > 64 {
+        true -> 64,
+        false -> ct.length
+    };
+    _ = |slice|::copy_range::<u8>(ct, @mutable spec.content_type[..], 0, 0, n);
+    spec.content_type_len = n;
+}
+
+public machine set_trailer(
+    spec: @mutable ResponseSpec,
+    name: @[u8],
+    value: @[u8]
+)
+    reaches none
+{
+    let nl: u64 = match name.length > 32 {
+        true -> 32,
+        false -> name.length
+    };
+    let vl: u64 = match value.length > 32 {
+        true -> 32,
+        false -> value.length
+    };
+    _ = |slice|::copy_range::<u8>(name, @mutable spec.trailer_name[..], 0, 0, nl);
+    _ = |slice|::copy_range::<u8>(value, @mutable spec.trailer_value[..], 0, 0, vl);
+    spec.trailer_name_len = nl;
+    spec.trailer_value_len = vl;
+}
+
+public machine set_sse_event(
+    spec: @mutable ResponseSpec,
+    ev_name: @[u8]
+)
+    reaches none
+{
+    let n: u64 = match ev_name.length > 32 {
+        true -> 32,
+        false -> ev_name.length
+    };
+    _ = |slice|::copy_range::<u8>(ev_name, @mutable spec.sse_event[..], 0, 0, n);
+    spec.sse_event_len = n;
+}
+
+// Derive fresh, cryptographically independent per-connection server random and ECDHE scalars
+// via SHA-256 domain separation over caller-supplied base_entropy and connection index.
+machine derive_conn_entropy(
+    base: @|chan|::ServerEntropy,
+    conn_seq: u64
+) -> |chan|::ServerEntropy
+    reaches none
+{
+    mutable out: |chan|::ServerEntropy;
+    out.server_random = mix32(@base.server_random, conn_seq, 1u8);
+    out.eph_x25519_scalar = mix32(@base.eph_x25519_scalar, conn_seq, 2u8);
+    out.eph_p256_scalar = mix32(@base.eph_p256_scalar, conn_seq, 3u8);
+    // Mask top 2 bits and set LSB so 1 <= p256_scalar < n unconditionally.
+    out.eph_p256_scalar[0] = out.eph_p256_scalar[0] & 0x3fu8;
+    out.eph_p256_scalar[31] = out.eph_p256_scalar[31] | 0x01u8;
+
+    let p384_hi: [u8; 32] = mix32(@base.server_random, conn_seq, 4u8);
+    let p384_lo: [u8; 32] = mix32(@base.eph_x25519_scalar, conn_seq, 5u8);
+    _ = |slice|::copy_range::<u8>(@p384_hi[..], @mutable out.eph_p384_scalar[..], 0, 0, 32);
+    _ = |slice|::copy_range::<u8>(@p384_lo[..], @mutable out.eph_p384_scalar[..], 0, 32, 16);
+    out.eph_p384_scalar[0] = out.eph_p384_scalar[0] & 0x3fu8;
+    out.eph_p384_scalar[47] = out.eph_p384_scalar[47] | 0x01u8;
+    out
+
+    machine mix32(
+        seed: @[u8; 32],
+        seq: u64,
+        tag: u8
+    ) -> [u8; 32]
+        reaches none
+    {
+        mutable input: [u8; 41];
+        _ = |slice|::copy_range::<u8>(@seed[..], @mutable input[..], 0, 0, 32);
+        input[32] = tag;
+        input[33] = ((seq >> 56u64) & 0xffu64) as u8;
+        input[34] = ((seq >> 48u64) & 0xffu64) as u8;
+        input[35] = ((seq >> 40u64) & 0xffu64) as u8;
+        input[36] = ((seq >> 32u64) & 0xffu64) as u8;
+        input[37] = ((seq >> 24u64) & 0xffu64) as u8;
+        input[38] = ((seq >> 16u64) & 0xffu64) as u8;
+        input[39] = ((seq >> 8u64) & 0xffu64) as u8;
+        input[40] = (seq & 0xffu64) as u8;
+        |kdf|::digest(@input[..])
+    }
+}
+
+machine compact_app_rx(
+    rt: @mutable ServerRuntime
+)
+    reaches none
+{
+    let pos: u64 = rt.rx_pos;
+    let len: u64 = rt.rx_len;
+    let valid: bool8 = pos > 0 && pos <= len && len <= RX_CAP;
+    let rem: u64 = match valid {
+        true -> len - pos,
+        false -> 0
+    };
+    match {
+        pos == len && len <= RX_CAP -> {
+            rt.rx_pos = 0;
+            rt.rx_len = 0;
+        },
+        valid -> {
+            shift(@mutable rt.rx, pos, rem, 0);
+            rt.rx_pos = 0;
+            rt.rx_len = rem;
+        },
+        _ -> {}
+    };
+
+    machine shift(
+        arr: @mutable [u8; 32768],
+        src_off: u64,
+        count: u64,
+        idx: u64
+    )
+        requires src_off <= 32768 && count <= 32768 && count <= 32768 - src_off && idx <= count
+        terminates by count - idx
+    {
+        match idx < count {
+            true -> {
+                let s: u64 = src_off + idx;
+                arr[idx] = arr[s];
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> {},
+            false -> shift(arr, src_off, count, idx + 1)
+        }
+    }
+}
+
+// Read one decrypted TLS 1.3 record and append it to `rt.rx`.
+machine fill_app_rx(
+    flow: @|net|::ConnectedFlow,
+    rt: @mutable ServerRuntime,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    compact_app_rx(rt);
+    let used: u64 = rt.rx_len;
+    let r: |chan|::ReadOutcome = blocks? |chan|::read_app(flow, @mutable rt.tls_buf, deadline);
+    let out: u8 = match {
+        r.status != |chan|::OK -> r.status,
+        r.length > 16384 || used > RX_CAP || r.length > RX_CAP - used -> |chan|::LIMIT,
+        _ -> {
+            let copied: bool8 = |slice|::copy_range::<u8>(@rt.tls_buf.app[0..r.length], @mutable rt.rx[..], 0, used, r.length);
+            match copied {
+                true -> {
+                    rt.rx_len = used + r.length;
+                    |chan|::OK
+                },
+                false -> |chan|::LIMIT
+            }
+        }
+    };
+    out
+}
+
+machine ascii_lower(
+    b: u8
+) -> u8
+    reaches none
+{
+    transition b >= 65u8 && b <= 90u8 {
+        true -> b + 32u8,
+        false -> b
+    }
+}
+
+machine eq_ci(
+    a: @[u8],
+    b: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length != b.length {
+        true -> false,
+        false -> cmp(a, b, 0)
+    }
+
+    machine cmp(
+        x: @[u8],
+        y: @[u8],
+        idx: u64
+    ) -> bool8
+        requires x.length == y.length && idx <= x.length
+        terminates by x.length - idx
+    {
+        let diff: bool8 = idx < x.length && ascii_lower(x[idx]) != ascii_lower(y[idx]);
+        transition {
+            idx == x.length -> true,
+            diff -> false,
+            _ -> cmp(x, y, idx + 1)
+        }
+    }
+}
+
+machine status_reason(
+    code: u16
+) -> @[u8]
+    reaches none
+{
+    transition {
+        code == 200u16 -> "OK",
+        code == 201u16 -> "Created",
+        code == 204u16 -> "No Content",
+        code == 400u16 -> "Bad Request",
+        code == 404u16 -> "Not Found",
+        code == 405u16 -> "Method Not Allowed",
+        code == 413u16 -> "Payload Too Large",
+        _ -> "Internal Server Error"
+    }
+}
+
+machine status_digits3(
+    code: u16
+) -> [u8; 3]
+    reaches none
+{
+    let clamped: u16 = match code >= 100u16 && code <= 999u16 {
+        true -> code,
+        false -> 500u16
+    };
+    let d0: u8 = (48u16 + (clamped / 100u16)) as u8;
+    let d1: u8 = (48u16 + ((clamped / 10u16) % 10u16)) as u8;
+    let d2: u8 = (48u16 + (clamped % 10u16)) as u8;
+    [d0, d1, d2]
+}
+
+// Find a header value in parsed HTTP/1.1 RequestHead by case-insensitive name.
+machine find_h1_header(
+    buf: @[u8],
+    head: @|h1s|::RequestHead,
+    target_name: @[u8],
+    idx: u64
+) -> |h1s|::Span
+    requires head.header_count <= |h1s|::MAX_HEADERS && idx <= head.header_count
+    terminates by head.header_count - idx
+    reaches none
+{
+    let has_item: bool8 = idx < head.header_count;
+    let ns: |h1s|::Span = match has_item {
+        true -> head.headers[idx].name,
+        false -> |h1s|::Span { offset: 0, length: 0 }
+    };
+    let vs: |h1s|::Span = match has_item {
+        true -> head.headers[idx].value,
+        false -> |h1s|::Span { offset: 0, length: 0 }
+    };
+    let in_bounds: bool8 = has_item && ns.offset <= buf.length && ns.length <= buf.length - ns.offset && vs.offset <= buf.length && vs.length <= buf.length - vs.offset;
+    let hit: bool8 = in_bounds && eq_ci(@buf[ns.offset..(ns.offset + ns.length)], target_name);
+    transition {
+        !has_item -> |h1s|::Span { offset: 0, length: 0 },
+        hit -> vs,
+        _ -> find_h1_header(buf, head, target_name, idx + 1)
+    }
+}
+
+machine put_bytes(
+    out: @mutable [u8],
+    pos: u64,
+    src: @[u8]
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    let fits: bool8 = src.length <= out.length - pos;
+    let ok: bool8 = fits && |slice|::copy_range::<u8>(src, out, 0, pos, src.length);
+    transition ok {
+        true -> pos + src.length,
+        false -> pos
+    }
+}
+
+// =========================================================================
+// RFC 6455 WebSocket Server Loop (after HTTP/1.1 101 Switching Protocols)
+// =========================================================================
+machine serve_websocket<State>(
+    flow: @|net|::ConnectedFlow,
+    rt: @mutable ServerRuntime,
+    deadline: u64,
+    state: @mutable State,
+    ws_handler: WsHandler<State>,
+    stats: @mutable ServerStats
+)
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let valid: bool8 = rt.rx_pos <= rt.rx_len && rt.rx_len <= RX_CAP;
+    let msg: |wss|::ClientMessage = match valid {
+        true -> |wss|::decode_client_frame(@rt.rx[rt.rx_pos..rt.rx_len], @mutable rt.req_body[..]),
+        false -> |wss|::ClientMessage {
+                status: |wss|::PROTOCOL_ERROR,
+                close_code: |wss|::CLOSE_PROTOCOL_ERROR,
+                ..
+            }
+    };
+    let avail: u64 = match valid {
+        true -> rt.rx_len - rt.rx_pos,
+        false -> 0
+    };
+    let can_adv: bool8 = valid && msg.consumed <= avail;
+    match can_adv && msg.status == |wss|::OK && msg.consumed > 0 {
+        true -> {
+            rt.rx_pos = rt.rx_pos + msg.consumed;
+        },
+        false -> {}
+    };
+    let go_next: bool8 = match {
+        !can_adv -> false,
+        msg.status == |wss|::MORE -> {
+            let r: u8 = blocks? fill_app_rx(flow, rt, deadline);
+            r == |chan|::OK
+        },
+        msg.status == |wss|::PROTOCOL_ERROR || msg.status == |wss|::LIMIT -> {
+            stats.refusals = stats.refusals +| 1;
+            let clen: u64 = |wss|::write_close(@mutable rt.tx[..], msg.close_code);
+            match clen > 0 && clen <= TX_CAP {
+                true -> {
+                    _ = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..clen], deadline);
+                },
+                false -> {}
+            };
+            false
+        },
+        msg.status == |wss|::OK -> blocks? dispatch_ws_frame(flow, rt, deadline, state, ws_handler, stats, msg),
+        _ -> false
+    };
+    transition go_next {
+        true -> blocks? serve_websocket::<State>(flow, rt, deadline, state, ws_handler, stats),
+        false -> {}
+    }
+
+    machine dispatch_ws_frame(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        ws_handler: WsHandler<State>,
+        stats: @mutable ServerStats,
+        msg: |wss|::ClientMessage
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        stats.websocket_frames = stats.websocket_frames +| 1;
+        let plen: u64 = match msg.payload_length <= BODY_CAP {
+            true -> msg.payload_length,
+            false -> 0
+        };
+        let tlen: u64 = match rt.ws_target_len <= 256 {
+            true -> rt.ws_target_len,
+            false -> 0
+        };
+        let cont: bool8 = match {
+            msg.opcode == |ws|::PING -> {
+                let w: u64 = |wss|::write_pong(@mutable rt.tx[..], @rt.req_body[0..plen]);
+                match w > 0 && w <= TX_CAP {
+                    true -> blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline) == |chan|::OK,
+                    false -> false
+                }
+            },
+            msg.opcode == |ws|::PONG -> true,
+            msg.opcode == |ws|::CLOSE -> {
+                let code: u16 = match msg.close_code >= 1000u16 {
+                    true -> msg.close_code,
+                    false -> |wss|::CLOSE_NORMAL
+                };
+                let w: u64 = |wss|::write_close(@mutable rt.tx[..], code);
+                match w > 0 && w <= TX_CAP {
+                    true -> {
+                        _ = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline);
+                    },
+                    false -> {}
+                };
+                false
+            },
+            msg.opcode == |ws|::TEXT || msg.opcode == |ws|::BINARY -> {
+                let rep: WsReply = invoke ws_handler(state, @rt.ws_target[0..tlen], msg.opcode, @rt.req_body[0..plen], @mutable rt.resp_body[..]);
+                let send_ok: bool8 = match rep.send_reply && rep.reply_len <= BODY_CAP {
+                    true -> {
+                        let w: u64 = |wss|::write_server_frame(@mutable rt.tx[..], rep.reply_opcode, true, @rt.resp_body[0..rep.reply_len]);
+                        match w > 0 && w <= TX_CAP {
+                            true -> blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline) == |chan|::OK,
+                            false -> false
+                        }
+                    },
+                    false -> true
+                };
+                match send_ok && rep.close_after {
+                    true -> {
+                        let w: u64 = |wss|::write_close(@mutable rt.tx[..], rep.close_code);
+                        match w > 0 && w <= TX_CAP {
+                            true -> {
+                                _ = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline);
+                            },
+                            false -> {}
+                        };
+                        false
+                    },
+                    false -> send_ok
+                }
+            },
+            _ -> false
+        };
+        cont
+    }
+}
+
+// =========================================================================
+// HTTP/1.1 Server Loop (keep-alive, GET/POST/HEAD, SSE, WebSocket 101, 400)
+// =========================================================================
+machine serve_http1<State>(
+    flow: @|net|::ConnectedFlow,
+    rt: @mutable ServerRuntime,
+    deadline: u64,
+    state: @mutable State,
+    http_handler: HttpHandler<State>,
+    ws_handler: WsHandler<State>,
+    stats: @mutable ServerStats,
+    max_reqs: u64
+)
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let valid: bool8 = max_reqs > 0 && rt.rx_pos <= rt.rx_len && rt.rx_len <= RX_CAP;
+    let head: |h1s|::RequestHead = match valid {
+        true -> |h1s|::parse_request_head(@rt.rx[rt.rx_pos..rt.rx_len]),
+        false -> |h1s|::RequestHead { status: |h1s|::INVALID, .. }
+    };
+    let avail: u64 = match valid {
+        true -> rt.rx_len - rt.rx_pos,
+        false -> 0
+    };
+    let step: u8 = match {
+        !valid -> 0u8,
+        head.status == |h1s|::MORE -> {
+            let r: u8 = blocks? fill_app_rx(flow, rt, deadline);
+            match r == |chan|::OK {
+                true -> 1u8,
+                false -> 0u8
+            }
+        },
+        head.status == |h1s|::SMUGGLING || head.status == |h1s|::INVALID || head.status == |h1s|::LIMIT -> {
+            stats.refusals = stats.refusals +| 1;
+            let body: @[u8] = "bad request";
+            let hlen: u64 = |h1s|::write_response_head(@mutable rt.tx[..], 400u16, "Bad Request", "text/plain", false, body.length, false, false);
+            match hlen > 0 && hlen <= TX_CAP {
+                true -> {
+                    _ = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..hlen], deadline);
+                    _ = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, body, deadline);
+                },
+                false -> {}
+            };
+            0u8
+        },
+        head.status == |h1s|::OK && head.header_bytes <= avail -> blocks? handle_h1_request(flow, rt, deadline, state, http_handler, ws_handler, stats, @head),
+        _ -> 0u8
+    };
+    transition {
+        step == 1u8 -> blocks? serve_http1::<State>(flow, rt, deadline, state, http_handler, ws_handler, stats, max_reqs),
+        step == 2u8 -> blocks? serve_http1::<State>(flow, rt, deadline, state, http_handler, ws_handler, stats, max_reqs -| 1),
+        _ -> {}
+    }
+
+    // Returns: 0 = done/close, 2 = completed keep-alive request (continue loop).
+    machine handle_h1_request(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        http_handler: HttpHandler<State>,
+        ws_handler: WsHandler<State>,
+        stats: @mutable ServerStats,
+        head: @|h1s|::RequestHead
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let base: u64 = rt.rx_pos;
+        let len: u64 = rt.rx_len;
+        let valid: bool8 = base <= len && len <= RX_CAP && head.header_bytes <= len - base;
+        let avail: u64 = match valid {
+            true -> len - base,
+            false -> 0
+        };
+        // Copy method, target, content_type, upgrade, and optional Sec-WebSocket-Key before advancing rx_pos.
+        mutable method_buf: [u8; 16];
+        mutable target_buf: [u8; 256];
+        mutable ct_buf: [u8; 64];
+        mutable upg_buf: [u8; 32];
+        mutable ws_key_buf: [u8; 24];
+
+        let m_ok: bool8 = valid && head.method.offset <= avail && head.method.length <= avail - head.method.offset && head.method.length <= 16;
+        let m_len: u64 = match m_ok {
+            true -> head.method.length,
+            false -> 0
+        };
+        match m_ok {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@rt.rx[(base + head.method.offset)..(base + head.method.offset + m_len)], @mutable method_buf[..], 0, 0, m_len);
+            },
+            false -> {}
+        };
+        let t_ok: bool8 = valid && head.target.offset <= avail && head.target.length <= avail - head.target.offset && head.target.length <= 256;
+        let t_len: u64 = match t_ok {
+            true -> head.target.length,
+            false -> 0
+        };
+        match t_ok {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@rt.rx[(base + head.target.offset)..(base + head.target.offset + t_len)], @mutable target_buf[..], 0, 0, t_len);
+            },
+            false -> {}
+        };
+        let ct_ok: bool8 = valid && head.content_type.offset <= avail && head.content_type.length <= avail - head.content_type.offset && head.content_type.length <= 64;
+        let ct_len: u64 = match ct_ok {
+            true -> head.content_type.length,
+            false -> 0
+        };
+        match ct_ok && ct_len > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(
+                    @rt.rx[(base + head.content_type.offset)..(base + head.content_type.offset + ct_len)],
+                    @mutable ct_buf[..],
+                    0,
+                    0,
+                    ct_len
+                );
+            },
+            false -> {}
+        };
+        let upg_ok: bool8 = valid && head.upgrade.offset <= avail && head.upgrade.length <= avail - head.upgrade.offset && head.upgrade.length <= 32;
+        let upg_len: u64 = match upg_ok {
+            true -> head.upgrade.length,
+            false -> 0
+        };
+        match upg_ok && upg_len > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@rt.rx[(base + head.upgrade.offset)..(base + head.upgrade.offset + upg_len)], @mutable upg_buf[..], 0, 0, upg_len);
+            },
+            false -> {}
+        };
+        let ws_key_span: |h1s|::Span = match valid && head.header_count <= |h1s|::MAX_HEADERS {
+            true -> find_h1_header(@rt.rx[base..len], head, "sec-websocket-key", 0),
+            false -> |h1s|::Span { offset: 0, length: 0 }
+        };
+        let has_ws_key: bool8 = valid && ws_key_span.length == 24 && ws_key_span.offset <= avail && ws_key_span.length <= avail - ws_key_span.offset;
+        match has_ws_key {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@rt.rx[(base + ws_key_span.offset)..(base + ws_key_span.offset + 24)], @mutable ws_key_buf[..], 0, 0, 24);
+            },
+            false -> {}
+        };
+        let is_ws_upgrade: bool8 = m_ok && t_ok && eq_ci(@method_buf[0..m_len], "GET") && eq_ci(@upg_buf[0..upg_len], "websocket") && has_ws_key;
+
+        match valid {
+            true -> {
+                rt.rx_pos = base + head.header_bytes;
+            },
+            false -> {}
+        };
+
+        let res: u8 = match {
+            !valid || !m_ok || !t_ok -> 0u8,
+            is_ws_upgrade -> blocks? perform_ws_upgrade(flow, rt, deadline, state, ws_handler, stats, @target_buf[0..t_len], @ws_key_buf),
+            _ ->
+                blocks? process_http1_body_and_reply(
+                    flow,
+                    rt,
+                    deadline,
+                    state,
+                    http_handler,
+                    stats,
+                    head,
+                    @method_buf[0..m_len],
+                    @target_buf[0..t_len],
+                    @ct_buf[0..ct_len]
+                )
+        };
+        res
+    }
+
+    machine perform_ws_upgrade(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        ws_handler: WsHandler<State>,
+        stats: @mutable ServerStats,
+        target: @[u8],
+        ws_key: @[u8; 24]
+    ) -> u8
+        requires target.length <= 256
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable accept28: [u8; 28];
+        let ok_acc: bool8 = |wsc|::accept_from_key(@ws_key[..], @mutable accept28);
+        let p0: u64 = put_bytes(
+            @mutable rt.tx[..],
+            0,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+        );
+        let p1: u64 = put_bytes(@mutable rt.tx[..], p0, @accept28[..]);
+        let p2: u64 = put_bytes(@mutable rt.tx[..], p1, "\r\n\r\n");
+        let sent_ok: bool8 = ok_acc && p2 > 0 && p2 <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..p2], deadline) == |chan|::OK;
+        match sent_ok {
+            true -> {
+                _ = |slice|::copy_range::<u8>(target, @mutable rt.ws_target[..], 0, 0, target.length);
+                rt.ws_target_len = target.length;
+                stats.websocket_upgrades = stats.websocket_upgrades +| 1;
+                blocks? serve_websocket::<State>(flow, rt, deadline, state, ws_handler, stats);
+            },
+            false -> {}
+        };
+        0u8
+    }
+
+    machine read_fixed_body(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        want: u64,
+        got: u64
+    ) -> bool8
+        requires want <= BODY_CAP && got <= want
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        let valid: bool8 = rt.rx_pos <= rt.rx_len && rt.rx_len <= RX_CAP;
+        let avail: u64 = match valid {
+            true -> rt.rx_len - rt.rx_pos,
+            false -> 0
+        };
+        let need: u64 = want - got;
+        let take: u64 = match avail > need {
+            true -> need,
+            false -> avail
+        };
+        match valid && take > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(@rt.rx[rt.rx_pos..(rt.rx_pos + take)], @mutable rt.req_body[..], 0, got, take);
+                rt.rx_pos = rt.rx_pos + take;
+            },
+            false -> {}
+        };
+        let next_got: u64 = got + take;
+        let done: bool8 = match {
+            !valid -> false,
+            next_got == want -> true,
+            _ -> {
+                let r: u8 = blocks? fill_app_rx(flow, rt, deadline);
+                match r == |chan|::OK {
+                    true -> blocks? read_fixed_body(flow, rt, deadline, want, next_got),
+                    false -> false
+                }
+            }
+        };
+        done
+    }
+
+    machine process_http1_body_and_reply(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        http_handler: HttpHandler<State>,
+        stats: @mutable ServerStats,
+        head: @|h1s|::RequestHead,
+        method: @[u8],
+        target: @[u8],
+        ct: @[u8]
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let body_too_big: bool8 = head.body_mode == |h1s|::BODY_LENGTH && head.content_length > BODY_CAP;
+        let body_len: u64 = match head.body_mode == |h1s|::BODY_LENGTH && !body_too_big {
+            true -> head.content_length,
+            false -> 0
+        };
+        let body_ok: bool8 = match {
+            body_too_big -> false,
+            head.body_mode == |h1s|::BODY_NONE -> true,
+            head.body_mode == |h1s|::BODY_LENGTH -> blocks? read_fixed_body(flow, rt, deadline, body_len, 0),
+            _ -> false
+        };
+        let next_step: u8 = match !body_ok {
+            true -> {
+                stats.refusals = stats.refusals +| 1;
+                let hlen: u64 = |h1s|::write_response_head(@mutable rt.tx[..], 413u16, "Payload Too Large", "text/plain", false, 0, false, true);
+                match hlen > 0 && hlen <= TX_CAP {
+                    true -> {
+                        _ = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..hlen], deadline);
+                    },
+                    false -> {}
+                };
+                0u8
+            },
+            false -> {
+                stats.http1_requests = stats.http1_requests +| 1;
+                let info: RequestInfo = RequestInfo {
+                    protocol: PROTO_HTTP1,
+                    stream_id: 0,
+                    cipher_suite: rt.tls_buf.conn.cipher_suite,
+                    negotiated_group: rt.tls_buf.conn.negotiated_group
+                };
+                let spec: ResponseSpec = invoke http_handler(state, @info, method, target, ct, @rt.req_body[0..body_len], @mutable rt.resp_body[..]);
+                let is_head: bool8 = eq_ci(method, "HEAD");
+                let rct_len: u64 = match spec.content_type_len <= 64 {
+                    true -> spec.content_type_len,
+                    false -> 0
+                };
+                let rbody_len: u64 = match spec.body_len <= BODY_CAP {
+                    true -> spec.body_len,
+                    false -> 0
+                };
+                let is_sse: bool8 = spec.mode == RESP_SSE;
+                let keep_open: bool8 = head.keep_alive && !is_sse;
+                let sent_ok: bool8 = match is_sse {
+                    true -> {
+                        let ev_len: u64 = match spec.sse_event_len <= 32 {
+                            true -> spec.sse_event_len,
+                            false -> 0
+                        };
+                        let sse_len: u64 = |h1s|::write_sse_event(@mutable rt.tx[..], @spec.sse_event[0..ev_len], @rt.resp_body[0..rbody_len]);
+                        mutable hdr_buf: [u8; 512];
+                        let hlen: u64 = |h1s|::write_response_head(
+                            @mutable hdr_buf[..],
+                            spec.status_code,
+                            status_reason(spec.status_code),
+                            "text/event-stream",
+                            false,
+                            sse_len,
+                            false,
+                            is_head
+                        );
+                        let ok_h: bool8 = hlen > 0 && hlen <= 512 && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @hdr_buf[0..hlen], deadline) == |chan|::OK;
+                        match ok_h && !is_head && sse_len > 0 && sse_len <= TX_CAP {
+                            true -> blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..sse_len], deadline) == |chan|::OK,
+                            false -> ok_h
+                        }
+                    },
+                    false -> {
+                        let hlen: u64 = |h1s|::write_response_head(
+                            @mutable rt.tx[..],
+                            spec.status_code,
+                            status_reason(spec.status_code),
+                            @spec.content_type[0..rct_len],
+                            false,
+                            rbody_len,
+                            keep_open,
+                            false
+                        );
+                        let ok_h: bool8 = hlen > 0 && hlen <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..hlen], deadline) == |chan|::OK;
+                        match ok_h && !is_head && rbody_len > 0 {
+                            true -> blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.resp_body[0..rbody_len], deadline) == |chan|::OK,
+                            false -> ok_h
+                        }
+                    }
+                };
+                match sent_ok && keep_open {
+                    true -> 2u8,
+                    false -> 0u8
+                }
+            }
+        };
+        next_step
+    }
+}
+
+// =========================================================================
+// HTTP/2 + gRPC Server Loop (RFC 9113, ALPN h2, multiplexed streams, trailers)
+// =========================================================================
+machine clear_h2_pending(
+    rt: @mutable ServerRuntime,
+    idx: u64
+)
+    requires idx <= MAX_H2_PENDING
+    terminates by MAX_H2_PENDING - idx
+    reaches none
+{
+    match idx < MAX_H2_PENDING {
+        true -> {
+            rt.h2_pending[idx].active = false;
+            rt.h2_pending[idx].stream_id = 0;
+            rt.h2_pending[idx].method_len = 0;
+            rt.h2_pending[idx].target_len = 0;
+            rt.h2_pending[idx].content_type_len = 0;
+            rt.h2_pending[idx].body_len = 0;
+        },
+        false -> {}
+    };
+    transition idx >= MAX_H2_PENDING {
+        true -> {},
+        false -> clear_h2_pending(rt, idx + 1)
+    }
+}
+
+machine find_h2_slot(
+    rt: @ServerRuntime,
+    stream_id: u64,
+    idx: u64
+) -> u64
+    requires idx <= MAX_H2_PENDING
+    ensures result <= MAX_H2_PENDING
+    terminates by MAX_H2_PENDING - idx
+    reaches none
+{
+    transition {
+        idx == MAX_H2_PENDING -> MAX_H2_PENDING,
+        rt.h2_pending[idx].active && rt.h2_pending[idx].stream_id == stream_id -> idx,
+        _ -> find_h2_slot(rt, stream_id, idx + 1)
+    }
+}
+
+machine find_free_h2_slot(
+    rt: @ServerRuntime,
+    idx: u64
+) -> u64
+    requires idx <= MAX_H2_PENDING
+    ensures result <= MAX_H2_PENDING
+    terminates by MAX_H2_PENDING - idx
+    reaches none
+{
+    transition {
+        idx == MAX_H2_PENDING -> MAX_H2_PENDING,
+        !rt.h2_pending[idx].active -> idx,
+        _ -> find_free_h2_slot(rt, idx + 1)
+    }
+}
+
+machine extract_hpack_request(
+    block: @|hpack|::Block,
+    slot: @mutable H2PendingStream,
+    idx: u64
+)
+    requires block.count <= 128 && idx <= block.count
+    terminates by block.count - idx
+    reaches none
+{
+    let has_item: bool8 = idx < block.count;
+    let f: |hpack|::Field = match has_item {
+        true -> block.fields[idx],
+        false -> |hpack|::Field { .. }
+    };
+    let ok_f: bool8 = has_item && f.start <= f.middle && f.middle <= f.end && f.end <= 16384;
+    let nlen: u64 = match ok_f {
+        true -> f.middle - f.start,
+        false -> 0
+    };
+    let vlen: u64 = match ok_f {
+        true -> f.end - f.middle,
+        false -> 0
+    };
+    match ok_f && nlen == 7 && |slice|::bytes_equal(@block.bytes[f.start..f.middle], ":method") && vlen <= 16 {
+        true -> {
+            _ = |slice|::copy_range::<u8>(@block.bytes[f.middle..f.end], @mutable slot.method[..], 0, 0, vlen);
+            slot.method_len = vlen;
+        },
+        false -> {}
+    };
+    match ok_f && nlen == 5 && |slice|::bytes_equal(@block.bytes[f.start..f.middle], ":path") && vlen <= 256 {
+        true -> {
+            _ = |slice|::copy_range::<u8>(@block.bytes[f.middle..f.end], @mutable slot.target [..], 0, 0, vlen);
+            slot.target_len = vlen;
+        },
+        false -> {}
+    };
+    match ok_f && nlen == 12 && |slice|::bytes_equal(@block.bytes[f.start..f.middle], "content-type") && vlen <= 64 {
+        true -> {
+            _ = |slice|::copy_range::<u8>(@block.bytes[f.middle..f.end], @mutable slot.content_type[..], 0, 0, vlen);
+            slot.content_type_len = vlen;
+        },
+        false -> {}
+    };
+    transition !has_item {
+        true -> {},
+        false -> extract_hpack_request(block, slot, idx + 1)
+    }
+}
+
+machine serve_http2<State>(
+    flow: @|net|::ConnectedFlow,
+    rt: @mutable ServerRuntime,
+    deadline: u64,
+    state: @mutable State,
+    http_handler: HttpHandler<State>,
+    stats: @mutable ServerStats
+)
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    rt.h2_sess = |h2s|::init();
+    clear_h2_pending(rt, 0);
+    let set_len: u64 = |h2s|::write_server_settings(@mutable rt.tx[..]);
+    let init_ok: bool8 = set_len > 0 && set_len <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..set_len], deadline) == |chan|::OK;
+    transition !init_ok {
+        true -> {},
+        false -> blocks? loop_h2(flow, rt, deadline, state, http_handler, stats)
+    }
+
+    machine loop_h2(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        http_handler: HttpHandler<State>,
+        stats: @mutable ServerStats
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let valid: bool8 = rt.rx_pos <= rt.rx_len && rt.rx_len <= RX_CAP;
+        let base: u64 = rt.rx_pos;
+        let avail: u64 = match valid {
+            true -> rt.rx_len - rt.rx_pos,
+            false -> 0
+        };
+        let ev: |h2s|::ServerEvent = match valid {
+            true -> |h2s|::step_input(@mutable rt.h2_sess, @rt.rx[base..rt.rx_len], @mutable rt.h2_block),
+            false -> |h2s|::ServerEvent {
+                    kind: |h2s|::EV_PROTOCOL_ERROR,
+                    error_code: |h2s|::ERR_PROTOCOL_ERROR,
+                    ..
+                }
+        };
+        let adv_ok: bool8 = valid && ev.consumed <= avail;
+        let keep_going: bool8 = match {
+            !adv_ok -> false,
+            ev.kind == |h2s|::EV_MORE -> {
+                let r: u8 = blocks? fill_app_rx(flow, rt, deadline);
+                r == |chan|::OK
+            },
+            ev.kind == |h2s|::EV_PREFACE_OK || ev.kind == |h2s|::EV_WINDOW_UPDATE || ev.kind == |h2s|::EV_RST_STREAM -> {
+                rt.rx_pos = base + ev.consumed;
+                true
+            },
+            ev.kind == |h2s|::EV_SETTINGS -> {
+                rt.rx_pos = base + ev.consumed;
+                match !ev.end_stream {
+                    true -> {
+                        let w: u64 = |h2s|::write_settings_ack(@mutable rt.tx[..]);
+                        w > 0 && w <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline) == |chan|::OK
+                    },
+                    false -> true
+                }
+            },
+            ev.kind == |h2s|::EV_PING -> {
+                rt.rx_pos = base + ev.consumed;
+                match !ev.end_stream {
+                    true -> {
+                        let w: u64 = |h2s|::write_ping_ack(@mutable rt.tx[..], @ev.ping_data);
+                        w > 0 && w <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline) == |chan|::OK
+                    },
+                    false -> true
+                }
+            },
+            ev.kind == |h2s|::EV_GOAWAY -> {
+                rt.rx_pos = base + ev.consumed;
+                false
+            },
+            ev.kind == |h2s|::EV_PROTOCOL_ERROR || ev.kind == |h2s|::EV_FLOW_ERROR -> {
+                stats.refusals = stats.refusals +| 1;
+                let w: u64 = |h2s|::write_goaway(@mutable rt.h2_sess, @mutable rt.tx[..], ev.error_code);
+                match w > 0 && w <= TX_CAP {
+                    true -> {
+                        _ = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline);
+                    },
+                    false -> {}
+                };
+                false
+            },
+            ev.kind == |h2s|::EV_HEADERS -> {
+                rt.rx_pos = base + ev.consumed;
+                blocks? on_h2_headers(flow, rt, deadline, state, http_handler, stats, ev.stream_id, ev.end_stream)
+            },
+            ev.kind == |h2s|::EV_DATA -> {
+                let d_ok: bool8 = ev.data_offset <= avail && ev.data_length <= avail - ev.data_offset;
+                let res_d: bool8 = match d_ok {
+                    true ->
+                        blocks? on_h2_data(flow, rt, deadline, state, http_handler, stats, ev.stream_id, base + ev.data_offset, ev.data_length, ev.end_stream),
+                    false -> false
+                };
+                rt.rx_pos = base + ev.consumed;
+                res_d
+            },
+            _ -> false
+        };
+        transition keep_going {
+            true -> blocks? loop_h2(flow, rt, deadline, state, http_handler, stats),
+            false -> {}
+        }
+    }
+
+    machine on_h2_headers(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        http_handler: HttpHandler<State>,
+        stats: @mutable ServerStats,
+        stream_id: u64,
+        end_stream: bool8
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let existing: u64 = find_h2_slot(rt, stream_id, 0);
+        let slot_idx: u64 = match existing < MAX_H2_PENDING {
+            true -> existing,
+            false -> find_free_h2_slot(rt, 0)
+        };
+        let ok: bool8 = match slot_idx < MAX_H2_PENDING && rt.h2_block.count <= 128 {
+            false -> {
+                let w: u64 = |h2s|::write_rst_stream(@mutable rt.h2_sess, @mutable rt.tx[..], stream_id, |h2s|::ERR_PROTOCOL_ERROR);
+                match w > 0 && w <= TX_CAP {
+                    true -> blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline) == |chan|::OK,
+                    false -> false
+                }
+            },
+            true -> {
+                match existing == MAX_H2_PENDING {
+                    true -> {
+                        rt.h2_pending[slot_idx].active = true;
+                        rt.h2_pending[slot_idx].stream_id = stream_id;
+                        rt.h2_pending[slot_idx].method_len = 0;
+                        rt.h2_pending[slot_idx].target_len = 0;
+                        rt.h2_pending[slot_idx].content_type_len = 0;
+                        rt.h2_pending[slot_idx].body_len = 0;
+                    },
+                    false -> {}
+                };
+                extract_hpack_request(@rt.h2_block, @mutable rt.h2_pending[slot_idx], 0);
+                match end_stream {
+                    true -> blocks? finish_h2_stream(flow, rt, deadline, state, http_handler, stats, slot_idx),
+                    false -> true
+                }
+            }
+        };
+        ok
+    }
+
+    machine on_h2_data(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        http_handler: HttpHandler<State>,
+        stats: @mutable ServerStats,
+        stream_id: u64,
+        data_abs_off: u64,
+        data_len: u64,
+        end_stream: bool8
+    ) -> bool8
+        requires data_abs_off <= RX_CAP && data_len <= RX_CAP - data_abs_off
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let slot_idx: u64 = find_h2_slot(rt, stream_id, 0);
+        let ok: bool8 = match slot_idx < MAX_H2_PENDING {
+            false -> true,
+            true -> {
+                let cur: u64 = rt.h2_pending[slot_idx].body_len;
+                let fits: bool8 = cur <= H2_BODY_CAP && data_len <= H2_BODY_CAP - cur;
+                match fits && data_len > 0 {
+                    true -> {
+                        _ = |slice|::copy_range::<u8>(
+                            @rt.rx[data_abs_off..(data_abs_off + data_len)],
+                            @mutable rt.h2_pending[slot_idx].body[..],
+                            0,
+                            cur,
+                            data_len
+                        );
+                        rt.h2_pending[slot_idx].body_len = cur + data_len;
+                    },
+                    false -> {}
+                };
+                match {
+                    !fits -> {
+                        rt.h2_pending[slot_idx].active = false;
+                        let w: u64 = |h2s|::write_rst_stream(@mutable rt.h2_sess, @mutable rt.tx[..], stream_id, |h2s|::ERR_FLOW_CONTROL_ERROR);
+                        w > 0 && w <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..w], deadline) == |chan|::OK
+                    },
+                    end_stream -> blocks? finish_h2_stream(flow, rt, deadline, state, http_handler, stats, slot_idx),
+                    _ -> true
+                }
+            }
+        };
+        ok
+    }
+
+    machine finish_h2_stream(
+        flow: @|net|::ConnectedFlow,
+        rt: @mutable ServerRuntime,
+        deadline: u64,
+        state: @mutable State,
+        http_handler: HttpHandler<State>,
+        stats: @mutable ServerStats,
+        slot_idx: u64
+    ) -> bool8
+        requires slot_idx < MAX_H2_PENDING
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        stats.http2_requests = stats.http2_requests +| 1;
+        let slot: H2PendingStream = rt.h2_pending[slot_idx];
+        rt.h2_pending[slot_idx].active = false;
+        let mlen: u64 = match slot.method_len <= 16 {
+            true -> slot.method_len,
+            false -> 0
+        };
+        let tlen: u64 = match slot.target_len <= 256 {
+            true -> slot.target_len,
+            false -> 0
+        };
+        let ctlen: u64 = match slot.content_type_len <= 64 {
+            true -> slot.content_type_len,
+            false -> 0
+        };
+        let blen: u64 = match slot.body_len <= H2_BODY_CAP {
+            true -> slot.body_len,
+            false -> 0
+        };
+        let info: RequestInfo = RequestInfo {
+            protocol: PROTO_HTTP2,
+            stream_id: slot.stream_id,
+            cipher_suite: rt.tls_buf.conn.cipher_suite,
+            negotiated_group: rt.tls_buf.conn.negotiated_group
+        };
+        let spec: ResponseSpec = invoke http_handler(
+            state,
+            @info,
+            @slot.method[0..mlen],
+            @slot.target [0..tlen],
+            @slot.content_type[0..ctlen],
+            @slot.body[0..blen],
+            @mutable rt.resp_body[..]
+        );
+        let st_digits: [u8; 3] = status_digits3(spec.status_code);
+        let rct_len: u64 = match spec.content_type_len <= 64 {
+            true -> spec.content_type_len,
+            false -> 0
+        };
+        let rbody_len: u64 = match spec.body_len <= BODY_CAP {
+            true -> spec.body_len,
+            false -> 0
+        };
+        let has_trailer: bool8 = spec.trailer_name_len > 0 && spec.trailer_name_len <= 32 && spec.trailer_value_len <= 32;
+        let is_head: bool8 = eq_ci(@slot.method[0..mlen], "HEAD");
+        let hdr_only: bool8 = (is_head || rbody_len == 0) && !has_trailer;
+
+        let hlen: u64 = |h2s|::write_response_headers(@mutable rt.tx[..], slot.stream_id, @st_digits[..], @spec.content_type[0..rct_len], hdr_only);
+        let ok_h: bool8 = hlen > 0 && hlen <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..hlen], deadline) == |chan|::OK;
+        let ok_d: bool8 = match ok_h && !hdr_only && !is_head && rbody_len > 0 {
+            true -> {
+                let d_end: bool8 = !has_trailer;
+                let dlen: u64 = |h2s|::write_response_data(@mutable rt.h2_sess, @mutable rt.tx[..], slot.stream_id, @rt.resp_body[0..rbody_len], d_end);
+                dlen > 0 && dlen <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..dlen], deadline) == |chan|::OK
+            },
+            false -> ok_h
+        };
+        let ok_t: bool8 = match ok_d && has_trailer {
+            true -> {
+                let trlen: u64 = |h2s|::write_trailers(
+                    @mutable rt.h2_sess,
+                    @mutable rt.tx[..],
+                    slot.stream_id,
+                    @spec.trailer_name[0..spec.trailer_name_len],
+                    @spec.trailer_value[0..spec.trailer_value_len]
+                );
+                trlen > 0 && trlen <= TX_CAP && blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.tx[0..trlen], deadline) == |chan|::OK
+            },
+            false -> ok_d
+        };
+        ok_t
+    }
+}
+
+// =========================================================================
+// Connection Accept & Server Entry Points
+// =========================================================================
+machine handle_connection<State>(
+    flow: @|net|::ConnectedFlow,
+    config: @ServerConfig,
+    rt: @mutable ServerRuntime,
+    conn_seq: u64,
+    state: @mutable State,
+    http_handler: HttpHandler<State>,
+    ws_handler: WsHandler<State>,
+    stats: @mutable ServerStats
+)
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let deadline: u64 = |chan|::now() +| config.io_timeout_ms;
+    let ent: |chan|::ServerEntropy = derive_conn_entropy(@config.base_entropy, conn_seq);
+    let hs: u8 = blocks? |chan|::accept_handshake(flow, @config.identity, @ent, deadline, @mutable rt.tls_buf);
+    match hs != |chan|::OK {
+        true -> {
+            stats.handshakes_failed = stats.handshakes_failed +| 1;
+        },
+        false -> {
+            stats.handshakes_ok = stats.handshakes_ok +| 1;
+            rt.rx_pos = 0;
+            rt.rx_len = 0;
+            let is_h2: bool8 = rt.tls_buf.conn.negotiated_alpn_len == 2 && rt.tls_buf.conn.negotiated_alpn[0] == 104u8 && rt.tls_buf.conn.negotiated_alpn[1] == 50u8;
+            match is_h2 {
+                true -> blocks? serve_http2::<State>(flow, rt, deadline, state, http_handler, stats),
+                false -> blocks? serve_http1::<State>(flow, rt, deadline, state, http_handler, ws_handler, stats, 16)
+            };
+            _ = blocks? |chan|::write_close(flow, @mutable rt.tls_buf, deadline);
+        }
+    };
+}
+
+// Run the TLS 1.3 multi-protocol server on an already-bound ListenerSocket until
+// `config.max_connections` have been served or `config.accept_timeout_ms` expires.
+public machine serve_on_listener<State>(
+    listener: @|net|::ListenerSocket,
+    config: @ServerConfig,
+    state: @mutable State,
+    http_handler: HttpHandler<State>,
+    ws_handler: WsHandler<State>
+) -> ServerStats
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable rt: ServerRuntime;
+    mutable stats: ServerStats;
+    stats.status = |chan|::OK;
+    let accept_deadline: u64 = |chan|::now() +| config.accept_timeout_ms;
+    blocks? accept_loop(listener, config, @mutable rt, state, http_handler, ws_handler, @mutable stats, accept_deadline, 0);
+    stats
+
+    machine accept_loop(
+        listener: @|net|::ListenerSocket,
+        config: @ServerConfig,
+        rt: @mutable ServerRuntime,
+        state: @mutable State,
+        http_handler: HttpHandler<State>,
+        ws_handler: WsHandler<State>,
+        stats: @mutable ServerStats,
+        accept_deadline: u64,
+        conn_seq: u64
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let reached_max: bool8 = config.max_connections > 0 && stats.connections_accepted >= config.max_connections;
+        let cont: bool8 = match {
+            reached_max -> false,
+            |chan|::now() >= accept_deadline -> {
+                stats.status = |chan|::TIMEOUT;
+                false
+            },
+            _ -> {
+                let outcome: |net|::FlowOutcome = blocks? |net|::NetworkService::accept_flow(listener);
+                match outcome {
+                    |net|::FlowOutcome::Ok { flow } -> {
+                        stats.connections_accepted = stats.connections_accepted +| 1;
+                        blocks? handle_connection::<State>(@flow, config, rt, conn_seq +| 1, state, http_handler, ws_handler, stats);
+                        _ = blocks? |net|::NetworkService::close_flow(move flow);
+                        true
+                    },
+                    |net|::FlowOutcome::Error { kind } ->
+                        match kind {
+                            |net|::NetworkErrorKind::WouldBlock -> {
+                                let w: u8 = blocks? |chan|::wait_listener(listener, accept_deadline);
+                                match w == |chan|::MORE {
+                                    true -> true,
+                                    false -> {
+                                        stats.status = w;
+                                        false
+                                    }
+                                }
+                            },
+                            |net|::NetworkErrorKind::Interrupted -> true,
+                            |net|::NetworkErrorKind::TimedOut -> {
+                                stats.status = |chan|::TIMEOUT;
+                                false
+                            },
+                            _ -> {
+                                stats.status = |chan|::IO_FAILED;
+                                false
+                            }
+                        }
+                }
+            }
+        };
+        transition cont {
+            true -> blocks? accept_loop(listener, config, rt, state, http_handler, ws_handler, stats, accept_deadline, conn_seq +| 1),
+            false -> {}
+        }
+    }
+}
+
+// Bind a TCP listener at `config.bind_address`, serve up to `config.max_connections` TLS 1.3
+// connections, and close the listener cleanly before returning.
+public machine serve<State>(
+    config: @ServerConfig,
+    state: @mutable State,
+    http_handler: HttpHandler<State>,
+    ws_handler: WsHandler<State>
+) -> ServerStats
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let backlog: u32 = match config.backlog > 0u32 {
+        true -> config.backlog,
+        false -> 16u32
+    };
+    let bound: |net|::ListenerOutcome = blocks? |net|::NetworkService::bind_listener(config.bind_address, backlog);
+    let stats: ServerStats = match bound {
+        |net|::ListenerOutcome::Error { kind } -> ServerStats { status: |chan|::IO_FAILED, .. },
+        |net|::ListenerOutcome::Ok { listener } -> {
+            let st: ServerStats = blocks? serve_on_listener::<State>(@listener, config, state, http_handler, ws_handler);
+            _ = blocks? |net|::NetworkService::close_listener(move listener);
+            st
+        }
+    };
+    stats
+}

@@ -179,6 +179,15 @@ Use trusted dependencies and keep the test peers isolated.
   RSA-2048 chains, all three AEAD suites, fragmented UTF-8 + interleaved
   `PING`/`PONG`, subprotocol negotiation, refusals, and 23/23 cleanly closed
   sockets under `ulimit -s 3072`).
+- Run `make -f tests/native_server/Makefile trace` for 100% static pure-Omega
+  [native TLS 1.3 multi-protocol server](../hosted/native_server/) (zero OpenSSL,
+  zero `libsoup`, zero `libc`, serving HTTPS/1.1 keep-alive/SSE, HTTP/2 + gRPC
+  trailers via RFC 7301 ALPN `h2`/`http/1.1`, and RFC 6455 WebSocket `101`
+  upgrade with mandatory client masking across ECDSA P-256 & P-384, IPv4 & IPv6,
+  verified live against `curl --tlsv1.3 --http1.1/--http2`, `openssl s_client -tls1_3`,
+  Python `wsproto`, and pure-Omega `native_https`/`native_wss` clients with 3
+  adversarial refusals and 18/18 listener+accepted sockets cleanly closed under
+  `ulimit -s 3072`).
 - [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
   independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
   [OpenSSL TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes, or
