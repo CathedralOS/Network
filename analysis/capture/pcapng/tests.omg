@@ -944,3 +944,141 @@ machine clock_drift_calibration()
     let ok_refs: [u64; 3] = [t0_ref, t0_ref + 1000u64, t0_ref + 2000u64];
     check(!|order|::estimate_ols_drift(@ok_refs[..], @bad_caps[..], 3).ok);
 }
+
+machine piecewise_step_jump_calibration()
+    satisfies PcapngTests::run
+{
+    let t0_ref: u64 = 1700000000000000000u64;
+    let t0_cap: u64 = 1700000005000000000u64; // capture initially +5 s ahead (offset = -5 s)
+    let hour: u64 = 3600000000000u64;
+
+    // 1. Smooth +50 ppm affine drift across 6 points: must NOT trigger a false step jump.
+    let smooth_refs: [u64; 6] = [
+        t0_ref,
+        t0_ref + hour + 180000000u64,
+        t0_ref + 2 * hour + 360000000u64,
+        t0_ref + 3 * hour + 540000000u64,
+        t0_ref + 4 * hour + 720000000u64,
+        t0_ref + 5 * hour + 900000000u64
+    ];
+    let smooth_caps: [u64; 6] = [
+        t0_cap,
+        t0_cap + hour,
+        t0_cap + 2 * hour,
+        t0_cap + 3 * hour,
+        t0_cap + 4 * hour,
+        t0_cap + 5 * hour
+    ];
+    let smooth_pw: |order|::PiecewiseCalibrationResult = |order|::detect_clock_step_jump(
+        @smooth_refs[..],
+        @smooth_caps[..],
+        6,
+        |order|::DEFAULT_JUMP_THRESHOLD_NS
+    );
+    check(smooth_pw.ok && !smooth_pw.has_jump && smooth_pw.pairs == 6 && smooth_pw.jump_index == 0 && smooth_pw.step_ns == 0i64);
+    check(smooth_pw.before.offset_ns == -5000000000i64 && smooth_pw.before.drift_ppb == 50000i64 && smooth_pw.max_residual_ns == 0u64);
+
+    // 2. Forward NTP step jump (+2.5 s) between pair 2 and pair 3, with +50 ppm drift before and +20 ppm after.
+    let jump_fwd: u64 = 2500000000u64;
+    let fwd_refs: [u64; 6] = [
+        t0_ref,
+        t0_ref + hour + 180000000u64,
+        t0_ref + 2 * hour + 360000000u64,
+        t0_ref + 3 * hour + 540000000u64,
+        t0_ref + 4 * hour + 612000000u64, // +72 ms over 1 h = +20,000 ppb
+        t0_ref + 5 * hour + 684000000u64
+    ];
+    let fwd_caps: [u64; 6] = [
+        t0_cap,
+        t0_cap + hour,
+        t0_cap + 2 * hour,
+        t0_cap + 3 * hour + jump_fwd,
+        t0_cap + 4 * hour + jump_fwd,
+        t0_cap + 5 * hour + jump_fwd
+    ];
+    let fwd_pw: |order|::PiecewiseCalibrationResult = |order|::detect_clock_step_jump(@fwd_refs[..], @fwd_caps[..], 6, |order|::DEFAULT_JUMP_THRESHOLD_NS);
+    check(fwd_pw.ok && fwd_pw.has_jump && fwd_pw.pairs == 6 && fwd_pw.jump_index == 3);
+    check(fwd_pw.before.drift_ppb == 50000i64 && fwd_pw.after.drift_ppb == 20000i64);
+    check(fwd_pw.before.anchor_ns == fwd_caps[0] && fwd_pw.after.anchor_ns == fwd_caps[3]);
+    check(fwd_pw.max_residual_ns == 0u64);
+    // Projected forward step matches +2.5 s within 20 ms (drift over the 1 h gap is tiny compared to 2.5 s).
+    check(fwd_pw.step_ns >= 2499000000i64 && fwd_pw.step_ns <= 2501000000i64);
+
+    // 3. Backward NTP step jump (-10 s causing raw cap_ns[2] < cap_ns[1]!), with -25 ppm drift across both halves.
+    let step_back: u64 = 10000000000u64;
+    let sec5: u64 = 5000000000u64;
+    let bwd_refs: [u64; 5] = [
+        t0_ref,
+        t0_ref + sec5 - 125000u64, // -25 ppm * 5 s = -125 us
+        t0_ref + 2 * sec5 - 250000u64,
+        t0_ref + 3 * sec5 - 375000u64,
+        t0_ref + 4 * sec5 - 500000u64
+    ];
+    let bwd_caps: [u64; 5] = [
+        t0_cap,
+        t0_cap + sec5,
+        t0_cap + 2 * sec5 - step_back, // steps BACKWARD below t0_cap + sec5!
+        t0_cap + 3 * sec5 - step_back,
+        t0_cap + 4 * sec5 - step_back
+    ];
+    // Global single-segment OLS fails because bwd_caps[2] < bwd_caps[1], while piecewise recovers exact jump!
+    check(!|order|::estimate_ols_drift(@bwd_refs[..], @bwd_caps[..], 5).ok);
+    let bwd_pw: |order|::PiecewiseCalibrationResult = |order|::detect_clock_step_jump(@bwd_refs[..], @bwd_caps[..], 5, |order|::DEFAULT_JUMP_THRESHOLD_NS);
+    check(bwd_pw.ok && bwd_pw.has_jump && bwd_pw.pairs == 5 && bwd_pw.jump_index == 2);
+    check(bwd_pw.before.drift_ppb == -25000i64 && bwd_pw.after.drift_ppb == -25000i64);
+    check(bwd_pw.max_residual_ns == 0u64);
+    check(bwd_pw.step_ns <= -9999000000i64 && bwd_pw.step_ns >= -10001000000i64);
+
+    // 4. Applying piecewise model recovers exact reference timestamps on both sides of the jump.
+    let pre_raw: |order|::Instant = |order|::instant(|rec|::Record { has_time: true, resolution: 9, timestamp: fwd_caps[1], offset_seconds: 0i64,.. });
+    let post_raw: |order|::Instant = |order|::instant(|rec|::Record { has_time: true, resolution: 9, timestamp: fwd_caps[4], offset_seconds: 0i64,.. });
+    match fwd_pw.ok && |order|::valid_clock_model(@fwd_pw.before) && |order|::valid_clock_model(@fwd_pw.after) {
+        true -> {
+            let pre_cal: |order|::Instant = |order|::apply_piecewise_clock_model(pre_raw, @fwd_pw, fwd_caps[3]);
+            let post_cal: |order|::Instant = |order|::apply_piecewise_clock_model(post_raw, @fwd_pw, fwd_caps[3]);
+            check(|order|::instant_to_unix_ns(@pre_cal) == fwd_refs[1]);
+            check(|order|::instant_to_unix_ns(@post_cal) == fwd_refs[4]);
+        },
+        false -> check(false)
+    };
+
+    // 5. Explicit segment selector recovers overlapping backward-stepped timestamps accurately.
+    let bwd_post_raw: |order|::Instant = |order|::instant(|rec|::Record { has_time: true, resolution: 9, timestamp: bwd_caps[2], offset_seconds: 0i64,.. });
+    match bwd_pw.ok && |order|::valid_clock_model(@bwd_pw.before) && |order|::valid_clock_model(@bwd_pw.after) {
+        true -> {
+            let bwd_post_cal: |order|::Instant = |order|::apply_piecewise_clock_model_at(bwd_post_raw, @bwd_pw, true);
+            check(|order|::instant_to_unix_ns(@bwd_post_cal) == bwd_refs[2]);
+        },
+        false -> check(false)
+    };
+
+    // 6. High threshold suppresses jump detection and falls back to global fit when single OLS is valid;
+    //    adversarial non-monotonic references or double backward steps fail closed.
+    let suppressed: |order|::PiecewiseCalibrationResult = |order|::detect_clock_step_jump(
+        @fwd_refs[..],
+        @fwd_caps[..],
+        6,
+        5000000000u64 // 5 s threshold > 2.5 s jump
+    );
+    check(suppressed.ok && !suppressed.has_jump && suppressed.jump_index == 0 && suppressed.step_ns == 0i64);
+    let bad_ref_order: [u64; 4] = [t0_ref, t0_ref + 2000u64, t0_ref + 1000u64, t0_ref + 3000u64];
+    let ok_cap4: [u64; 4] = [t0_cap, t0_cap + 1000u64, t0_cap + 2000u64, t0_cap + 3000u64];
+    check(!|order|::detect_clock_step_jump(@bad_ref_order[..], @ok_cap4[..], 4, |order|::DEFAULT_JUMP_THRESHOLD_NS).ok);
+    let dbl_bwd_caps: [u64; 6] = [
+        t0_cap,
+        t0_cap + sec5,
+        t0_cap + 2 * sec5 - step_back,
+        t0_cap + 3 * sec5 - step_back,
+        t0_cap + 4 * sec5 - 2 * step_back,
+        t0_cap + 5 * sec5 - 2 * step_back
+    ];
+    let dbl_refs: [u64; 6] = [
+        t0_ref,
+        t0_ref + sec5,
+        t0_ref + 2 * sec5,
+        t0_ref + 3 * sec5,
+        t0_ref + 4 * sec5,
+        t0_ref + 5 * sec5
+    ];
+    check(!|order|::detect_clock_step_jump(@dbl_refs[..], @dbl_bwd_caps[..], 6, |order|::DEFAULT_JUMP_THRESHOLD_NS).ok);
+}

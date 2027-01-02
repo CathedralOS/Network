@@ -396,6 +396,20 @@ public data CalibrationResult [copy] {
     # 4 max_residual_ns: u64;
 }
 
+// Default residual / step threshold (1 ms) for piecewise NTP clock-step detection.
+public const DEFAULT_JUMP_THRESHOLD_NS: u64 = 1000000u64;
+
+public data PiecewiseCalibrationResult [copy] {
+    # 1 ok: bool8;
+    # 2 has_jump: bool8;
+    # 3 pairs: u64;
+    # 4 jump_index: u64;
+    # 5 step_ns: i64;
+    # 6 before: ClockModel;
+    # 7 after: ClockModel;
+    # 8 max_residual_ns: u64;
+}
+
 public machine identity_clock_model(
 ) -> ClockModel
     ensures result.offset_ns == 0i64 && result.drift_ppb == 0i64 && result.anchor_ns == 0u64
@@ -1335,4 +1349,363 @@ public machine estimate_ols_drift(
         };
         max_residual_loop(ref_ns, cap_ns, count, model, idx + 1, next_worst)
     }
+}
+
+machine failed_piecewise(
+) -> PiecewiseCalibrationResult
+    ensures !result.ok
+        && !result.has_jump
+        && result.pairs == 0
+        && result.jump_index == 0
+        && result.step_ns == 0i64
+        && result.before.offset_ns == 0i64
+        && result.before.drift_ppb == 0i64
+        && result.before.anchor_ns == 0u64
+        && result.after.offset_ns == 0i64
+        && result.after.drift_ppb == 0i64
+        && result.after.anchor_ns == 0u64
+        && result.max_residual_ns == 0
+    reaches none
+{
+    let id: ClockModel = identity_clock_model();
+    PiecewiseCalibrationResult {
+        ok: false,
+        has_jump: false,
+        pairs: 0,
+        jump_index: 0,
+        step_ns: 0i64,
+        before: id,
+        after: id,
+        max_residual_ns: 0
+    }
+}
+
+// Detect a piecewise NTP/system clock step discontinuity across `2 <= count <= 64`
+// synchronization pairs `(ref_ns[i], cap_ns[i])` with strictly increasing `ref_ns`.
+// Handles both forward clock steps (excessive global OLS residual) and backward clock
+// steps (where raw capture timestamps step backwards across the discontinuity).
+// When a valid split `2 <= k <= count - 2` fits both sides within `threshold_ns`
+// with a step discontinuity larger than `threshold_ns`, reports `has_jump = true`,
+// `jump_index = k`, signed `step_ns` (+ = capture stepped forward, - = backward),
+// and both pre-jump (`before`) and post-jump (`after`) affine ClockModels.
+public machine detect_clock_step_jump(
+    ref_ns: @[u64],
+    cap_ns: @[u64],
+    count: u64,
+    threshold_ns: u64
+) -> PiecewiseCalibrationResult
+    requires count <= ref_ns.length && count <= cap_ns.length
+    ensures !result.ok
+        || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && count >= 2 && count <= MAX_CALIBRATION_PAIRS && result.pairs == count)
+    ensures !result.has_jump || (result.ok && result.jump_index >= 2 && result.jump_index <= MAX_CALIBRATION_PAIRS && result.jump_index + 2 <= count)
+    ensures result.has_jump || (result.jump_index == 0 && result.step_ns == 0i64)
+    ensures result.ok || (!result.has_jump && result.pairs == 0 && result.jump_index == 0 && result.step_ns == 0i64 && result.max_residual_ns == 0)
+    reaches none
+{
+    transition count < 2 || count > MAX_CALIBRATION_PAIRS {
+        true -> failed_piecewise(),
+        false -> check_ref_mono(ref_ns, cap_ns, count, threshold_ns)
+    }
+
+    machine check_ref_mono(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        threshold_ns: u64
+    ) -> PiecewiseCalibrationResult
+        requires count >= 2 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length
+        ensures !result.ok || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && result.pairs == count)
+        ensures !result.has_jump || (result.ok && result.jump_index >= 2 && result.jump_index <= MAX_CALIBRATION_PAIRS && result.jump_index + 2 <= count)
+        ensures result.has_jump || (result.jump_index == 0 && result.step_ns == 0i64)
+        ensures result.ok || (!result.has_jump && result.pairs == 0 && result.jump_index == 0 && result.step_ns == 0i64 && result.max_residual_ns == 0)
+        reaches none
+    {
+        let mono: bool8 = ref_strictly_increasing(ref_ns, count, 1);
+        transition !mono {
+            true -> failed_piecewise(),
+            false -> try_single(ref_ns, cap_ns, count, threshold_ns)
+        }
+    }
+
+    machine ref_strictly_increasing(
+        ref_ns: @[u64],
+        count: u64,
+        idx: u64
+    ) -> bool8
+        requires count >= 2 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && idx >= 1 && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        let ok: bool8 = match idx < count {
+            true -> ref_ns[idx] > ref_ns[idx - 1],
+            false -> true
+        };
+        transition {
+            idx >= count -> true,
+            !ok -> false,
+            _ -> ref_strictly_increasing(ref_ns, count, idx + 1)
+        }
+    }
+
+    machine wrap_single(
+        single: CalibrationResult,
+        count: u64
+    ) -> PiecewiseCalibrationResult
+        requires single.ok && valid_clock_model(@single.model) && single.pairs == count && count >= 2 && count <= MAX_CALIBRATION_PAIRS
+        ensures result.ok
+            && !result.has_jump
+            && valid_clock_model(@result.before)
+            && valid_clock_model(@result.after)
+            && result.pairs == count
+            && result.jump_index == 0
+            && result.step_ns == 0i64
+        reaches none
+    {
+        PiecewiseCalibrationResult {
+            ok: true,
+            has_jump: false,
+            pairs: count,
+            jump_index: 0,
+            step_ns: 0i64,
+            before: single.model,
+            after: single.model,
+            max_residual_ns: single.max_residual_ns
+        }
+    }
+
+    machine try_single(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        threshold_ns: u64
+    ) -> PiecewiseCalibrationResult
+        requires count >= 2 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length
+        ensures !result.ok || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && result.pairs == count)
+        ensures !result.has_jump || (result.ok && result.jump_index >= 2 && result.jump_index <= MAX_CALIBRATION_PAIRS && result.jump_index + 2 <= count)
+        ensures result.has_jump || (result.jump_index == 0 && result.step_ns == 0i64)
+        ensures result.ok || (!result.has_jump && result.pairs == 0 && result.jump_index == 0 && result.step_ns == 0i64 && result.max_residual_ns == 0)
+        reaches none
+    {
+        let single: CalibrationResult = estimate_ols_drift(ref_ns, cap_ns, count);
+        let id: ClockModel = identity_clock_model();
+        transition {
+            single.ok && (count < 4 || single.max_residual_ns <= threshold_ns) -> wrap_single(single, count),
+            count < 4 -> failed_piecewise(),
+            _ -> scan_splits(ref_ns, cap_ns, count, threshold_ns, single, 2, false, 0, 0xffffffffffffffffu64, id, id)
+        }
+    }
+
+    machine scan_splits(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        threshold_ns: u64,
+        single: CalibrationResult,
+        split: u64,
+        found: bool8,
+        best_split: u64,
+        best_res: u64,
+        best_before: ClockModel,
+        best_after: ClockModel
+    ) -> PiecewiseCalibrationResult
+        requires count >= 4
+            && count <= MAX_CALIBRATION_PAIRS
+            && count <= ref_ns.length
+            && count <= cap_ns.length
+            && split >= 2
+            && split <= count - 1
+            && (!found || (best_split >= 2 && best_split <= MAX_CALIBRATION_PAIRS && best_split + 2 <= count && valid_clock_model(@best_before) && valid_clock_model(@best_after)))
+            && (!single.ok || (valid_clock_model(@single.model) && single.pairs == count))
+        ensures !result.ok || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && result.pairs == count)
+        ensures !result.has_jump || (result.ok && result.jump_index >= 2 && result.jump_index <= MAX_CALIBRATION_PAIRS && result.jump_index + 2 <= count)
+        ensures result.has_jump || (result.jump_index == 0 && result.step_ns == 0i64)
+        ensures result.ok || (!result.has_jump && result.pairs == 0 && result.jump_index == 0 && result.step_ns == 0i64 && result.max_residual_ns == 0)
+        terminates by (count - 1) - split
+        reaches none
+    {
+        transition split + 2 > count {
+            true -> finish_splits(ref_ns, cap_ns, count, threshold_ns, single, found, best_split, best_res, best_before, best_after),
+            false -> eval_split(ref_ns, cap_ns, count, threshold_ns, single, split, found, best_split, best_res, best_before, best_after)
+        }
+    }
+
+    machine eval_split(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        threshold_ns: u64,
+        single: CalibrationResult,
+        split: u64,
+        found: bool8,
+        best_split: u64,
+        best_res: u64,
+        best_before: ClockModel,
+        best_after: ClockModel
+    ) -> PiecewiseCalibrationResult
+        requires count >= 4
+            && count <= MAX_CALIBRATION_PAIRS
+            && count <= ref_ns.length
+            && count <= cap_ns.length
+            && split >= 2
+            && split <= MAX_CALIBRATION_PAIRS
+            && split + 2 <= count
+            && (!found || (best_split >= 2 && best_split <= MAX_CALIBRATION_PAIRS && best_split + 2 <= count && valid_clock_model(@best_before) && valid_clock_model(@best_after)))
+            && (!single.ok || (valid_clock_model(@single.model) && single.pairs == count))
+        ensures !result.ok || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && result.pairs == count)
+        ensures !result.has_jump || (result.ok && result.jump_index >= 2 && result.jump_index <= MAX_CALIBRATION_PAIRS && result.jump_index + 2 <= count)
+        ensures result.has_jump || (result.jump_index == 0 && result.step_ns == 0i64)
+        ensures result.ok || (!result.has_jump && result.pairs == 0 && result.jump_index == 0 && result.step_ns == 0i64 && result.max_residual_ns == 0)
+        terminates by (count - 1) - split
+        reaches none
+    {
+        let left: CalibrationResult = estimate_ols_drift(@ref_ns[0..split], @cap_ns[0..split], split);
+        let right: CalibrationResult = estimate_ols_drift(@ref_ns[split..count], @cap_ns[split..count], count - split);
+        let both_ok: bool8 = left.ok && right.ok;
+        let cand_res: u64 = match left.max_residual_ns >= right.max_residual_ns {
+            true -> left.max_residual_ns,
+            false -> right.max_residual_ns
+        };
+        let better: bool8 = both_ok && (!found || cand_res < best_res);
+        transition better {
+            true -> scan_splits(ref_ns, cap_ns, count, threshold_ns, single, split + 1, true, split, cand_res, left.model, right.model),
+            false -> scan_splits(ref_ns, cap_ns, count, threshold_ns, single, split + 1, found, best_split, best_res, best_before, best_after)
+        }
+    }
+
+    machine finish_splits(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        threshold_ns: u64,
+        single: CalibrationResult,
+        found: bool8,
+        best_split: u64,
+        best_res: u64,
+        best_before: ClockModel,
+        best_after: ClockModel
+    ) -> PiecewiseCalibrationResult
+        requires count >= 4
+            && count <= MAX_CALIBRATION_PAIRS
+            && count <= ref_ns.length
+            && count <= cap_ns.length
+            && (!found || (best_split >= 2 && best_split <= MAX_CALIBRATION_PAIRS && best_split + 2 <= count && valid_clock_model(@best_before) && valid_clock_model(@best_after)))
+            && (!single.ok || (valid_clock_model(@single.model) && single.pairs == count))
+        ensures !result.ok || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && result.pairs == count)
+        ensures !result.has_jump || (result.ok && result.jump_index >= 2 && result.jump_index <= MAX_CALIBRATION_PAIRS && result.jump_index + 2 <= count)
+        ensures result.has_jump || (result.jump_index == 0 && result.step_ns == 0i64)
+        ensures result.ok || (!result.has_jump && result.pairs == 0 && result.jump_index == 0 && result.step_ns == 0i64 && result.max_residual_ns == 0)
+        reaches none
+    {
+        transition found {
+            true -> evaluate_jump(ref_ns, cap_ns, count, threshold_ns, single, best_split, best_res, best_before, best_after),
+            false -> fallback_single(single, count)
+        }
+    }
+
+    machine fallback_single(
+        single: CalibrationResult,
+        count: u64
+    ) -> PiecewiseCalibrationResult
+        requires count >= 4 && count <= MAX_CALIBRATION_PAIRS && (!single.ok || (valid_clock_model(@single.model) && single.pairs == count))
+        ensures !result.ok || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && result.pairs == count)
+        ensures !result.has_jump && result.jump_index == 0 && result.step_ns == 0i64
+        ensures result.ok || (result.pairs == 0 && result.max_residual_ns == 0)
+        reaches none
+    {
+        transition single.ok {
+            true -> wrap_single(single, count),
+            false -> failed_piecewise()
+        }
+    }
+
+    machine evaluate_jump(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        threshold_ns: u64,
+        single: CalibrationResult,
+        best_split: u64,
+        best_res: u64,
+        best_before: ClockModel,
+        best_after: ClockModel
+    ) -> PiecewiseCalibrationResult
+        requires count >= 4
+            && count <= MAX_CALIBRATION_PAIRS
+            && count <= ref_ns.length
+            && count <= cap_ns.length
+            && best_split >= 2
+            && best_split <= MAX_CALIBRATION_PAIRS
+            && best_split + 2 <= count
+            && valid_clock_model(@best_before)
+            && valid_clock_model(@best_after)
+            && (!single.ok || (valid_clock_model(@single.model) && single.pairs == count))
+        ensures !result.ok || (valid_clock_model(@result.before) && valid_clock_model(@result.after) && result.pairs == count)
+        ensures !result.has_jump || (result.ok && result.jump_index >= 2 && result.jump_index <= MAX_CALIBRATION_PAIRS && result.jump_index + 2 <= count)
+        ensures result.has_jump || (result.jump_index == 0 && result.step_ns == 0i64)
+        ensures result.ok || (!result.has_jump && result.pairs == 0 && result.jump_index == 0 && result.step_ns == 0i64 && result.max_residual_ns == 0)
+        reaches none
+    {
+        // Project the pre-jump clock forward by the reference interval across the discontinuity
+        // so both forward and backward NTP step jumps compute exact signed magnitude:
+        //   step_ns = eff_before(cap_prev + ref_gap) - eff_after(cap_split)
+        // Positive step_ns means the capture clock stepped forward; negative means backward.
+        let ref_gap: u64 = ref_ns[best_split] -| ref_ns[best_split - 1];
+        let cap_est: u64 = cap_ns[best_split - 1] +| ref_gap;
+        let eff_before: i64 = effective_offset_ns(cap_est, @best_before);
+        let eff_after: i64 = effective_offset_ns(cap_ns[best_split], @best_after);
+        let step_ns: i64 = sat_sub_i64(eff_before, eff_after);
+        let step_mag: u64 = match step_ns < 0i64 {
+            true -> abs_i64(step_ns),
+            false -> step_ns as u64
+        };
+        let improves: bool8 = !single.ok || best_res < single.max_residual_ns;
+        let accept_jump: bool8 = best_res <= threshold_ns && improves && step_mag > threshold_ns;
+        transition accept_jump {
+            true ->
+                PiecewiseCalibrationResult {
+                    ok: true,
+                    has_jump: true,
+                    pairs: count,
+                    jump_index: best_split,
+                    step_ns: step_ns,
+                    before: best_before,
+                    after: best_after,
+                    max_residual_ns: best_res
+                },
+            false -> fallback_single(single, count)
+        }
+    }
+}
+
+// Apply a validated PiecewiseCalibrationResult to an Instant with an explicit segment
+// selector (`after_jump == false` uses `before`, `after_jump == true` uses `after`),
+// supporting backward NTP steps where post-jump raw timestamps overlap pre-jump ones.
+public machine apply_piecewise_clock_model_at(
+    inst: Instant,
+    pw: @PiecewiseCalibrationResult,
+    after_jump: bool8
+) -> Instant
+    requires pw.ok && valid_clock_model(@pw.before) && valid_clock_model(@pw.after)
+    ensures result.valid == inst.valid
+    reaches none
+{
+    transition pw.has_jump && after_jump {
+        true -> apply_clock_model(inst, @pw.after),
+        false -> apply_clock_model(inst, @pw.before)
+    }
+}
+
+// Apply a validated PiecewiseCalibrationResult using a monotonic capture-timestamp
+// split boundary (`raw_ns >= split_cap_ns` selects `after`; earlier uses `before`).
+public machine apply_piecewise_clock_model(
+    inst: Instant,
+    pw: @PiecewiseCalibrationResult,
+    split_cap_ns: u64
+) -> Instant
+    requires pw.ok && valid_clock_model(@pw.before) && valid_clock_model(@pw.after)
+    ensures result.valid == inst.valid
+    reaches none
+{
+    let after: bool8 = pw.has_jump && inst.valid && instant_to_unix_ns(@inst) >= split_cap_ns;
+    apply_piecewise_clock_model_at(inst, pw, after)
 }
