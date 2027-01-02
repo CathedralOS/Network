@@ -63,6 +63,16 @@ Choose the narrowest entry that fits the application.
   static ELF against live `dnsmasq`, `nginx`, OpenSSL 3, and `aioquic` over
   2-cert ECDSA P-256, ECDSA P-384, and RSA-2048 chains in
   [tests/native_dns](../tests/native_dns/)).
+- **Pure-Omega static proxy client — SOCKS5, HTTP CONNECT & nested TLS 1.3-in-TLS 1.3 HTTPS CONNECT (zero OpenSSL, zero `libsoup`, zero `libc`):**
+  Use [native proxy](native_proxy/) (RFC 1928/1929 SOCKS5 `NO_AUTH`/`USERPASS`
+  over IPv4/Domain/IPv6, RFC 9110 §9.3.6 plaintext HTTP `CONNECT` anonymous &
+  Basic auth, and true nested TLS 1.3-in-TLS 1.3 encrypted HTTPS `CONNECT` over
+  a single TCP socket with independent proxy & origin trust anchors and HTTP/1.1
+  + HTTP/2 `ALPN h2` directly over [native HTTPS](native_https/),
+  [clients/socks5](../clients/socks5/), [clients/http/tunnel.omg](../clients/http/tunnel.omg),
+  and [clients/tls13](../clients/tls13/) with zero `ForeignCodeExecution` and
+  zero `FilesystemContentRead`, verified as a 100% static ELF across 18 live
+  `nginx` + proxy peer cases in [tests/native_proxy](../tests/native_proxy/)).
 - **First-party libsoup-free HTTPS (OpenSSL 3 TLS):** Use [unified HTTPS](unified/)
   (full-method streaming HTTP/1.1 + HTTP/2 directly over [tls_flow](tls_flow/)
   with zero `libsoup-3.0`/`libglib-2.0` linkage, verified in
@@ -74,6 +84,7 @@ Choose the narrowest entry that fits the application.
 | Caller needs | Entry |
 | --- | --- |
 | Full-method streaming HTTPS with zero OpenSSL and zero `libsoup` | [Native HTTPS](native_https/) over [clients/tls13](../clients/tls13/) and [racing](racing/) |
+| Pure-Omega proxy tunneling (SOCKS5, HTTP CONNECT, nested TLS 1.3-in-TLS 1.3 HTTPS CONNECT) with zero OpenSSL and zero `libsoup` | [Native proxy](native_proxy/) over [clients/socks5](../clients/socks5/), [clients/http/tunnel.omg](../clients/http/tunnel.omg), [clients/tls13](../clients/tls13/), and [native HTTPS](native_https/) |
 | Pure-Omega HTTP/3 with zero `libquiche` and zero OpenSSL | [Native HTTP/3](native_http3/) over [clients/quic_native](../clients/quic_native/) and [protocols/http3](../protocols/http3/) |
 | Pure-Omega HTTP/3 over QUIC v1 server with zero `libquiche` and zero OpenSSL | [Native HTTP/3 server](native_http3_server/) over [clients/quic_native](../clients/quic_native/) and [protocols/http3](../protocols/http3/) |
 | Pure-Omega MQTT 3.1.1 & 5.0 over TLS 1.3 with zero OpenSSL | [Native MQTT](native_mqtt/) over [tls13_channel](native_https/tls13_channel.omg) and [clients/mqtt](../clients/mqtt/) |

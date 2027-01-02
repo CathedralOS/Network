@@ -1,0 +1,835 @@
+// 18-case live verification of 100% pure-Omega static `hosted/native_proxy`:
+//   - SOCKS5 NO_AUTH & USERPASS (ATYP_IPV4, ATYP_DOMAIN, ATYP_IPV6) -> live nginx TLS 1.3 H1 & H2
+//   - Plaintext HTTP/1.1 CONNECT (anonymous & Basic auth) -> live nginx TLS 1.3 H1 & H2
+//   - Encrypted HTTPS CONNECT (true nested TLS 1.3-in-TLS 1.3 with independent P-256 proxy CA
+//     and P-384 origin CA!) -> live nginx TLS 1.3 H1 & H2 POST 2 KiB echo
+//   - Refusal paths: bad SOCKS5 creds, missing SOCKS5 creds, SOCKS5 conn refused, HTTP 407/403,
+//     wrong proxy CA (outer TLS failure), wrong origin CA (inner TLS failure), pre-contact grant mismatch.
+//
+// Usage:
+//   native_proxy_fixture <proxy_p256_ca_hex> <origin_p384_ca_hex> <wrong_p256_hex> <wrong_p384_hex> <utc_secs>
+use {network_native_https}/client.omg as https;
+use {network_native_proxy}/client.omg as proxy;
+use {network_racing}/race.omg;
+use {network_tls13}/handshake.omg as tls;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg as clock;
+
+machine read_arg(
+    index: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |io|::ProcessArguments
+{
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buf);
+    let out: u64 = match r {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= buf.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    out
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let count: u64 = src.length / 2;
+    let ok: bool8 = count > 0 && count * 2 == src.length && count <= dst.length && count <= 512;
+    transition !ok {
+        true -> 0,
+        false -> walk(src, dst, 0, 0)
+    }
+
+    machine walk(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si <= s.length && di <= d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        transition si >= s.length || s.length - si < 2 || di >= d.length {
+            true -> di,
+            false -> step(s, d, si, di)
+        }
+    }
+
+    machine step(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si < s.length && s.length - si >= 2 && di < d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        let hi: u8 = hex_nibble(s[si]);
+        let lo: u8 = hex_nibble(s[si + 1]);
+        match hi < 16u8 && lo < 16u8 {
+            true -> {
+                d[di] = (hi << 4u8) | lo;
+            },
+            false -> {}
+        };
+        transition hi >= 16u8 || lo >= 16u8 {
+            true -> 0,
+            false -> walk(s, d, si + 2, di + 1)
+        }
+    }
+}
+
+machine parse_u64(
+    s: @[u8]
+) -> u64
+    reaches none
+{
+    transition s.length == 0 || s.length > 12 {
+        true -> 0,
+        false -> scan(s, 0, 0)
+    }
+
+    machine scan(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= b.length && b.length <= 12
+        terminates by b.length - i
+    {
+        transition i >= b.length {
+            true -> acc,
+            false -> step(b, i, acc)
+        }
+    }
+
+    machine step(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i < b.length && b.length <= 12
+        terminates by b.length - i
+    {
+        let c: u8 = b[i];
+        transition c < 48u8 || c > 57u8 {
+            true -> 0,
+            false -> scan(b, i + 1, acc *| 10 +| ((c - 48u8) as u64))
+        }
+    }
+}
+
+machine fill_seq(
+    dst: @mutable [u8],
+    seed: u8,
+    idx: u64
+)
+    requires idx <= dst.length
+    terminates by dst.length - idx
+    reaches none
+{
+    match idx < dst.length {
+        true -> {
+            dst[idx] = seed +% ((idx & 255u64) as u8) +% 1u8;
+        },
+        false -> {}
+    };
+    transition idx >= dst.length {
+        true -> {},
+        false -> fill_seq(dst, seed, idx + 1)
+    }
+}
+
+machine make_entropy(
+    seed: u8
+) -> |https|::Entropy
+    reaches none
+{
+    mutable e: |https|::Entropy;
+    fill_seq(@mutable e.client_random[..], seed, 0);
+    fill_seq(@mutable e.x25519_scalar[..], seed +% 31u8, 0);
+    fill_seq(@mutable e.p256_scalar[..], seed +% 73u8, 0);
+    e
+}
+
+machine v4_candidate(
+    port: u16
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.family = 4u8;
+    c.octets[0] = 127u8;
+    c.octets[1] = 0u8;
+    c.octets[2] = 0u8;
+    c.octets[3] = 1u8;
+    c.port = port;
+    c.grant = 1;
+    c
+}
+
+machine report_case(
+    name: @[u8],
+    ok: bool8
+)
+    blocks?
+    reaches |io|::StandardOutput
+{
+    match ok {
+        true -> {
+            _ = blocks? |console|::Console::write_stdout_bytes("PASS ");
+        },
+        false -> {
+            _ = blocks? |console|::Console::write_stdout_bytes("FAIL ");
+        }
+    };
+    _ = blocks? |console|::Console::write_stdout_bytes(name);
+    _ = blocks? |console|::Console::write_stdout_bytes("\n");
+}
+
+public machine main()
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |proc|::ProcessExit + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    mutable a1: [u8; 256];
+    mutable a2: [u8; 256];
+    mutable a3: [u8; 256];
+    mutable a4: [u8; 256];
+    mutable a5: [u8; 32];
+    let n1: u64 = read_arg(1, @mutable a1[..]);
+    let n2: u64 = read_arg(2, @mutable a2[..]);
+    let n3: u64 = read_arg(3, @mutable a3[..]);
+    let n4: u64 = read_arg(4, @mutable a4[..]);
+    let n5: u64 = read_arg(5, @mutable a5[..]);
+    let ok: bool8 = n1 > 0 && n2 > 0 && n3 > 0 && n4 > 0 && n5 > 0;
+    let code: i32 = match ok {
+        true -> blocks? run_all(@a1[0..n1], @a2[0..n2], @a3[0..n3], @a4[0..n4], @a5[0..n5]),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code);
+}
+
+machine run_all(
+    s_proxy_ca: @[u8],
+    s_orig_ca: @[u8],
+    s_bad_proxy: @[u8],
+    s_bad_orig: @[u8],
+    s_utc: @[u8]
+) -> i32
+    reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    let utc_u64: u64 = parse_u64(s_utc);
+    let utc_now: i64 = match utc_u64 <= 0x7fffffffffffffffu64 {
+        true -> utc_u64 as i64,
+        false -> 0i64
+    };
+    mutable p_pol: |https|::SecurityPolicy;
+    p_pol.anchor.kind = |https|::KEY_KIND_P256;
+    let l1: u64 = decode_hex(s_proxy_ca, @mutable p_pol.anchor.p256[..]);
+    p_pol.has_utc_time = true;
+    p_pol.utc_now_unix = utc_now;
+    p_pol.preferred_cipher = |tls|::CIPHER_AES_128_GCM_SHA256;
+
+    mutable o_pol: |https|::SecurityPolicy;
+    o_pol.anchor.kind = |https|::KEY_KIND_P384;
+    let l2: u64 = decode_hex(s_orig_ca, @mutable o_pol.anchor.p384[..]);
+    o_pol.has_utc_time = true;
+    o_pol.utc_now_unix = utc_now;
+    o_pol.preferred_cipher = |tls|::CIPHER_AES_256_GCM_SHA384;
+
+    mutable bad_p_pol: |https|::SecurityPolicy = p_pol;
+    let l3: u64 = decode_hex(s_bad_proxy, @mutable bad_p_pol.anchor.p256[..]);
+
+    mutable bad_o_pol: |https|::SecurityPolicy = o_pol;
+    let l4: u64 = decode_hex(s_bad_orig, @mutable bad_o_pol.anchor.p384[..]);
+
+    let ok_in: bool8 = l1 == 65 && l2 == 97 && l3 == 65 && l4 == 97 && utc_now > 0;
+    transition !ok_in {
+        true -> 3,
+        false -> blocks? run_cases(@p_pol, @o_pol, @bad_p_pol, @bad_o_pol)
+    }
+
+    machine run_cases(
+        pol_p: @|https|::SecurityPolicy,
+        pol_o: @|https|::SecurityPolicy,
+        pol_bad_p: @|https|::SecurityPolicy,
+        pol_bad_o: @|https|::SecurityPolicy
+    ) -> i32
+        reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+        blocks?
+        terminates?
+    {
+        mutable fails: u64 = 0;
+        mutable body: [u8; 8192];
+        mutable post_data: [u8; 2048];
+        fill_seq(@mutable post_data[..], 0x22u8, 0);
+        let ipv4_lo: [u8; 4] = [127u8, 0u8, 0u8, 1u8];
+        mutable ipv6_lo: [u8; 16];
+        ipv6_lo[15] = 1u8;
+
+        // 1. Pre-contact grant mismatch (ZERO TCP connect!)
+        mutable op1: |https|::SecurityPolicy = $pol_o;
+        op1.entropy = make_entropy(1u8);
+        let r1: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP11,
+            v4_candidate(19501u16),
+            "",
+            "",
+            |proxy|::ATYP_IPV4,
+            @ipv4_lo[..],
+            19443u16,
+            "https://other.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op1,
+            "",
+            "",
+            4000u32,
+            @mutable body[..]
+        );
+        let ok1: bool8 = r1.outcome == |proxy|::REFUSED;
+        blocks? report_case("precontact_grant_refused", ok1);
+        match !ok1 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 2. SOCKS5 NO_AUTH ATYP_IPV4 -> nginx TLS 1.3 HTTP/1.1 GET /hello
+        mutable op2: |https|::SecurityPolicy = $pol_o;
+        op2.entropy = make_entropy(2u8);
+        let r2: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP11,
+            v4_candidate(19501u16),
+            "",
+            "",
+            |proxy|::ATYP_IPV4,
+            @ipv4_lo[..],
+            19443u16,
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op2,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok2: bool8 = r2.outcome == |proxy|::OK && r2.https.status == 200 && r2.https.length == 15 && |slice|::bytes_equal(@body[0..15], "hello-via-proxy");
+        blocks? report_case("socks5_noauth_ipv4_h1", ok2);
+        match !ok2 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 3. SOCKS5 NO_AUTH ATYP_DOMAIN -> nginx TLS 1.3 HTTP/2 POST /echo (2048 B!)
+        mutable op3: |https|::SecurityPolicy = $pol_o;
+        op3.entropy = make_entropy(3u8);
+        let r3: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19501u16),
+            "",
+            "",
+            |proxy|::ATYP_DOMAIN,
+            "origin.proxy.test",
+            19443u16,
+            "https://origin.proxy.test:19443",
+            "POST",
+            "https://origin.proxy.test:19443/echo",
+            @op3,
+            "",
+            @post_data[..],
+            5000u32,
+            @mutable body[..]
+        );
+        let ok3: bool8 = r3.outcome == |proxy|::OK && r3.https.status == 200 && r3.https.length == 2048 && |slice|::bytes_equal(@body[0..2048], @post_data[..]);
+        blocks? report_case("socks5_noauth_domain_h2_post", ok3);
+        match !ok3 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 4. SOCKS5 NO_AUTH ATYP_IPV6 [::1]:19443 -> nginx TLS 1.3 HTTP/2 GET /hello
+        mutable op4: |https|::SecurityPolicy = $pol_o;
+        op4.entropy = make_entropy(4u8);
+        let r4: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19501u16),
+            "",
+            "",
+            |proxy|::ATYP_IPV6,
+            @ipv6_lo[..],
+            19443u16,
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op4,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok4: bool8 = r4.outcome == |proxy|::OK && r4.https.status == 200 && r4.https.length == 15 && |slice|::bytes_equal(@body[0..15], "hello-via-proxy");
+        blocks? report_case("socks5_noauth_ipv6_h2", ok4);
+        match !ok4 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 5. SOCKS5 USERPASS (alice:s3cret) -> nginx TLS 1.3 HTTP/2 GET /hello
+        mutable op5: |https|::SecurityPolicy = $pol_o;
+        op5.entropy = make_entropy(5u8);
+        let r5: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19502u16),
+            "alice",
+            "s3cret",
+            |proxy|::ATYP_DOMAIN,
+            "origin.proxy.test",
+            19443u16,
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op5,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok5: bool8 = r5.outcome == |proxy|::OK && r5.https.status == 200 && r5.https.length == 15 && |slice|::bytes_equal(@body[0..15], "hello-via-proxy");
+        blocks? report_case("socks5_userpass_ok_h2", ok5);
+        match !ok5 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 6. SOCKS5 USERPASS bad password -> PROXY_AUTH_FAILED
+        mutable op6: |https|::SecurityPolicy = $pol_o;
+        op6.entropy = make_entropy(6u8);
+        let r6: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19502u16),
+            "alice",
+            "wrong",
+            |proxy|::ATYP_DOMAIN,
+            "origin.proxy.test",
+            19443u16,
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op6,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok6: bool8 = r6.outcome == |proxy|::PROXY_AUTH_FAILED;
+        blocks? report_case("socks5_userpass_bad_pass", ok6);
+        match !ok6 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 7. SOCKS5 USERPASS proxy with no credentials -> PROXY_AUTH_FAILED
+        mutable op7: |https|::SecurityPolicy = $pol_o;
+        op7.entropy = make_entropy(7u8);
+        let r7: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19502u16),
+            "",
+            "",
+            |proxy|::ATYP_DOMAIN,
+            "origin.proxy.test",
+            19443u16,
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op7,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok7: bool8 = r7.outcome == |proxy|::PROXY_AUTH_FAILED;
+        blocks? report_case("socks5_userpass_missing_creds", ok7);
+        match !ok7 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 8. SOCKS5 CONNECT to closed port -> PROXY_REFUSED with REP_CONN_REFUSED (0x05)
+        mutable op8: |https|::SecurityPolicy = $pol_o;
+        op8.entropy = make_entropy(8u8);
+        let r8: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP11,
+            v4_candidate(19501u16),
+            "",
+            "",
+            |proxy|::ATYP_IPV4,
+            @ipv4_lo[..],
+            19499u16,
+            "https://origin.proxy.test:19499",
+            "GET",
+            "https://origin.proxy.test:19499/hello",
+            @op8,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok8: bool8 = r8.outcome == |proxy|::PROXY_REFUSED && r8.socks_reply == 5u8;
+        blocks? report_case("socks5_conn_refused", ok8);
+        match !ok8 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 9. SOCKS5 -> origin untrusted CA pin -> ORIGIN_TLS_FAILED
+        mutable op9: |https|::SecurityPolicy = $pol_bad_o;
+        op9.entropy = make_entropy(9u8);
+        let r9: |proxy|::ProxyResponse = blocks? |proxy|::socks5_https_request(
+            |proxy|::PROTO_HTTP11,
+            v4_candidate(19501u16),
+            "",
+            "",
+            |proxy|::ATYP_IPV4,
+            @ipv4_lo[..],
+            19443u16,
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op9,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok9: bool8 = r9.outcome == |proxy|::ORIGIN_TLS_FAILED;
+        blocks? report_case("socks5_origin_bad_ca", ok9);
+        match !ok9 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 10. Plaintext HTTP CONNECT (anonymous) -> nginx TLS 1.3 HTTP/1.1 GET /hello
+        mutable op10: |https|::SecurityPolicy = $pol_o;
+        op10.entropy = make_entropy(10u8);
+        let r10: |proxy|::ProxyResponse = blocks? |proxy|::http_connect_https_request(
+            |proxy|::PROTO_HTTP11,
+            v4_candidate(19503u16),
+            "",
+            "",
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op10,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok10: bool8 = r10.outcome == |proxy|::OK && r10.proxy_status == 200 && r10.https.status == 200 && r10.https.length == 15 && |slice|::bytes_equal(
+            @body[0..15],
+            "hello-via-proxy"
+        );
+        blocks? report_case("http_connect_anon_h1", ok10);
+        match !ok10 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 11. Plaintext HTTP CONNECT (Basic auth) -> nginx TLS 1.3 HTTP/2 POST /echo (2048 B!)
+        mutable op11: |https|::SecurityPolicy = $pol_o;
+        op11.entropy = make_entropy(11u8);
+        let r11: |proxy|::ProxyResponse = blocks? |proxy|::http_connect_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19504u16),
+            "alice",
+            "s3cret",
+            "https://origin.proxy.test:19443",
+            "POST",
+            "https://origin.proxy.test:19443/echo",
+            @op11,
+            "",
+            @post_data[..],
+            5000u32,
+            @mutable body[..]
+        );
+        let ok11: bool8 = r11.outcome == |proxy|::OK && r11.proxy_status == 200 && r11.https.status == 200 && r11.https.length == 2048 && |slice|::bytes_equal(
+            @body[0..2048],
+            @post_data[..]
+        );
+        blocks? report_case("http_connect_auth_h2_post", ok11);
+        match !ok11 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 12. Plaintext HTTP CONNECT wrong password -> PROXY_AUTH_FAILED (407)
+        mutable op12: |https|::SecurityPolicy = $pol_o;
+        op12.entropy = make_entropy(12u8);
+        let r12: |proxy|::ProxyResponse = blocks? |proxy|::http_connect_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19504u16),
+            "alice",
+            "wrong",
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op12,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok12: bool8 = r12.outcome == |proxy|::PROXY_AUTH_FAILED && r12.proxy_status == 407;
+        blocks? report_case("http_connect_407_bad_auth", ok12);
+        match !ok12 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 13. Plaintext HTTP CONNECT disallowed host -> PROXY_REFUSED (403)
+        mutable op13: |https|::SecurityPolicy = $pol_o;
+        op13.entropy = make_entropy(13u8);
+        let r13: |proxy|::ProxyResponse = blocks? |proxy|::http_connect_https_request(
+            |proxy|::PROTO_HTTP11,
+            v4_candidate(19503u16),
+            "",
+            "",
+            "https://denied.proxy.test:19443",
+            "GET",
+            "https://denied.proxy.test:19443/hello",
+            @op13,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok13: bool8 = r13.outcome == |proxy|::PROXY_REFUSED && r13.proxy_status == 403;
+        blocks? report_case("http_connect_403_forbidden", ok13);
+        match !ok13 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 14. TRUE NESTED TLS 1.3-in-TLS 1.3 HTTPS CONNECT (outer P-256 AES-128-GCM + inner P-384 AES-256-GCM, HTTP/1.1 GET!)
+        mutable pp14: |https|::SecurityPolicy = $pol_p;
+        pp14.entropy = make_entropy(14u8);
+        mutable op14: |https|::SecurityPolicy = $pol_o;
+        op14.entropy = make_entropy(114u8);
+        let r14: |proxy|::ProxyResponse = blocks? |proxy|::https_connect_https_request(
+            |proxy|::PROTO_HTTP11,
+            v4_candidate(19505u16),
+            "proxy.local.test",
+            @pp14,
+            "alice",
+            "s3cret",
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op14,
+            "",
+            "",
+            6000u32,
+            @mutable body[..]
+        );
+        let ok14: bool8 = r14.outcome == |proxy|::OK && r14.proxy_status == 200 && r14.outer_cipher_suite == |tls|::CIPHER_AES_128_GCM_SHA256
+            && r14.https.cipher_suite == |tls|::CIPHER_AES_256_GCM_SHA384 && r14.https.status == 200 && r14.https.length == 15 && |slice|::bytes_equal(
+            @body[0..15],
+            "hello-via-proxy"
+        );
+        blocks? report_case("https_connect_nested_tls13_h1", ok14);
+        match !ok14 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 15. TRUE NESTED TLS 1.3-in-TLS 1.3 HTTPS CONNECT (outer P-256 + inner P-384, HTTP/2 ALPN h2 POST 2048 B!)
+        mutable pp15: |https|::SecurityPolicy = $pol_p;
+        pp15.entropy = make_entropy(15u8);
+        mutable op15: |https|::SecurityPolicy = $pol_o;
+        op15.entropy = make_entropy(115u8);
+        let r15: |proxy|::ProxyResponse = blocks? |proxy|::https_connect_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19505u16),
+            "proxy.local.test",
+            @pp15,
+            "alice",
+            "s3cret",
+            "https://origin.proxy.test:19443",
+            "POST",
+            "https://origin.proxy.test:19443/echo",
+            @op15,
+            "",
+            @post_data[..],
+            6000u32,
+            @mutable body[..]
+        );
+        let ok15: bool8 = r15.outcome == |proxy|::OK && r15.proxy_status == 200 && r15.outer_cipher_suite == |tls|::CIPHER_AES_128_GCM_SHA256
+            && r15.https.cipher_suite == |tls|::CIPHER_AES_256_GCM_SHA384 && r15.https.status == 200 && r15.https.length == 2048 && |slice|::bytes_equal(
+            @body[0..2048],
+            @post_data[..]
+        );
+        blocks? report_case("https_connect_nested_tls13_h2_post", ok15);
+        match !ok15 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 16. Nested HTTPS CONNECT wrong PROXY CA -> PROXY_TLS_FAILED (credentials never sent!)
+        mutable pp16: |https|::SecurityPolicy = $pol_bad_p;
+        pp16.entropy = make_entropy(16u8);
+        mutable op16: |https|::SecurityPolicy = $pol_o;
+        op16.entropy = make_entropy(116u8);
+        let r16: |proxy|::ProxyResponse = blocks? |proxy|::https_connect_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19505u16),
+            "proxy.local.test",
+            @pp16,
+            "alice",
+            "s3cret",
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op16,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok16: bool8 = r16.outcome == |proxy|::PROXY_TLS_FAILED && r16.proxy_status == 0;
+        blocks? report_case("https_connect_bad_proxy_ca", ok16);
+        match !ok16 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 17. Nested HTTPS CONNECT valid proxy CA + wrong ORIGIN CA -> ORIGIN_TLS_FAILED!
+        mutable pp17: |https|::SecurityPolicy = $pol_p;
+        pp17.entropy = make_entropy(17u8);
+        mutable op17: |https|::SecurityPolicy = $pol_bad_o;
+        op17.entropy = make_entropy(117u8);
+        let r17: |proxy|::ProxyResponse = blocks? |proxy|::https_connect_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19505u16),
+            "proxy.local.test",
+            @pp17,
+            "alice",
+            "s3cret",
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op17,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok17: bool8 = r17.outcome == |proxy|::ORIGIN_TLS_FAILED && r17.proxy_status == 200 && r17.outer_cipher_suite == |tls|::CIPHER_AES_128_GCM_SHA256;
+        blocks? report_case("https_connect_bad_origin_ca", ok17);
+        match !ok17 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        // 18. Nested HTTPS CONNECT valid proxy CA + wrong proxy password -> PROXY_AUTH_FAILED (407)!
+        mutable pp18: |https|::SecurityPolicy = $pol_p;
+        pp18.entropy = make_entropy(18u8);
+        mutable op18: |https|::SecurityPolicy = $pol_o;
+        op18.entropy = make_entropy(118u8);
+        let r18: |proxy|::ProxyResponse = blocks? |proxy|::https_connect_https_request(
+            |proxy|::PROTO_HTTP2,
+            v4_candidate(19505u16),
+            "proxy.local.test",
+            @pp18,
+            "alice",
+            "wrong",
+            "https://origin.proxy.test:19443",
+            "GET",
+            "https://origin.proxy.test:19443/hello",
+            @op18,
+            "",
+            "",
+            5000u32,
+            @mutable body[..]
+        );
+        let ok18: bool8 = r18.outcome == |proxy|::PROXY_AUTH_FAILED && r18.proxy_status == 407;
+        blocks? report_case("https_connect_407_auth", ok18);
+        match !ok18 {
+            true -> {
+                fails = fails +| 1;
+            },
+            false -> {}
+        };
+
+        transition fails == 0 {
+            true -> 0,
+            false -> 1
+        }
+    }
+}

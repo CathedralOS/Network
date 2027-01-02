@@ -1077,6 +1077,175 @@ machine run_request(
     resp
 }
 
+// Execute a single-shot pure-Omega TLS 1.3 HTTPS/1.1 or HTTP/2 request over an
+// already-established (e.g. SOCKS5 or HTTP CONNECT tunneled) ConnectedFlow.
+// Always closes `flow` cleanly before returning on both success and refusal paths.
+public machine execute_on_flow(
+    protocol: u8,
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    policy: @SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    flow: |net|::ConnectedFlow,
+    deadline: u64,
+    response_body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    mutable resp: Response;
+    resp.protocol = protocol;
+    let target: |url|::Target = |url|::prepare(address);
+    let start: u64 = now_ms();
+    let origin_len: u64 = target.origin_length;
+    let host_len: u64 = target.host_length;
+    let path_len: u64 = target.path_length;
+    let auth_len: u64 = target.authority_length;
+    let proto_ok: bool8 = protocol == PROTO_HTTP11 || protocol == PROTO_HTTP2;
+    let anchor_ok: bool8 = policy.anchor.kind == KEY_KIND_ED25519 || policy.anchor.kind == KEY_KIND_P256 || policy.anchor.kind == KEY_KIND_P384
+        || (policy.anchor.kind == KEY_KIND_RSA && policy.anchor.rsa_modulus_len >= 256 && policy.anchor.rsa_modulus_len <= 512 && policy.anchor.rsa_exponent >= 3u64
+        && (policy.anchor.rsa_exponent & 1u64) == 1u64);
+    let req_ok: bool8 = proto_ok && anchor_ok && target.status == |url|::OK && target.host_kind == |url|::DOMAIN && target.tls && origin_len <= 267
+        && |slice|::bytes_equal(@target.origin[..origin_len], grant) && host_len > 0 && host_len <= 253 && path_len > 0 && path_len <= 4096 && auth_len > 0
+        && auth_len <= 259 && valid_method(method) && valid_extra_headers(extra_headers) && request_body.length <= MAX_UPLOAD_BYTES;
+    let is_head: bool8 = |slice|::bytes_equal(method, "HEAD");
+    mutable head_buf: [u8; 8704];
+    let has_body: bool8 = request_body.length > 0;
+    let head_len: u64 = match req_ok && protocol == PROTO_HTTP11 {
+        true ->
+            |http_stream|::write_request_head(
+                @mutable head_buf[..],
+                method,
+                @target.path[..path_len],
+                @target.authority[..auth_len],
+                false,
+                has_body,
+                request_body.length,
+                false,
+                false,
+                extra_headers
+            ),
+        false -> 0
+    };
+    let head_ok: bool8 = match {
+        !req_ok -> false,
+        protocol == PROTO_HTTP11 -> head_len > 0 && head_len <= 8704,
+        _ -> {
+            mutable preflight: |h2_session|::Session;
+            mutable pre_out: [u8; 39];
+            |h2_session|::begin_request(
+                @mutable preflight,
+                @target,
+                method,
+                extra_headers,
+                has_body,
+                request_body.length,
+                response_body.length,
+                @mutable pre_out[..]
+            ) == 39
+        }
+    };
+    let pre_err: u8 = match {
+        deadline == 0 || deadline -| start > 300000 || !req_ok || !head_ok -> REFUSED,
+        start >= deadline -> TIMEOUT,
+        _ -> OK
+    };
+    transition pre_err != OK {
+        true -> blocks? close_and_fail(flow, pre_err, @mutable resp),
+        false ->
+            blocks? drive_flow(
+                protocol,
+                flow,
+                @target,
+                policy,
+                method,
+                extra_headers,
+                request_body,
+                @head_buf[..head_len],
+                is_head,
+                deadline,
+                response_body,
+                @mutable resp
+            )
+    }
+
+    machine close_and_fail(
+        f: |net|::ConnectedFlow,
+        code: u8,
+        r: @mutable Response
+    ) -> Response
+        blocks?
+    {
+        _ = blocks? |net|::NetworkService::close_flow(f);
+        r.outcome = code;
+        $r
+    }
+
+    machine drive_flow(
+        proto: u8,
+        f: |net|::ConnectedFlow,
+        tgt: @|url|::Target,
+        pol: @SecurityPolicy,
+        meth: @[u8],
+        xhdr: @[u8],
+        req_body: @[u8],
+        req_head: @[u8],
+        head_only: bool8,
+        dl: u64,
+        out_body: @mutable [u8],
+        r: @mutable Response
+    ) -> Response
+        blocks?
+        terminates?
+    {
+        mutable st: TransferState;
+        st.upload_length = req_body.length;
+        st.body_limit = out_body.length;
+        let up_ok: bool8 = req_body.length == 0 || |slice|::copy_bytes_range(req_body, @mutable st.upload[..], 0, 0, req_body.length);
+        let rc: u8 = match up_ok {
+            false -> {
+                _ = blocks? |net|::NetworkService::close_flow(f);
+                LIMIT
+            },
+            true -> {
+                mutable dummy_race: |race|::Race;
+                dummy_race.count = 1;
+                dummy_race.winner = 0;
+                dummy_race.deadline = dl;
+                blocks? run_on_flow(proto, @dummy_race, f, tgt, pol, meth, xhdr, req_head, head_only, @mutable st, r)
+            }
+        };
+        r.outcome = rc;
+        match rc == OK {
+            true -> {
+                let blen: u64 = st.body_length;
+                let copied: bool8 = blen <= MAX_RESPONSE_BYTES && blen <= out_body.length && (blen == 0 || |slice|::copy_bytes_range(
+                    @st.body[..],
+                    out_body,
+                    0,
+                    0,
+                    blen
+                ));
+                match copied {
+                    true -> {
+                        r.length = blen;
+                    },
+                    false -> {
+                        r.outcome = LIMIT;
+                        r.length = 0;
+                    }
+                };
+            },
+            false -> {
+                r.length = 0;
+            }
+        };
+        $r
+    }
+}
+
 // Linear TCP socket wrapper for a persistent pure-Omega TLS 1.3 HTTPS session.
 // Omega's linear resource checker guarantees callers cannot leak an open socket:
 // every `Opened.handle` MUST be consumed by `close(handle, @mutable session, budget)`.
