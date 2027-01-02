@@ -856,3 +856,91 @@ machine clock_offset_calibration()
     check(|order|::shift_timestamp_ticks(1024, 138u8, 1000000000i64) == 2048);
     check(|order|::shift_timestamp_ticks(424242, 6u8, 0i64) == 424242);
 }
+
+machine clock_drift_calibration()
+    satisfies PcapngTests::run
+{
+    let t0_ref: u64 = 1700000000000000000u64;
+    let t0_cap: u64 = 1700000005000000000u64; // +5s initial skew on capture host
+    // 4-hour span (14,400 s). Capture clock runs 50 ppm slow (-50,000 ppb raw => +50,000 ppb correction):
+    // Over 14,400 s, capture advances 14,400 s while reference advances 14,400.720 s (+720 ms).
+    let span4h: u64 = 14400000000000u64;
+    let t1_cap: u64 = t0_cap + span4h;
+    let t1_ref: u64 = t0_ref + span4h + 720000000u64;
+
+    // 1. Two-anchor exact recovery: offset = -5s, drift = +50,000 ppb, residual = 0 ns.
+    let two: |order|::CalibrationResult = |order|::estimate_two_anchor(t0_ref, t0_cap, t1_ref, t1_cap);
+    check(two.ok && two.pairs == 2);
+    check(two.model.offset_ns == -5000000000i64);
+    check(two.model.drift_ppb == 50000i64);
+    check(two.model.anchor_ns == t0_cap);
+    check(two.max_residual_ns == 0u64);
+
+    // Effective offset at anchor == offset_ns; at +2h == -5s + 360ms; at +4h == -5s + 720ms; at -1h == -5s - 180ms.
+    check(|order|::effective_offset_ns(t0_cap, @two.model) == -5000000000i64);
+    check(|order|::effective_offset_ns(t0_cap + 7200000000000u64, @two.model) == -4640000000i64);
+    check(|order|::effective_offset_ns(t1_cap, @two.model) == -4280000000i64);
+    check(|order|::effective_offset_ns(t0_cap - 3600000000000u64, @two.model) == -5180000000i64);
+
+    // Chronological ordering inversion over 4 hours fixed by apply_clock_model:
+    // At t = 4h, capture B reads t1_cap = t0_ref + 5s + 14400s. Constant -5s offset puts B at t0_ref + 14400.000s,
+    // which is BEFORE an event on host A at t0_ref + 14400.500s even though B actually happened at 14400.720s!
+    let host_a_late: |order|::Instant = time(t0_ref + span4h + 500000000u64, 9, 0);
+    let host_b_late: |order|::Instant = time(t1_cap, 9, 0);
+    let const_model: |order|::ClockModel = |order|::ClockModel {
+        offset_ns: -5000000000i64,
+        drift_ppb: 0i64,
+        anchor_ns: t0_cap
+    };
+    let b_const: |order|::Instant = |order|::apply_clock_model(host_b_late, @const_model);
+    check(|order|::precedes(@b_const, @host_a_late)); // Wrong order without drift slope!
+    let b_drift: |order|::Instant = |order|::apply_clock_model(host_b_late, @two.model);
+    check(|order|::precedes(@host_a_late, @b_drift)); // True order restored with drift slope!
+
+    // 2. Negative drift (-120,000 ppb = -120 ppm: capture runs fast) exact recovery.
+    let t1_ref_fast: u64 = t0_ref + span4h - 1728000000u64;
+    let neg_two: |order|::CalibrationResult = |order|::estimate_two_anchor(t0_ref, t0_cap, t1_ref_fast, t1_cap);
+    check(neg_two.ok && neg_two.model.offset_ns == -5000000000i64 && neg_two.model.drift_ppb == -120000i64);
+    check(neg_two.max_residual_ns == 0u64);
+
+    // 3. Multi-point OLS across 5 noisy synchronization pairs over a 6-hour trace (exact +25,000 ppb + jitter).
+    let refs5: [u64; 5] = [
+        t0_ref + 200u64,
+        t0_ref + 5400000000000u64 + 135000000u64 - 150u64,
+        t0_ref + 10800000000000u64 + 270000000u64 + 100u64,
+        t0_ref + 16200000000000u64 + 405000000u64 - 100u64,
+        t0_ref + 21600000000000u64 + 540000000u64 + 150u64
+    ];
+    let caps5: [u64; 5] = [
+        t0_cap,
+        t0_cap + 5400000000000u64,
+        t0_cap + 10800000000000u64,
+        t0_cap + 16200000000000u64,
+        t0_cap + 21600000000000u64
+    ];
+    let ols5: |order|::CalibrationResult = |order|::estimate_ols_drift(@refs5[..], @caps5[..], 5);
+    check(ols5.ok && ols5.pairs == 5 && ols5.model.anchor_ns == t0_cap);
+    // Slope within +/-1 ppb of +25,000 ppb and max residual <= 500 ns despite +/-200 ns jitter.
+    check(ols5.model.drift_ppb >= 24999i64 && ols5.model.drift_ppb <= 25001i64);
+    check(ols5.max_residual_ns <= 500u64);
+
+    // 4. Multi-day span (>10^14 ns, triggering microsecond scale path) stays exact and overflow-free.
+    let day_ns: u64 = 86400000000000u64;
+    let refs3: [u64; 3] = [
+        t0_ref,
+        t0_ref + 5 * day_ns + 4320000000u64,
+        t0_ref + 10 * day_ns + 8640000000u64
+    ];
+    let caps3: [u64; 3] = [t0_cap, t0_cap + 5 * day_ns, t0_cap + 10 * day_ns];
+    let ols3: |order|::CalibrationResult = |order|::estimate_ols_drift(@refs3[..], @caps3[..], 3);
+    check(ols3.ok && ols3.model.drift_ppb == 10000i64 && ols3.max_residual_ns == 0u64);
+
+    // 5. Fail-closed refusals: non-increasing timestamps, excessive drift (>10%), count < 2 or > 64.
+    check(!|order|::estimate_two_anchor(t0_ref, t0_cap, t1_ref, t0_cap).ok);
+    check(!|order|::estimate_two_anchor(t0_ref, t0_cap, t0_ref, t1_cap).ok);
+    check(!|order|::estimate_two_anchor(t0_ref, t0_cap, t0_ref + 2000000000u64, t0_cap + 1000000000u64).ok);
+    check(!|order|::estimate_ols_drift(@refs5[..], @caps5[..], 1).ok);
+    let bad_caps: [u64; 3] = [t0_cap, t0_cap + 2000u64, t0_cap + 1000u64];
+    let ok_refs: [u64; 3] = [t0_ref, t0_ref + 1000u64, t0_ref + 2000u64];
+    check(!|order|::estimate_ols_drift(@ok_refs[..], @bad_caps[..], 3).ok);
+}
