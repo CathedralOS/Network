@@ -1,0 +1,677 @@
+// Multi-origin pure-Omega HTTP/3 + QUIC v1/v2 connection pool with SNI-bound
+// single-use RFC 8470 0-RTT ticket cache.
+// ZERO ForeignCodeExecution, ZERO libquiche, ZERO OpenSSL, ZERO libc, ZERO heap.
+// Enforces strict (host, port, quic_version, trust_anchor, UTC window) isolation,
+// monotonic idle TTL expiration, LRU eviction, single-use 0-RTT resumption restricted
+// to idempotent GET/HEAD with empty bodies, and compile-time linear UDP socket-leak
+// prevention (`PoolHandles` must be consumed by `close_all`).
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+use {network_url}/target.omg as url;
+use client.omg;
+use pool_policy.omg as policy;
+
+public const POOL_CAPACITY: u64 = |policy|::POOL_CAPACITY;
+public const DEFAULT_IDLE_TTL_MS: u64 = |policy|::DEFAULT_IDLE_TTL_MS;
+public const MAX_IDLE_TTL_MS: u64 = |policy|::MAX_IDLE_TTL_MS;
+
+// Linear resource container for up to 4 pooled pure-Omega QUIC UDP sockets.
+// Because `DatagramHandle` is linear, Omega statically forbids dropping
+// `PoolHandles` without consuming every open socket through `close_all`.
+public data PoolHandles {
+    h0: |client|::DatagramHandle;
+    h1: |client|::DatagramHandle;
+    h2: |client|::DatagramHandle;
+    h3: |client|::DatagramHandle;
+}
+
+// Caller-owned storage for 4 pooled QUIC/HTTP/3 sessions + SNI-bound ticket cache.
+// Zero heap allocation; fits cleanly under `ulimit -s 3072`.
+public data PoolState {
+    meta: |policy|::PoolMeta;
+    s0: |client|::SessionState;
+    s1: |client|::SessionState;
+    s2: |client|::SessionState;
+    s3: |client|::SessionState;
+}
+
+public data PoolReply {
+    handles: PoolHandles;
+    response: |client|::Response;
+    reused: bool8;
+    evicted: bool8;
+    resumed_0rtt: bool8;
+    slot_index: u8;
+}
+
+data SlotResult {
+    handle: |client|::DatagramHandle;
+    response: |client|::Response;
+    reused: bool8;
+    evicted: bool8;
+    resumed_0rtt: bool8;
+}
+
+public machine empty(
+) -> PoolHandles
+    reaches none
+{
+    PoolHandles {
+        h0: |client|::DatagramHandle::Closed,
+        h1: |client|::DatagramHandle::Closed,
+        h2: |client|::DatagramHandle::Closed,
+        h3: |client|::DatagramHandle::Closed
+    }
+}
+
+public machine init(
+    state: @mutable PoolState,
+    idle_ttl_ms: u64
+)
+    reaches none
+    ensures state.meta.active_count == 0 && state.meta.ticket_count == 0
+    ensures state.meta.idle_ttl_ms > 0 && state.meta.idle_ttl_ms <= MAX_IDLE_TTL_MS
+{
+    |policy|::init_meta(@mutable state.meta, idle_ttl_ms);
+    state.s0.active = false;
+    state.s1.active = false;
+    state.s2.active = false;
+    state.s3.active = false;
+}
+
+public machine active_count(
+    state: @PoolState
+) -> u64
+    reaches none
+    ensures result <= POOL_CAPACITY
+{
+    state.meta.active_count
+}
+
+public machine ticket_count(
+    state: @PoolState
+) -> u64
+    reaches none
+    ensures result <= POOL_CAPACITY
+{
+    state.meta.ticket_count
+}
+
+public machine hits(
+    state: @PoolState
+) -> u64
+    reaches none
+{
+    state.meta.hits
+}
+
+public machine misses(
+    state: @PoolState
+) -> u64
+    reaches none
+{
+    state.meta.misses
+}
+
+public machine evictions(
+    state: @PoolState
+) -> u64
+    reaches none
+{
+    state.meta.evictions
+}
+
+public machine zero_rtt_resumptions(
+    state: @PoolState
+) -> u64
+    reaches none
+{
+    state.meta.zero_rtt_resumptions
+}
+
+machine slot_active(
+    state: @PoolState,
+    slot: u64
+) -> bool8
+    requires slot < POOL_CAPACITY
+    reaches none
+{
+    transition slot {
+        0 -> state.s0.active,
+        1 -> state.s1.active,
+        2 -> state.s2.active,
+        _ -> state.s3.active
+    }
+}
+
+machine maybe_cache_session_ticket(
+    sess: @|client|::SessionState,
+    meta: @mutable |policy|::PoolMeta,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    utc_unix: i64,
+    now_ms: u64
+)
+    reaches none
+{
+    match |client|::has_ticket(sess) {
+        true -> {
+            let tkt: |client|::ResumptionTicket = |client|::take_ticket(sess);
+            _ = |policy|::store_ticket(meta, host, port, quic_version, trust, @tkt, now_ms, utc_unix);
+        },
+        false -> {}
+    };
+}
+
+// Poll an occupied slot briefly for a post-handshake `NewSessionTicket` and store
+// it in the SNI+port+version+trust-bound 0-RTT ticket cache when received.
+public machine capture_ticket(
+    handles: @PoolHandles,
+    state: @mutable PoolState,
+    slot: u64,
+    utc_unix: i64,
+    wait_ms: u32
+) -> bool8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    transition {
+        slot == 0 -> blocks? cap_one(@handles.h0, @mutable state.s0, @mutable state.meta, 0, utc_unix, wait_ms),
+        slot == 1 -> blocks? cap_one(@handles.h1, @mutable state.s1, @mutable state.meta, 1, utc_unix, wait_ms),
+        slot == 2 -> blocks? cap_one(@handles.h2, @mutable state.s2, @mutable state.meta, 2, utc_unix, wait_ms),
+        slot == 3 -> blocks? cap_one(@handles.h3, @mutable state.s3, @mutable state.meta, 3, utc_unix, wait_ms),
+        _ -> false
+    }
+
+    machine cap_one(
+        h: @|client|::DatagramHandle,
+        sess: @mutable |client|::SessionState,
+        meta: @mutable |policy|::PoolMeta,
+        idx: u64,
+        utc: i64,
+        wait: u32
+    ) -> bool8
+        requires idx < POOL_CAPACITY
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let occ: bool8 = meta.slots[idx].occupied && sess.active;
+        let got: bool8 = match occ {
+            true -> blocks? |client|::poll_ticket(sess, h, wait),
+            false -> false
+        };
+        let saved: bool8 = match got && |client|::has_ticket(@$sess) && meta.slots[idx].occupied {
+            true -> {
+                let hlen: u64 = meta.slots[idx].host_len;
+                let port: u16 = meta.slots[idx].port;
+                let ver: u32 = meta.slots[idx].quic_version;
+                let tr: |client|::TrustAnchor = meta.slots[idx].trust;
+                let host_copy: [u8; 120] = meta.slots[idx].host;
+                let tkt: |client|::ResumptionTicket = |client|::take_ticket(@$sess);
+                let now_ms: u64 = |client|::now();
+                |policy|::store_ticket(meta, @host_copy[0..hlen], port, ver, @tr, @tkt, now_ms, utc)
+            },
+            false -> false
+        };
+        saved
+    }
+}
+
+machine sweep_one(
+    handle: |client|::DatagramHandle,
+    sess: @mutable |client|::SessionState,
+    meta: @mutable |policy|::PoolMeta,
+    slot: u64,
+    now_ms: u64,
+    utc_unix: i64
+) -> |client|::DatagramHandle
+    requires slot < POOL_CAPACITY
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let drop_it: bool8 = meta.slots[slot].occupied && (|policy|::slot_expired(@meta.slots[slot], now_ms, utc_unix, meta.idle_ttl_ms) || !sess.active);
+    let out: |client|::DatagramHandle = match drop_it {
+        true -> {
+            blocks? |client|::close(sess, handle);
+            |policy|::record_close(meta, slot);
+            |client|::DatagramHandle::Closed
+        },
+        false -> handle
+    };
+    out
+}
+
+// Explicitly close and reclaim any slots whose monotonic idle TTL or UTC window has expired.
+public machine sweep_expired(
+    handles: PoolHandles,
+    state: @mutable PoolState,
+    utc_unix: i64
+) -> PoolHandles
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let now_ms: u64 = |client|::now();
+    let PoolHandles { h0, h1, h2, h3 } = handles;
+    let nh0: |client|::DatagramHandle = blocks? sweep_one(h0, @mutable state.s0, @mutable state.meta, 0, now_ms, utc_unix);
+    let nh1: |client|::DatagramHandle = blocks? sweep_one(h1, @mutable state.s1, @mutable state.meta, 1, now_ms, utc_unix);
+    let nh2: |client|::DatagramHandle = blocks? sweep_one(h2, @mutable state.s2, @mutable state.meta, 2, now_ms, utc_unix);
+    let nh3: |client|::DatagramHandle = blocks? sweep_one(h3, @mutable state.s3, @mutable state.meta, 3, now_ms, utc_unix);
+    PoolHandles { h0: nh0, h1: nh1, h2: nh2, h3: nh3 }
+}
+
+machine run_hit(
+    handle: |client|::DatagramHandle,
+    sess: @mutable |client|::SessionState,
+    meta: @mutable |policy|::PoolMeta,
+    slot: u64,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    sec: @|client|::SecurityPolicy,
+    method: @[u8],
+    url_text: @[u8],
+    extra_headers: @[u8],
+    body: @[u8],
+    win: |client|::Window,
+    response_body: @mutable [u8]
+) -> SlotResult
+    requires slot < POOL_CAPACITY
+    requires slot != 0 || meta.slots[0].occupied
+    requires slot != 1 || meta.slots[1].occupied
+    requires slot != 2 || meta.slots[2].occupied
+    requires slot != 3 || meta.slots[3].occupied
+    ensures result.response.length <= response_body.length
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let resp: |client|::Response = blocks? |client|::send(sess, @handle, method, url_text, extra_headers, body, response_body, win);
+    let now_ms: u64 = |client|::now();
+    maybe_cache_session_ticket(@$sess, meta, host, port, quic_version, @sec.trust, sec.utc_unix_seconds, now_ms);
+    let keep: bool8 = sess.active && resp.outcome == |client|::OK;
+    let out: SlotResult = match keep {
+        true -> {
+            |policy|::record_hit(meta, slot, now_ms);
+            SlotResult {
+                handle: handle,
+                response: resp,
+                reused: true,
+                evicted: false,
+                resumed_0rtt: false
+            }
+        },
+        false -> {
+            blocks? |client|::close(sess, handle);
+            |policy|::record_close(meta, slot);
+            SlotResult {
+                handle: |client|::DatagramHandle::Closed,
+                response: resp,
+                reused: true,
+                evicted: false,
+                resumed_0rtt: false
+            }
+        }
+    };
+    out
+}
+
+machine run_miss(
+    old_handle: |client|::DatagramHandle,
+    sess: @mutable |client|::SessionState,
+    meta: @mutable |policy|::PoolMeta,
+    slot: u64,
+    url_text: @[u8],
+    peer: |net|::EndpointAddress,
+    allowed: @[u8],
+    allowed_port: u16,
+    method: @[u8],
+    extra_headers: @[u8],
+    body: @[u8],
+    sec: @|client|::SecurityPolicy,
+    win: |client|::Window,
+    response_body: @mutable [u8]
+) -> SlotResult
+    requires slot < POOL_CAPACITY && allowed.length > 0 && allowed.length <= 120
+    requires win.quic_version == |client|::QUIC_V1 || win.quic_version == |client|::QUIC_V2
+    ensures result.response.length <= response_body.length
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let was_occ: bool8 = meta.slots[slot].occupied;
+    blocks? |client|::close(sess, old_handle);
+    |policy|::record_close(meta, slot);
+    match was_occ {
+        true -> {
+            meta.evictions = meta.evictions +| 1;
+        },
+        false -> {}
+    };
+    meta.misses = meta.misses +| 1;
+    let now0: u64 = |client|::now();
+    // Only consume a cached 0-RTT ticket for idempotent RFC 8470 GET/HEAD with empty body!
+    let try_0rtt: bool8 = |client|::is_0rtt_method(method) && body.length == 0;
+    let tlookup: |policy|::TicketLookup = match try_0rtt {
+        true -> |policy|::take_matching_ticket(meta, allowed, allowed_port, win.quic_version, @sec.trust, now0, sec.utc_unix_seconds),
+        false -> |policy|::TicketLookup { found: false, .. }
+    };
+    transition tlookup.found {
+        true ->
+            blocks? open_via_0rtt(
+                sess,
+                meta,
+                slot,
+                was_occ,
+                url_text,
+                peer,
+                allowed,
+                allowed_port,
+                method,
+                extra_headers,
+                sec,
+                @tlookup.ticket,
+                tlookup.age_ms,
+                win,
+                response_body
+            ),
+        false -> blocks? open_via_1rtt(sess, meta, slot, was_occ, url_text, peer, allowed, allowed_port, method, extra_headers, body, sec, win, response_body)
+    }
+
+    machine open_via_0rtt(
+        st: @mutable |client|::SessionState,
+        m: @mutable |policy|::PoolMeta,
+        idx: u64,
+        ev: bool8,
+        raw_url: @[u8],
+        p: |net|::EndpointAddress,
+        host: @[u8],
+        port: u16,
+        meth: @[u8],
+        xhdr: @[u8],
+        sp: @|client|::SecurityPolicy,
+        tkt: @|client|::ResumptionTicket,
+        age_ms: u32,
+        w: |client|::Window,
+        out_body: @mutable [u8]
+    ) -> SlotResult
+        requires idx < POOL_CAPACITY && host.length > 0 && host.length <= 120
+        requires w.quic_version == |client|::QUIC_V1 || w.quic_version == |client|::QUIC_V2
+        ensures result.response.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let opened: |client|::Opened0Rtt = blocks? |client|::open_0rtt(st, raw_url, p, host, port, sp, tkt, age_ms, meth, xhdr, out_body, w);
+        let |client|::Opened0Rtt { response, handle } = opened;
+        let now_ms: u64 = |client|::now();
+        maybe_cache_session_ticket(@$st, m, host, port, w.quic_version, @sp.trust, sp.utc_unix_seconds, now_ms);
+        let did_0rtt: bool8 = response.outcome == |client|::OK && response.early_data_accepted;
+        match did_0rtt {
+            true -> {
+                m.zero_rtt_resumptions = m.zero_rtt_resumptions +| 1;
+            },
+            false -> {}
+        };
+        let keep: bool8 = response.outcome == |client|::OK && st.active;
+        let out: SlotResult = match keep {
+            true -> {
+                |policy|::record_open(m, idx, host, port, w.quic_version, @sp.trust, sp.utc_unix_seconds, now_ms);
+                SlotResult {
+                    handle: handle,
+                    response: response,
+                    reused: false,
+                    evicted: ev,
+                    resumed_0rtt: did_0rtt
+                }
+            },
+            false -> {
+                blocks? |client|::close(st, handle);
+                SlotResult {
+                    handle: |client|::DatagramHandle::Closed,
+                    response: response,
+                    reused: false,
+                    evicted: ev,
+                    resumed_0rtt: false
+                }
+            }
+        };
+        out
+    }
+
+    machine open_via_1rtt(
+        st: @mutable |client|::SessionState,
+        m: @mutable |policy|::PoolMeta,
+        idx: u64,
+        ev: bool8,
+        raw_url: @[u8],
+        p: |net|::EndpointAddress,
+        host: @[u8],
+        port: u16,
+        meth: @[u8],
+        xhdr: @[u8],
+        req_body: @[u8],
+        sp: @|client|::SecurityPolicy,
+        w: |client|::Window,
+        out_body: @mutable [u8]
+    ) -> SlotResult
+        requires idx < POOL_CAPACITY && host.length > 0 && host.length <= 120
+        requires w.quic_version == |client|::QUIC_V1 || w.quic_version == |client|::QUIC_V2
+        ensures result.response.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let opened: |client|::Opened = blocks? |client|::open(st, raw_url, p, host, port, sp, w);
+        let |client|::Opened { outcome, quic_error, handle } = opened;
+        let out: SlotResult = match outcome != |client|::OK {
+            true -> {
+                blocks? |client|::close(st, handle);
+                SlotResult {
+                    handle: |client|::DatagramHandle::Closed,
+                    response: |client|::Response { outcome: outcome, quic_error: quic_error, .. },
+                    reused: false,
+                    evicted: ev,
+                    resumed_0rtt: false
+                }
+            },
+            false -> {
+                let resp: |client|::Response = blocks? |client|::send(st, @handle, meth, raw_url, xhdr, req_body, out_body, w);
+                let now_ms: u64 = |client|::now();
+                maybe_cache_session_ticket(@$st, m, host, port, w.quic_version, @sp.trust, sp.utc_unix_seconds, now_ms);
+                let keep: bool8 = resp.outcome == |client|::OK && st.active;
+                let res: SlotResult = match keep {
+                    true -> {
+                        |policy|::record_open(m, idx, host, port, w.quic_version, @sp.trust, sp.utc_unix_seconds, now_ms);
+                        SlotResult {
+                            handle: handle,
+                            response: resp,
+                            reused: false,
+                            evicted: ev,
+                            resumed_0rtt: false
+                        }
+                    },
+                    false -> {
+                        blocks? |client|::close(st, handle);
+                        SlotResult {
+                            handle: |client|::DatagramHandle::Closed,
+                            response: resp,
+                            reused: false,
+                            evicted: ev,
+                            resumed_0rtt: false
+                        }
+                    }
+                };
+                res
+            }
+        };
+        out
+    }
+}
+
+// Execute an HTTP/3 request using the multi-origin connection pool.
+// Reuses an existing authenticated QUIC session ONLY when host, port, QUIC version,
+// trust anchor, monotonic idle TTL, and UTC window all match. Otherwise evicts an
+// empty, expired, or strictly LRU slot; for idempotent GET/HEAD with empty body,
+// automatically consumes a matching single-use SNI+trust+version-bound 0-RTT ticket
+// if cached, else opens a fresh 1-RTT QUIC session.
+public machine request(
+    handles: PoolHandles,
+    state: @mutable PoolState,
+    url_text: @[u8],
+    peer: |net|::EndpointAddress,
+    allowed: @[u8],
+    allowed_port: u16,
+    method: @[u8],
+    extra_headers: @[u8],
+    body: @[u8],
+    sec: @|client|::SecurityPolicy,
+    win: |client|::Window,
+    response_body: @mutable [u8]
+) -> PoolReply
+    ensures result.response.length <= response_body.length
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let now_ms: u64 = |client|::now();
+    let target: |url|::Target = |url|::prepare(url_text);
+    let hlen: u64 = target.host_length;
+    let ver_ok: bool8 = win.quic_version == |client|::QUIC_V1 || win.quic_version == |client|::QUIC_V2;
+    let grant_ok: bool8 = target.status == |url|::OK && target.host_kind == |url|::DOMAIN && target.tls && allowed.length > 0 && allowed.length <= 120
+        && hlen == allowed.length && |slice|::bytes_equal(@target.host [0..hlen], allowed) && target.port == allowed_port && peer.port == allowed_port
+        && body.length <= |client|::MAX_REQUEST_BODY && |client|::valid_trust_anchor(@sec.trust) && sec.utc_unix_seconds > 0i64 && ver_ok && win.deadline > 0;
+    let pre_err: u8 = match {
+        !grant_ok -> |client|::REFUSED,
+        now_ms >= win.deadline -> |client|::TIMEOUT,
+        _ -> |client|::OK
+    };
+    transition pre_err != |client|::OK {
+        true -> fail_pre(handles, pre_err),
+        false -> blocks? dispatch(handles, state, url_text, peer, allowed, allowed_port, method, extra_headers, body, sec, win, response_body, now_ms)
+    }
+
+    machine fail_pre(
+        h: PoolHandles,
+        err: u8
+    ) -> PoolReply
+        ensures result.response.length == 0
+        reaches none
+    {
+        PoolReply {
+            handles: h,
+            response: |client|::Response { outcome: err, .. },
+            reused: false,
+            evicted: false,
+            resumed_0rtt: false,
+            slot_index: 4u8
+        }
+    }
+
+    machine dispatch(
+        h: PoolHandles,
+        st: @mutable PoolState,
+        raw_url: @[u8],
+        p: |net|::EndpointAddress,
+        host: @[u8],
+        port: u16,
+        meth: @[u8],
+        xhdr: @[u8],
+        req_body: @[u8],
+        sp: @|client|::SecurityPolicy,
+        w: |client|::Window,
+        out_body: @mutable [u8],
+        now: u64
+    ) -> PoolReply
+        requires host.length > 0 && host.length <= 120 && (w.quic_version == |client|::QUIC_V1 || w.quic_version == |client|::QUIC_V2)
+        ensures result.response.length <= out_body.length
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let hit_slot: u64 = |policy|::find_match(@st.meta, host, port, w.quic_version, @sp.trust, now, sp.utc_unix_seconds);
+        let is_hit: bool8 = hit_slot < POOL_CAPACITY && slot_active(@$st, hit_slot);
+        let chosen: u64 = match is_hit {
+            true -> hit_slot,
+            false -> |policy|::select_victim(@st.meta, now, sp.utc_unix_seconds)
+        };
+        let PoolHandles { h0, h1, h2, h3 } = h;
+        let reply: PoolReply = match chosen {
+            0 -> {
+                let res: SlotResult = match is_hit && st.meta.slots[0].occupied {
+                    true -> blocks? run_hit(h0, @mutable st.s0, @mutable st.meta, 0, host, port, w.quic_version, sp, meth, raw_url, xhdr, req_body, w, out_body),
+                    false -> blocks? run_miss(h0, @mutable st.s0, @mutable st.meta, 0, raw_url, p, host, port, meth, xhdr, req_body, sp, w, out_body)
+                };
+                let SlotResult { handle, response, reused, evicted, resumed_0rtt } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: handle, h1: h1, h2: h2, h3: h3 },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    resumed_0rtt: resumed_0rtt,
+                    slot_index: 0u8
+                }
+            },
+            1 -> {
+                let res: SlotResult = match is_hit && st.meta.slots[1].occupied {
+                    true -> blocks? run_hit(h1, @mutable st.s1, @mutable st.meta, 1, host, port, w.quic_version, sp, meth, raw_url, xhdr, req_body, w, out_body),
+                    false -> blocks? run_miss(h1, @mutable st.s1, @mutable st.meta, 1, raw_url, p, host, port, meth, xhdr, req_body, sp, w, out_body)
+                };
+                let SlotResult { handle, response, reused, evicted, resumed_0rtt } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: h0, h1: handle, h2: h2, h3: h3 },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    resumed_0rtt: resumed_0rtt,
+                    slot_index: 1u8
+                }
+            },
+            2 -> {
+                let res: SlotResult = match is_hit && st.meta.slots[2].occupied {
+                    true -> blocks? run_hit(h2, @mutable st.s2, @mutable st.meta, 2, host, port, w.quic_version, sp, meth, raw_url, xhdr, req_body, w, out_body),
+                    false -> blocks? run_miss(h2, @mutable st.s2, @mutable st.meta, 2, raw_url, p, host, port, meth, xhdr, req_body, sp, w, out_body)
+                };
+                let SlotResult { handle, response, reused, evicted, resumed_0rtt } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: h0, h1: h1, h2: handle, h3: h3 },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    resumed_0rtt: resumed_0rtt,
+                    slot_index: 2u8
+                }
+            },
+            _ -> {
+                let res: SlotResult = match is_hit && st.meta.slots[3].occupied {
+                    true -> blocks? run_hit(h3, @mutable st.s3, @mutable st.meta, 3, host, port, w.quic_version, sp, meth, raw_url, xhdr, req_body, w, out_body),
+                    false -> blocks? run_miss(h3, @mutable st.s3, @mutable st.meta, 3, raw_url, p, host, port, meth, xhdr, req_body, sp, w, out_body)
+                };
+                let SlotResult { handle, response, reused, evicted, resumed_0rtt } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: h0, h1: h1, h2: h2, h3: handle },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    resumed_0rtt: resumed_0rtt,
+                    slot_index: 3u8
+                }
+            }
+        };
+        reply
+    }
+}
+
+// Gracefully transmit QUIC `CONNECTION_CLOSE` on every pooled session, close all
+// 4 linear UDP sockets, and reset pool slot metadata. Consumes linear `PoolHandles`.
+public machine close_all(
+    handles: PoolHandles,
+    state: @mutable PoolState
+)
+    blocks?
+    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+{
+    let PoolHandles { h0, h1, h2, h3 } = handles;
+    blocks? |client|::close(@mutable state.s0, h0);
+    blocks? |client|::close(@mutable state.s1, h1);
+    blocks? |client|::close(@mutable state.s2, h2);
+    blocks? |client|::close(@mutable state.s3, h3);
+    |policy|::reset_all(@mutable state.meta);
+}
