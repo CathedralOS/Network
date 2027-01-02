@@ -15,12 +15,16 @@ use {network_quic}/frames.omg as qframes;
 use {network_quic}/protection.omg as qprot;
 use {network_quic_dispatch}/transport.omg as qtr;
 use {network_tls13}/sha256.omg as kdf;
+use {network_tls13}/sha384.omg as kdf384;
 use {network_tls13}/x25519.omg as dh;
 use {network_tls_records}/x509.omg;
 use {crypto_native}/curve25519/ed25519.omg;
 use {crypto_native}/p256/ecdsa.omg as p256_sig;
 use {crypto_native}/p256/point.omg as p256_pt;
 use {crypto_native}/p256/scalar.omg as p256_sc;
+use {crypto_native}/p384/ecdsa.omg as p384_sig;
+use {crypto_native}/p384/point.omg as p384_pt;
+use {crypto_native}/p384/scalar.omg as p384_sc;
 use {crypto_native}/rsa/verify.omg as rsa_sig;
 use {omega}/language/core/collections/slice.omg;
 
@@ -53,12 +57,14 @@ public const KEY_KIND_NONE: u8 = 0;
 public const KEY_KIND_ED25519: u8 = 1;
 public const KEY_KIND_P256: u8 = 2;
 public const KEY_KIND_RSA: u8 = 3;
+public const KEY_KIND_P384: u8 = 4;
 
 public const CLIENT_INITIAL_MIN_BYTES: u64 = 1200;
 const CIPHER_AES_128_GCM_SHA256: u16 = 0x1301;
 const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 const GROUP_X25519: u16 = 0x001d;
 const SIG_SCHEME_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const SIG_SCHEME_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 const SIG_SCHEME_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 const SIG_SCHEME_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
 const SIG_SCHEME_ED25519: u16 = 0x0807;
@@ -113,6 +119,7 @@ public data QuicSession
         || self.trusted_ca_kind == KEY_KIND_ED25519
         || self.trusted_ca_kind == KEY_KIND_P256
         || self.trusted_ca_kind == KEY_KIND_RSA
+        || self.trusted_ca_kind == KEY_KIND_P384
     requires !(self.has_trusted_ca == 1u8 && self.trusted_ca_kind == KEY_KIND_RSA) || self.trusted_ca_rsa.valid
     requires self.state != STATE_ESTABLISHED || self.app_keys_ready == 1u8
     requires self.state < STATE_WAIT_EE
@@ -148,6 +155,7 @@ public data QuicSession
     trusted_ca_kind: u8;
     trusted_ca_ed25519: [u8; 32];
     trusted_ca_p256: [u8; 65];
+    trusted_ca_p384: [u8; 97];
     trusted_ca_rsa: |rsa_sig|::PublicKey;
     has_utc_time: u8;
     utc_now_unix: i64;
@@ -159,6 +167,7 @@ public data QuicSession
     peer_key_kind: u8;
     peer_ed25519_key: [u8; 32];
     peer_p256_key: [u8; 65];
+    peer_p384_key: [u8; 97];
     peer_rsa_key: |rsa_sig|::PublicKey;
     sni: [u8; 128];
     sni_len: u64;
@@ -620,6 +629,44 @@ public machine client_set_trusted_ca_p256(
     }
 }
 
+// Pin a NIST P-384 (secp384r1) trust anchor (97-byte uncompressed SEC 1 CA public key)
+// before receiving ServerHello. Refuses off-curve, non-canonical, or infinity encodings.
+public machine client_set_trusted_ca_p384(
+    sess: @mutable QuicSession,
+    ca_pub97: @[u8; 97]
+) -> bool8
+    ensures sess.state == old(sess.state) && sess.is_server == old(sess.is_server)
+    ensures sess.require_cert == old(sess.require_cert)
+    ensures sess.cert_verified == old(sess.cert_verified) && sess.cv_verified == old(sess.cv_verified)
+    ensures sess.has_utc_time == old(sess.has_utc_time) && sess.time_verified == old(sess.time_verified)
+    ensures !result || (sess.has_trusted_ca == 1u8 && sess.trusted_ca_kind == KEY_KIND_P384)
+    reaches none
+{
+    let state_ok: bool8 = sess.is_server == 0u8 && (sess.state == STATE_INIT || sess.state == STATE_WAIT_SH);
+    let point_ok: bool8 = state_ok && |p384_pt|::decode_uncompressed(ca_pub97).valid;
+    transition point_ok {
+        true -> apply_ca_p384(sess, ca_pub97),
+        false -> false
+    }
+
+    machine apply_ca_p384(
+        s: @mutable QuicSession,
+        pub97: @[u8; 97]
+    ) -> bool8
+        requires s.is_server == 0u8 && (s.state == STATE_INIT || s.state == STATE_WAIT_SH)
+        ensures result && s.has_trusted_ca == 1u8 && s.trusted_ca_kind == KEY_KIND_P384
+        ensures s.state == old(s.state) && s.is_server == old(s.is_server)
+        ensures s.require_cert == old(s.require_cert)
+        ensures s.cert_verified == old(s.cert_verified) && s.cv_verified == old(s.cv_verified)
+        ensures s.has_utc_time == old(s.has_utc_time) && s.time_verified == old(s.time_verified)
+    {
+        s.trusted_ca_p384 = $pub97;
+        s.trusted_ca_kind = KEY_KIND_P384;
+        s.has_trusted_ca = 1u8;
+        true
+    }
+}
+
 // Pin an RSA-2048..RSA-4096 trust anchor before receiving ServerHello.
 // Validates canonical big-endian modulus (256..=512 bytes, MSB != 0, odd) and odd exponent e >= 3.
 public machine client_set_trusted_ca_rsa(
@@ -806,15 +853,16 @@ public machine client_begin(
         put_u16(@mutable ext[..], ep2 + 4, 2u16);
         put_u16(@mutable ext[..], ep2 + 6, GROUP_X25519);
         let ep3: u64 = ep2 + 8;
-        // signature_algorithms (0x000d): Ed25519, ecdsa_secp256r1_sha256
+        // signature_algorithms (0x000d): Ed25519, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256/384
         put_u16(@mutable ext[..], ep3, 0x000du16);
-        put_u16(@mutable ext[..], ep3 + 2, 10u16);
-        put_u16(@mutable ext[..], ep3 + 4, 8u16);
+        put_u16(@mutable ext[..], ep3 + 2, 12u16);
+        put_u16(@mutable ext[..], ep3 + 4, 10u16);
         put_u16(@mutable ext[..], ep3 + 6, SIG_SCHEME_ED25519);
         put_u16(@mutable ext[..], ep3 + 8, SIG_SCHEME_ECDSA_SECP256R1_SHA256);
-        put_u16(@mutable ext[..], ep3 + 10, SIG_SCHEME_RSA_PSS_RSAE_SHA256);
-        put_u16(@mutable ext[..], ep3 + 12, SIG_SCHEME_RSA_PSS_RSAE_SHA384);
-        let ep4: u64 = ep3 + 14;
+        put_u16(@mutable ext[..], ep3 + 10, SIG_SCHEME_ECDSA_SECP384R1_SHA384);
+        put_u16(@mutable ext[..], ep3 + 12, SIG_SCHEME_RSA_PSS_RSAE_SHA256);
+        put_u16(@mutable ext[..], ep3 + 14, SIG_SCHEME_RSA_PSS_RSAE_SHA384);
+        let ep4: u64 = ep3 + 16;
         // alpn (0x0010)
         let ep5: u64 = match proto.length > 0 {
             true -> {
@@ -1033,15 +1081,16 @@ public machine client_begin_0rtt(
         put_u16(@mutable ext[..], ep2 + 4, 2u16);
         put_u16(@mutable ext[..], ep2 + 6, GROUP_X25519);
         let ep3: u64 = ep2 + 8;
-        // signature_algorithms (0x000d): Ed25519, ecdsa_secp256r1_sha256
+        // signature_algorithms (0x000d): Ed25519, ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, rsa_pss_rsae_sha256/384
         put_u16(@mutable ext[..], ep3, 0x000du16);
-        put_u16(@mutable ext[..], ep3 + 2, 10u16);
-        put_u16(@mutable ext[..], ep3 + 4, 8u16);
+        put_u16(@mutable ext[..], ep3 + 2, 12u16);
+        put_u16(@mutable ext[..], ep3 + 4, 10u16);
         put_u16(@mutable ext[..], ep3 + 6, SIG_SCHEME_ED25519);
         put_u16(@mutable ext[..], ep3 + 8, SIG_SCHEME_ECDSA_SECP256R1_SHA256);
-        put_u16(@mutable ext[..], ep3 + 10, SIG_SCHEME_RSA_PSS_RSAE_SHA256);
-        put_u16(@mutable ext[..], ep3 + 12, SIG_SCHEME_RSA_PSS_RSAE_SHA384);
-        let ep4: u64 = ep3 + 14;
+        put_u16(@mutable ext[..], ep3 + 10, SIG_SCHEME_ECDSA_SECP384R1_SHA384);
+        put_u16(@mutable ext[..], ep3 + 12, SIG_SCHEME_RSA_PSS_RSAE_SHA256);
+        put_u16(@mutable ext[..], ep3 + 14, SIG_SCHEME_RSA_PSS_RSAE_SHA384);
+        let ep4: u64 = ep3 + 16;
         // alpn (0x0010)
         let ep5: u64 = match proto.length > 0 {
             true -> {
@@ -1589,7 +1638,9 @@ public machine server_accept_initial(
     ensures result.flight_len <= out.length
     reaches none
 {
-    server_accept_initial_core(sess, server_cid, server_random, eph_scalar, leaf_cert_der, KEY_KIND_ED25519, leaf_ed25519_seed, client_datagram, now_ms, out)
+    mutable key48: [u8; 48];
+    _ = |slice|::copy_range::<u8>(@leaf_ed25519_seed[..], @mutable key48[..], 0, 0, 32);
+    server_accept_initial_core(sess, server_cid, server_random, eph_scalar, leaf_cert_der, KEY_KIND_ED25519, @key48, client_datagram, now_ms, out)
 }
 
 // Accept a Client Initial UDP datagram on the QUIC server using a NIST P-256 leaf key,
@@ -1608,7 +1659,28 @@ public machine server_accept_initial_p256(
     ensures result.flight_len <= out.length
     reaches none
 {
-    server_accept_initial_core(sess, server_cid, server_random, eph_scalar, leaf_cert_der, KEY_KIND_P256, leaf_p256_priv, client_datagram, now_ms, out)
+    mutable key48: [u8; 48];
+    _ = |slice|::copy_range::<u8>(@leaf_p256_priv[..], @mutable key48[..], 0, 0, 32);
+    server_accept_initial_core(sess, server_cid, server_random, eph_scalar, leaf_cert_der, KEY_KIND_P256, @key48, client_datagram, now_ms, out)
+}
+
+// Accept a Client Initial UDP datagram on the QUIC server using a NIST P-384 leaf key,
+// signing RFC 8446 §4.4.3 CertificateVerify with deterministic RFC 6979 ECDSA-P384-SHA384 (0x0503).
+public machine server_accept_initial_p384(
+    sess: @mutable QuicSession,
+    server_cid: @[u8; 8],
+    server_random: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    leaf_cert_der: @[u8],
+    leaf_p384_priv: @[u8; 48],
+    client_datagram: @[u8],
+    now_ms: u64,
+    out: @mutable [u8]
+) -> StepOutcome
+    ensures result.flight_len <= out.length
+    reaches none
+{
+    server_accept_initial_core(sess, server_cid, server_random, eph_scalar, leaf_cert_der, KEY_KIND_P384, leaf_p384_priv, client_datagram, now_ms, out)
 }
 
 machine server_accept_initial_core(
@@ -1618,12 +1690,12 @@ machine server_accept_initial_core(
     eph_scalar: @[u8; 32],
     leaf_cert_der: @[u8],
     sig_kind: u8,
-    leaf_priv32: @[u8; 32],
+    leaf_priv48: @[u8; 48],
     client_datagram: @[u8],
     now_ms: u64,
     out: @mutable [u8]
 ) -> StepOutcome
-    requires sig_kind == KEY_KIND_ED25519 || sig_kind == KEY_KIND_P256
+    requires sig_kind == KEY_KIND_ED25519 || sig_kind == KEY_KIND_P256 || sig_kind == KEY_KIND_P384
     ensures result.flight_len <= out.length
     reaches none
 {
@@ -1636,13 +1708,19 @@ machine server_accept_initial_core(
     fresh.transcript = |kdf|::hasher_init();
     $sess = fresh;
 
-    let key_ok: bool8 = sig_kind == KEY_KIND_ED25519 || |p256_sc|::is_valid_nonzero_bytes(leaf_priv32);
+    mutable leaf_priv32: [u8; 32];
+    _ = |slice|::copy_range::<u8>(@leaf_priv48[..], @mutable leaf_priv32[..], 0, 0, 32);
+    let key_ok: bool8 = match {
+        sig_kind == KEY_KIND_ED25519 -> true,
+        sig_kind == KEY_KIND_P256 -> |p256_sc|::is_valid_nonzero_bytes(@leaf_priv32),
+        _ -> |p384_sc|::is_valid_nonzero_bytes(leaf_priv48)
+    };
     let ok_in: bool8 = client_datagram.length >= CLIENT_INITIAL_MIN_BYTES && client_datagram.length <= 65527 && leaf_cert_der.length > 0 && leaf_cert_der.length <= 2048
         && out.length >= 1600;
     transition {
         !key_ok -> fail_srv(sess, ERR_LOW_ORDER_KEY),
         !ok_in -> fail_srv(sess, ERR_LIMIT),
-        _ -> parse_client_initial(sess, server_random, leaf_cert_der, sig_kind, leaf_priv32, client_datagram, now_ms, out)
+        _ -> parse_client_initial(sess, server_random, leaf_cert_der, sig_kind, leaf_priv48, client_datagram, now_ms, out)
     }
 
     machine fail_srv(
@@ -1661,13 +1739,13 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         dgram: @[u8],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires dgram.length >= CLIENT_INITIAL_MIN_BYTES && dgram.length <= 65527
         requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
@@ -1677,7 +1755,7 @@ machine server_accept_initial_core(
             && pkt.destination == 8 && pkt.source == 8 && pkt.ids_end >= 23 && pkt.ids_end <= dgram.length;
         transition !ok_pkt {
             true -> fail_srv(s, ERR_PROTOCOL),
-            false -> unprotect_client_initial(s, pkt.version, s_rand, cert_der, s_kind, priv32, dgram, now, dst)
+            false -> unprotect_client_initial(s, pkt.version, s_rand, cert_der, s_kind, priv48, dgram, now, dst)
         }
     }
 
@@ -1687,13 +1765,13 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         dgram: @[u8],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires dgram.length >= CLIENT_INITIAL_MIN_BYTES && dgram.length <= 65527
         requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
@@ -1712,7 +1790,7 @@ machine server_accept_initial_core(
         let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_long_packet(@s.rx_init_keys, dgram, 0, false, @mutable plain, 0);
         transition !isec.valid || !ures.ok {
             true -> fail_srv(s, ERR_BAD_AEAD),
-            false -> handle_client_hello(s, ures.packet_number, @plain[0..ures.plaintext_len], s_rand, cert_der, s_kind, priv32, now, dst)
+            false -> handle_client_hello(s, ures.packet_number, @plain[0..ures.plaintext_len], s_rand, cert_der, s_kind, priv48, now, dst)
         }
     }
 
@@ -1723,19 +1801,19 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
     {
         let cspan: CryptoSpan = find_crypto_in_payload(plain, 0, CryptoSpan { .. }, 64);
         transition !cspan.found || cspan.length < 47 {
             true -> fail_srv(s, ERR_PROTOCOL),
-            false -> parse_ch(s, cli_pn, @plain[cspan.offset..(cspan.offset + cspan.length)], s_rand, cert_der, s_kind, priv32, now, dst)
+            false -> parse_ch(s, cli_pn, @plain[cspan.offset..(cspan.offset + cspan.length)], s_rand, cert_der, s_kind, priv48, now, dst)
         }
     }
 
@@ -1746,12 +1824,12 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires ch.length >= 47 && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
     {
@@ -1761,7 +1839,7 @@ machine server_accept_initial_core(
         let ok_hdr: bool8 = ch[0] == HS_CLIENT_HELLO && 4 + body_len == ch.length && cs_pos <= ch.length && ch.length - cs_pos >= 4;
         transition !ok_hdr {
             true -> fail_srv(s, ERR_PROTOCOL),
-            false -> parse_ch_body(s, cli_pn, ch, cs_pos, s_rand, cert_der, s_kind, priv32, now, dst)
+            false -> parse_ch_body(s, cli_pn, ch, cs_pos, s_rand, cert_der, s_kind, priv48, now, dst)
         }
     }
 
@@ -1773,12 +1851,12 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires ch.length >= 47 && cs_pos <= ch.length && ch.length - cs_pos >= 4 && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
     {
@@ -1792,7 +1870,7 @@ machine server_accept_initial_core(
         let ok_cs: bool8 = has_room && comp_pos <= ch.length && ch.length - comp_pos >= 3;
         transition !ok_cs {
             true -> fail_srv(s, ERR_PROTOCOL),
-            false -> scan_ch_ext(s, cli_pn, ch, comp_pos, s_rand, cert_der, s_kind, priv32, now, dst)
+            false -> scan_ch_ext(s, cli_pn, ch, comp_pos, s_rand, cert_der, s_kind, priv48, now, dst)
         }
     }
 
@@ -1804,12 +1882,12 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires comp_pos <= ch.length && ch.length - comp_pos >= 3 && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
     {
@@ -1831,7 +1909,7 @@ machine server_accept_initial_core(
         };
         transition !ok_ext {
             true -> fail_srv(s, ERR_PROTOCOL),
-            false -> finish_server_flight(s, cli_pn, ch, ext_start, ch.length, s_rand, cert_der, s_kind, priv32, now, dst)
+            false -> finish_server_flight(s, cli_pn, ch, ext_start, ch.length, s_rand, cert_der, s_kind, priv48, now, dst)
         }
     }
 
@@ -1844,12 +1922,12 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires ext_start <= ext_end && ext_end <= ch.length && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
     {
@@ -1863,7 +1941,7 @@ machine server_accept_initial_core(
         };
         transition !scan.ok || !scan.has_tls13 || !scan.has_x25519 || !scan.has_tp || bad_dh {
             true -> fail_srv(s, err_code),
-            false -> build_server_packets(s, cli_pn, ch, @shared, @scan.alpn, scan.alpn_len, s_rand, cert_der, s_kind, priv32, now, dst)
+            false -> build_server_packets(s, cli_pn, ch, @shared, @scan.alpn, scan.alpn_len, s_rand, cert_der, s_kind, priv48, now, dst)
         }
     }
 
@@ -1877,12 +1955,12 @@ machine server_accept_initial_core(
         s_rand: @[u8; 32],
         cert_der: @[u8],
         s_kind: u8,
-        priv32: @[u8; 32],
+        priv48: @[u8; 48],
         now: u64,
         dst: @mutable [u8]
     ) -> StepOutcome
         requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
-        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256
+        requires s_kind == KEY_KIND_ED25519 || s_kind == KEY_KIND_P256 || s_kind == KEY_KIND_P384
         requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
         ensures result.flight_len <= dst.length
     {
@@ -2000,13 +2078,15 @@ machine server_accept_initial_core(
         let cert_end: u64 = c_start + 13 + clen;
         |kdf|::hasher_update(@mutable s.transcript, @hs_crypto[c_start..cert_end]);
 
-        // 3. CertificateVerify (Ed25519 or ECDSA-P256-SHA256 over RFC 8446 §4.4.3 server context)
+        // 3. CertificateVerify (Ed25519, ECDSA-P256-SHA256, or ECDSA-P384-SHA384 over RFC 8446 §4.4.3 server context)
         let pre_cv_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
         let cv_input: [u8; 130] = build_server_cv_input(@pre_cv_hash);
         let cv_start: u64 = cert_end;
-        let cv_len: u64 = match s_kind == KEY_KIND_ED25519 {
-            true -> {
-                let cv_sig: [u8; 64] = |ed25519|::sign_with_seed(priv32, @cv_input[..]);
+        mutable priv32: [u8; 32];
+        _ = |slice|::copy_range::<u8>(@priv48[..], @mutable priv32[..], 0, 0, 32);
+        let cv_len: u64 = match {
+            s_kind == KEY_KIND_ED25519 -> {
+                let cv_sig: [u8; 64] = |ed25519|::sign_with_seed(@priv32, @cv_input[..]);
                 hs_crypto[cv_start] = HS_CERTIFICATE_VERIFY;
                 put_u24(@mutable hs_crypto[..], cv_start + 1, 68);
                 put_u16(@mutable hs_crypto[..], cv_start + 4, SIG_SCHEME_ED25519);
@@ -2014,9 +2094,9 @@ machine server_accept_initial_core(
                 _ = |slice|::copy_range::<u8>(@cv_sig[..], @mutable hs_crypto[..], 0, cv_start + 8, 64);
                 72
             },
-            false -> {
+            s_kind == KEY_KIND_P256 -> {
                 let cv_digest: [u8; 32] = |kdf|::digest(@cv_input[..]);
-                let sign_res: |p256_sig|::SignOutcome = |p256_sig|::sign_digest_raw(priv32, @cv_digest);
+                let sign_res: |p256_sig|::SignOutcome = |p256_sig|::sign_digest_raw(@priv32, @cv_digest);
                 match sign_res.ok {
                     false -> 0,
                     true -> {
@@ -2030,9 +2110,26 @@ machine server_accept_initial_core(
                         8 + slen
                     }
                 }
+            },
+            _ -> {
+                let cv_digest384: [u8; 48] = |kdf384|::digest(@cv_input[..]);
+                let sign_res384: |p384_sig|::SignOutcome = |p384_sig|::sign_digest_raw(priv48, @cv_digest384);
+                match sign_res384.ok {
+                    false -> 0,
+                    true -> {
+                        let der_sig384: |p384_sig|::DerEncode = |p384_sig|::encode_der_signature(@sign_res384.signature);
+                        let slen384: u64 = der_sig384.length;
+                        hs_crypto[cv_start] = HS_CERTIFICATE_VERIFY;
+                        put_u24(@mutable hs_crypto[..], cv_start + 1, 4 + slen384);
+                        put_u16(@mutable hs_crypto[..], cv_start + 4, SIG_SCHEME_ECDSA_SECP384R1_SHA384);
+                        put_u16(@mutable hs_crypto[..], cv_start + 6, slen384 as u16);
+                        _ = |slice|::copy_range::<u8>(@der_sig384.bytes[0..slen384], @mutable hs_crypto[..], 0, cv_start + 8, slen384);
+                        8 + slen384
+                    }
+                }
             }
         };
-        let cv_ok: bool8 = cv_len >= 16 && cv_len <= 80;
+        let cv_ok: bool8 = cv_len >= 16 && cv_len <= 112;
         let cv_end: u64 = match cv_ok {
             true -> cv_start + cv_len,
             false -> cv_start
@@ -2896,6 +2993,37 @@ machine verify_p256_cert_sig(
     }
 }
 
+// Verify an X.509 ECDSA-with-SHA384 (P-384) ASN.1 DER signature over `cert.tbs_der` under `issuer_pub`.
+machine verify_p384_cert_sig(
+    issuer_pub: @[u8; 97],
+    der: @[u8],
+    cert: @|x509|::X509Cert
+) -> bool8
+    reaches none
+{
+    let tbs_off: u64 = cert.tbs_der.offset;
+    let tbs_len: u64 = cert.tbs_der.length;
+    let sig_off: u64 = cert.signature_bytes.offset;
+    let sig_len: u64 = cert.signature_bytes.length;
+    let spans_ok: bool8 = cert.valid && cert.sig_alg == |x509|::SIG_ECDSA_SHA384 && tbs_len > 0 && tbs_len <= |x509|::MAX_CERT_BYTES && tbs_off <= der.length
+        && tbs_len <= der.length - tbs_off && sig_len >= 8 && sig_len <= 104 && sig_off <= der.length && sig_len <= der.length - sig_off;
+    transition !spans_ok {
+        true -> false,
+        false -> run_verify_p384(issuer_pub, @der[tbs_off..(tbs_off + tbs_len)], @der[sig_off..(sig_off + sig_len)])
+    }
+
+    machine run_verify_p384(
+        pub97: @[u8; 97],
+        tbs: @[u8],
+        sig_der: @[u8]
+    ) -> bool8
+        requires tbs.length <= |x509|::MAX_CERT_BYTES && sig_der.length >= 8 && sig_der.length <= 104
+    {
+        let digest: [u8; 48] = |kdf384|::digest(tbs);
+        |p384_sig|::verify_digest_der(@pub97[..], @digest, sig_der)
+    }
+}
+
 // Verify an X.509 RSASSA-PKCS1-v1_5 (SHA-256 or SHA-384) signature over `cert.tbs_der` under `issuer_rsa`.
 machine verify_rsa_cert_sig(
     issuer_rsa: @|rsa_sig|::PublicKey,
@@ -2923,6 +3051,7 @@ machine verify_cert_sig_by_issuer(
     issuer_kind: u8,
     issuer_ed: @[u8; 32],
     issuer_p256: @[u8; 65],
+    issuer_p384: @[u8; 97],
     issuer_rsa: @|rsa_sig|::PublicKey,
     der: @[u8],
     cert: @|x509|::X509Cert
@@ -2932,6 +3061,7 @@ machine verify_cert_sig_by_issuer(
     transition {
         issuer_kind == KEY_KIND_ED25519 -> verify_ed25519_cert_sig(issuer_ed, der, cert),
         issuer_kind == KEY_KIND_P256 -> verify_p256_cert_sig(issuer_p256, der, cert),
+        issuer_kind == KEY_KIND_P384 -> verify_p384_cert_sig(issuer_p384, der, cert),
         issuer_kind == KEY_KIND_RSA -> verify_rsa_cert_sig(issuer_rsa, der, cert),
         _ -> false
     }
@@ -2954,6 +3084,26 @@ machine extract_p256_uncompressed(
     transition dec.valid {
         false -> |p256_pt|::UncompressedEncode { .. },
         true -> |p256_pt|::encode_uncompressed(dec.point)
+    }
+}
+
+// Decode a P-384 SPKI SEC 1 public key (97-byte uncompressed or 49-byte compressed)
+// and normalize it to canonical 97-byte uncompressed SEC 1 encoding.
+machine extract_p384_uncompressed(
+    der: @[u8],
+    off: u64,
+    len: u64
+) -> |p384_pt|::UncompressedEncode
+    requires off <= der.length && len <= der.length - off
+    reaches none
+{
+    let dec: |p384_pt|::PointDecode = match len == 97 || len == 49 {
+        true -> |p384_pt|::decode_sec1(@der[off..(off + len)]),
+        false -> |p384_pt|::PointDecode { .. }
+    };
+    transition dec.valid {
+        false -> |p384_pt|::UncompressedEncode { .. },
+        true -> |p384_pt|::encode_uncompressed(dec.point)
     }
 }
 
@@ -3837,13 +3987,20 @@ machine client_finish_hs_stream(
             false -> |p256_pt|::UncompressedEncode { .. }
         };
         let has_p256_key: bool8 = p256_span_ok && leaf_p256_enc.valid;
+        let p384_span_ok: bool8 = parsed_ok && parsed.valid && parsed.key_alg == |x509|::KEY_EC_P384 && (pk_len == 97 || pk_len == 49) && pk_off <= leaf_der.length
+            && pk_len <= leaf_der.length - pk_off;
+        let leaf_p384_enc: |p384_pt|::UncompressedEncode = match p384_span_ok {
+            true -> extract_p384_uncompressed(leaf_der, pk_off, pk_len),
+            false -> |p384_pt|::UncompressedEncode { .. }
+        };
+        let has_p384_key: bool8 = p384_span_ok && leaf_p384_enc.valid;
         let rsa_span_ok: bool8 = parsed_ok && parsed.valid && parsed.key_alg == |x509|::KEY_RSA && pk_len > 0 && pk_off <= leaf_der.length && pk_len <= leaf_der.length - pk_off;
         let leaf_rsa_pk: |rsa_sig|::PublicKey = match rsa_span_ok {
             true -> decode_rsa_spki(leaf_der, pk_off, pk_len),
             false -> |rsa_sig|::PublicKey { .. }
         };
         let has_rsa_key: bool8 = rsa_span_ok && leaf_rsa_pk.valid;
-        let has_leaf_key: bool8 = has_ed_key || has_p256_key || has_rsa_key;
+        let has_leaf_key: bool8 = has_ed_key || has_p256_key || has_p384_key || has_rsa_key;
         match {
             has_ed_key -> {
                 _ = |slice|::copy_range::<u8>(leaf_der, @mutable s.peer_ed25519_key[..], pk_off, 0, 32);
@@ -3854,6 +4011,11 @@ machine client_finish_hs_stream(
                 s.peer_p256_key = leaf_p256_enc.bytes;
                 s.has_peer_ed25519 = 0u8;
                 s.peer_key_kind = KEY_KIND_P256;
+            },
+            has_p384_key -> {
+                s.peer_p384_key = leaf_p384_enc.bytes;
+                s.has_peer_ed25519 = 0u8;
+                s.peer_key_kind = KEY_KIND_P384;
             },
             has_rsa_key -> {
                 s.peer_rsa_key = leaf_rsa_pk;
@@ -3874,6 +4036,7 @@ machine client_finish_hs_stream(
             s.trusted_ca_kind,
             @s.trusted_ca_ed25519,
             @s.trusted_ca_p256,
+            @s.trusted_ca_p384,
             @s.trusted_ca_rsa,
             leaf_der,
             @parsed
@@ -3919,16 +4082,24 @@ machine client_finish_hs_stream(
             true -> extract_p256_uncompressed(i_der, ipk_off, ipk_len),
             false -> |p256_pt|::UncompressedEncode { .. }
         };
+        let i_p384_span_ok: bool8 = i_ok && i_cert.valid && i_cert.is_ca && i_cert.key_alg == |x509|::KEY_EC_P384 && (ipk_len == 97 || ipk_len == 49)
+            && ipk_off <= i_der.length && ipk_len <= i_der.length - ipk_off;
+        let i_p384_enc: |p384_pt|::UncompressedEncode = match i_p384_span_ok {
+            true -> extract_p384_uncompressed(i_der, ipk_off, ipk_len),
+            false -> |p384_pt|::UncompressedEncode { .. }
+        };
         let i_rsa_span_ok: bool8 = i_ok && i_cert.valid && i_cert.is_ca && i_cert.key_alg == |x509|::KEY_RSA && ipk_len > 0 && ipk_off <= i_der.length
             && ipk_len <= i_der.length - ipk_off;
         let i_rsa_pk: |rsa_sig|::PublicKey = match i_rsa_span_ok {
             true -> decode_rsa_spki(i_der, ipk_off, ipk_len),
             false -> |rsa_sig|::PublicKey { .. }
         };
-        let ca_signed_inter: bool8 = (i_ed_ok || (i_p256_span_ok && i_p256_enc.valid) || (i_rsa_span_ok && i_rsa_pk.valid)) && verify_cert_sig_by_issuer(
+        let ca_signed_inter: bool8 = (i_ed_ok || (i_p256_span_ok && i_p256_enc.valid) || (i_p384_span_ok && i_p384_enc.valid) || (i_rsa_span_ok
+            && i_rsa_pk.valid)) && verify_cert_sig_by_issuer(
             s.trusted_ca_kind,
             @s.trusted_ca_ed25519,
             @s.trusted_ca_p256,
+            @s.trusted_ca_p384,
             @s.trusted_ca_rsa,
             i_der,
             @i_cert
@@ -3937,6 +4108,7 @@ machine client_finish_hs_stream(
             !ca_signed_inter -> false,
             i_ed_ok -> verify_leaf_under_inter_ed(i_der, ipk_off, l_der, l_cert),
             i_p256_span_ok && i_p256_enc.valid -> verify_p256_cert_sig(@i_p256_enc.bytes, l_der, l_cert),
+            i_p384_span_ok && i_p384_enc.valid -> verify_p384_cert_sig(@i_p384_enc.bytes, l_der, l_cert),
             _ -> verify_rsa_cert_sig(@i_rsa_pk, l_der, l_cert)
         };
         transition {
@@ -4034,8 +4206,8 @@ machine client_finish_hs_stream(
         let scheme: u16 = get_u16(bytes, cv_off + 4);
         let slen: u64 = get_u16(bytes, cv_off + 6) as u64;
         let scheme_ok: bool8 = (scheme == SIG_SCHEME_ED25519 && slen == 64) || (scheme == SIG_SCHEME_ECDSA_SECP256R1_SHA256 && slen >= 8 && slen <= 72)
-            || (scheme == SIG_SCHEME_RSA_PSS_RSAE_SHA256 && slen >= 256 && slen <= 512) || (scheme == SIG_SCHEME_RSA_PSS_RSAE_SHA384 && slen >= 256
-            && slen <= 512);
+            || (scheme == SIG_SCHEME_ECDSA_SECP384R1_SHA384 && slen >= 8 && slen <= 104) || (scheme == SIG_SCHEME_RSA_PSS_RSAE_SHA256 && slen >= 256
+            && slen <= 512) || (scheme == SIG_SCHEME_RSA_PSS_RSAE_SHA384 && slen >= 256 && slen <= 512);
         let fits: bool8 = cv_body == 4 + slen && 8 + slen <= bytes.length - cv_off;
         let ok_hdr: bool8 = bytes[cv_off] == HS_CERTIFICATE_VERIFY && scheme_ok && fits;
         let cv_end: u64 = match ok_hdr {
@@ -4075,6 +4247,10 @@ machine client_finish_hs_stream(
             scheme == SIG_SCHEME_ECDSA_SECP256R1_SHA256 -> {
                 let cv_digest: [u8; 32] = |kdf|::digest(@cv_input[..]);
                 s.peer_key_kind == KEY_KIND_P256 && |p256_sig|::verify_digest_der(@s.peer_p256_key[..], @cv_digest, @bytes[(cv_off + 8)..cv_end])
+            },
+            scheme == SIG_SCHEME_ECDSA_SECP384R1_SHA384 -> {
+                let cv_digest384: [u8; 48] = |kdf384|::digest(@cv_input[..]);
+                s.peer_key_kind == KEY_KIND_P384 && |p384_sig|::verify_digest_der(@s.peer_p384_key[..], @cv_digest384, @bytes[(cv_off + 8)..cv_end])
             },
             scheme == SIG_SCHEME_RSA_PSS_RSAE_SHA256 ->
                 s.peer_key_kind == KEY_KIND_RSA && s.peer_rsa_key.valid && |rsa_sig|::verify_pss_sha256(

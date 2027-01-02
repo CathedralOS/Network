@@ -880,6 +880,167 @@ machine run_rsa_tests(
     }
 }
 
+machine decode_p384_hex(
+    hex: @[u8],
+    out: @mutable [u8; 97]
+) -> bool8 {
+    transition hex.length != 194 {
+        true -> false,
+        false -> walk(hex, out, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        dst: @mutable [u8; 97],
+        i: u64
+    ) -> bool8
+        requires src.length == 194 && i <= 97
+        terminates by 97 - i
+    {
+        let hi: u8 = match i < 97 {
+            true -> hex_nibble(src[i * 2]),
+            false -> 0u8
+        };
+        let lo: u8 = match i < 97 {
+            true -> hex_nibble(src[i * 2 + 1]),
+            false -> 0u8
+        };
+        let ok: bool8 = hi <= 15u8 && lo <= 15u8;
+        match i < 97 && ok {
+            true -> {
+                dst[i] = (hi << 4) | lo;
+            },
+            false -> {}
+        };
+        transition {
+            i == 97 -> true,
+            !ok -> false,
+            _ -> walk(src, dst, i + 1)
+        }
+    }
+}
+
+machine make_p384_policy(
+    ca_p384: @[u8; 97],
+    utc_now_unix: i64,
+    preferred_cipher: u16,
+    seed: u8
+) -> |http|::SecurityPolicy {
+    mutable pol: |http|::SecurityPolicy;
+    pol.anchor.kind = |http|::KEY_KIND_P384;
+    pol.anchor.p384 = $ca_p384;
+    pol.has_utc_time = true;
+    pol.utc_now_unix = utc_now_unix;
+    pol.preferred_cipher = preferred_cipher;
+    pol.entropy = make_entropy(seed);
+    pol
+}
+
+machine run_p384_tests(
+    p384_ca: @[u8; 97],
+    p384_wrong: @[u8; 97],
+    now_unix: i64
+) -> i32
+    requires now_unix > 0i64 && now_unix < 4000000000i64
+    blocks?
+    terminates?
+{
+    let opts: |http|::Options = |http|::Options { preferred: 4, delay_ms: 50, total_ms: 10000 };
+    let budget: |http|::Window = |http|::window(opts);
+    let p384_peers: [|race|::Candidate; 1] = [make_peer(30765, 26)];
+    mutable body: [u8; 256];
+
+    // 1. Live nginx ECDSA P-384 2-cert chain over HTTP/1.1
+    let pol_h1: |http|::SecurityPolicy = make_p384_policy(p384_ca, now_unix, 0u16, 65u8);
+    let r_h1: |http|::Response = blocks? |http|::execute(
+        |http|::PROTO_HTTP11,
+        "https://app.native.test:30765",
+        "GET",
+        "https://app.native.test:30765/hello",
+        @pol_h1,
+        "",
+        "",
+        @p384_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok1: bool8 = r_h1.outcome == |http|::OK && r_h1.protocol == |http|::PROTO_HTTP11 && r_h1.status == 200 && r_h1.length == 20 && |slice|::bytes_equal(
+        @body[..20],
+        "native-p384-https-ok"
+    );
+
+    // 2. Live nginx ECDSA P-384 2-cert chain over persistent HTTP/2 (AES-256-GCM-SHA384, 2 requests on 1 TLS 1.3 connection)
+    let pol_h2: |http|::SecurityPolicy = make_p384_policy(p384_ca, now_unix, |http|::CIPHER_AES_256_GCM_SHA384, 66u8);
+    mutable sess: |http|::SessionState;
+    let opened: |http|::Opened = blocks? |http|::open(@mutable sess, |http|::PROTO_HTTP2, "https://app.native.test:30765", @p384_peers[..], @pol_h2, budget);
+    let ok_open: bool8 = opened.response.outcome == |http|::OK && opened.response.cipher_suite == |http|::CIPHER_AES_256_GCM_SHA384 && sess.open;
+    let r2a: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30765/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok2a: bool8 = r2a.outcome == |http|::OK && r2a.status == 200 && r2a.length == 5 && |slice|::bytes_equal(@body[..5], "req:1");
+    let r2b: |http|::Response = blocks? |http|::send(
+        @opened.handle,
+        @mutable sess,
+        "GET",
+        "https://app.native.test:30765/conn",
+        "",
+        "",
+        budget,
+        @mutable body[..]
+    );
+    let ok2b: bool8 = r2b.outcome == |http|::OK && r2b.status == 200 && r2b.length == 5 && |slice|::bytes_equal(@body[..5], "req:2");
+    blocks? |http|::close(opened.handle, @mutable sess, budget);
+
+    // 3. Untrusted P-384 CA refusal -> TLS_FAILED / TLS_ERR_CERT_MISMATCH
+    let pol_bad: |http|::SecurityPolicy = make_p384_policy(p384_wrong, now_unix, 0u16, 67u8);
+    let r_bad: |http|::Response = blocks? |http|::execute(
+        |http|::PROTO_HTTP11,
+        "https://app.native.test:30765",
+        "GET",
+        "https://app.native.test:30765/hello",
+        @pol_bad,
+        "",
+        "",
+        @p384_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok3: bool8 = r_bad.outcome == |http|::TLS_FAILED && r_bad.tls_error == |http|::TLS_ERR_CERT_MISMATCH;
+
+    // 4. Expired UTC clock on P-384 cert -> TLS_FAILED / TLS_ERR_CERT_EXPIRED
+    let pol_exp: |http|::SecurityPolicy = make_p384_policy(p384_ca, now_unix + 259200i64, 0u16, 68u8);
+    let r_exp: |http|::Response = blocks? |http|::execute(
+        |http|::PROTO_HTTP11,
+        "https://app.native.test:30765",
+        "GET",
+        "https://app.native.test:30765/hello",
+        @pol_exp,
+        "",
+        "",
+        @p384_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok4: bool8 = r_exp.outcome == |http|::TLS_FAILED && r_exp.tls_error == |http|::TLS_ERR_CERT_EXPIRED;
+
+    transition {
+        !ok1 -> 66,
+        !ok_open -> 67,
+        !ok2a -> 68,
+        !ok2b -> 69,
+        !ok3 -> 70,
+        !ok4 -> 71,
+        _ -> 0
+    }
+}
+
 machine run_pool_tests(
     ca_p256: @[u8; 65],
     rsa_ca: @[u8; 512],
@@ -1249,19 +1410,33 @@ public machine main()
         |args|::ArgumentRead::Ok { length } -> length,
         _ -> 0
     };
+    mutable a6: [u8; 256];
+    mutable a7: [u8; 256];
+    let n6: u64 = match |args|::ProcessArgumentReader::read_argument(6, @mutable a6[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let n7: u64 = match |args|::ProcessArgumentReader::read_argument(7, @mutable a7[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
     mutable ca_p256: [u8; 65];
     mutable wrong_p256: [u8; 65];
     mutable rsa_ca: [u8; 512];
     mutable rsa_wrong: [u8; 512];
+    mutable p384_ca: [u8; 97];
+    mutable p384_wrong: [u8; 97];
     let ok1: bool8 = n1 == 130 && decode_p256_hex(@a1[..130], @mutable ca_p256);
     let ok2: bool8 = n2 == 130 && decode_p256_hex(@a2[..130], @mutable wrong_p256);
     let ok4: bool8 = n4 == 512 && decode_rsa2048_hex(@a4[..512], @mutable rsa_ca);
     let ok5: bool8 = n5 == 512 && decode_rsa2048_hex(@a5[..512], @mutable rsa_wrong);
+    let ok6: bool8 = n6 == 194 && decode_p384_hex(@a6[..194], @mutable p384_ca);
+    let ok7: bool8 = n7 == 194 && decode_p384_hex(@a7[..194], @mutable p384_wrong);
     let now_unix: i64 = match n3 > 0 && n3 <= 64 {
         true -> parse_i64(@a3[..n3]),
         false -> 0i64
     };
-    let args_ok: bool8 = ok1 && ok2 && ok4 && ok5 && now_unix > 1000000000i64 && now_unix < 4000000000i64;
+    let args_ok: bool8 = ok1 && ok2 && ok4 && ok5 && ok6 && ok7 && now_unix > 1000000000i64 && now_unix < 4000000000i64;
     let c1: i32 = match args_ok {
         true -> blocks? run_tests(@ca_p256, @wrong_p256, now_unix),
         false -> 2
@@ -1278,9 +1453,13 @@ public machine main()
         true -> blocks? run_rsa_tests(@rsa_ca, @rsa_wrong, now_unix),
         false -> c3
     };
-    let c5: i32 = match c4 == 0 && args_ok {
-        true -> blocks? run_pool_tests(@ca_p256, @rsa_ca, @rsa_wrong, now_unix),
+    let c4b: i32 = match c4 == 0 && args_ok {
+        true -> blocks? run_p384_tests(@p384_ca, @p384_wrong, now_unix),
         false -> c4
+    };
+    let c5: i32 = match c4b == 0 && args_ok {
+        true -> blocks? run_pool_tests(@ca_p256, @rsa_ca, @rsa_wrong, now_unix),
+        false -> c4b
     };
     |proc|::ProcessExit::exit_process(c5)
 }

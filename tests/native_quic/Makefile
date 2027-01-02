@@ -37,6 +37,17 @@ check:
 	  p256_sig=$$(tshark -r "$$d/p256_live.pcap" -o "tls.keylog_file:$$d/p256_live.keys" -Y 'tls.handshake.sig_hash_alg' -T fields -e tls.handshake.sig_hash_alg | tr '\n' ','); \
 	  echo "Pure-Omega P-256 QUIC loopback CertificateVerify sig_alg=$$p256_sig"; \
 	  echo "$$p256_sig" | grep -qiE '(^|,)0x0*403(,|$$)'; \
+	  echo "=== Pure-Omega ECDSA P-384 live loopback UDP + independent TShark decryption ==="; \
+	  timeout 20 build/native_quic/native_quic --p384-loopback "$$d/p384_live.pcap" "$$d/p384_live.keys" </dev/null; \
+	  test -s "$$d/p384_live.pcap" && test -s "$$d/p384_live.keys"; \
+	  tshark -r "$$d/p384_live.pcap" -o "tls.keylog_file:$$d/p384_live.keys" -Y quic -T fields \
+	    -e frame.number -e quic.packet_length -e quic.long.packet_type -e quic.frame_type -e quic.stream_data > "$$d/p384_tshark.tsv"; \
+	  test "$$(wc -l < "$$d/p384_tshark.tsv")" -eq 7; \
+	  grep -q '474554202f717569632d6c6976652d7564700d0a' "$$d/p384_tshark.tsv"; \
+	  grep -q '4f4d4547412d515549432d3230302d4f4b0d0a' "$$d/p384_tshark.tsv"; \
+	  p384_sig=$$(tshark -r "$$d/p384_live.pcap" -o "tls.keylog_file:$$d/p384_live.keys" -Y 'tls.handshake.sig_hash_alg' -T fields -e tls.handshake.sig_hash_alg | tr '\n' ','); \
+	  echo "Pure-Omega P-384 QUIC loopback CertificateVerify sig_alg=$$p384_sig"; \
+	  echo "$$p384_sig" | grep -qiE '(^|,)0x0*503(,|$$)'; \
 	  py=""; \
 	  for cand in "$(PYTHON)" /usr/bin/python3; do \
 	    if command -v "$$cand" >/dev/null 2>&1 && "$$cand" -c "import aioquic" >/dev/null 2>&1; then py="$$cand"; break; fi; \

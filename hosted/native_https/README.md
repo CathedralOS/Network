@@ -13,14 +13,16 @@ filesystem reads**:
   target port match via [`clients/racing`](../../clients/racing/), HTTP method
   token syntax, extra-header framing (with RFC 9113 §8.2.2 forbidden-header
   refusal for HTTP/2), typed trust anchor (`KEY_KIND_ED25519`,
-  `KEY_KIND_P256`, or `KEY_KIND_RSA` 2048..4096-bit), and a shared monotonic deadline.
+  `KEY_KIND_P256`, `KEY_KIND_P384`, or `KEY_KIND_RSA` 2048..4096-bit), and a
+  shared monotonic deadline.
 - **Dialer:** [`hosted/racing`](../racing/) races approved IPv4/IPv6 candidates
   and guarantees socket closure on every return path.
 - **Pure-Omega TLS 1.3 transport (`tls13_channel.omg`):** Drives
   [`clients/tls13`](../../clients/tls13/) (`client_begin_dual_ecdh`, offering
   both X25519 + NIST P-256 `secp256r1` ECDHE in 1 RTT, Ed25519 + ECDSA P-256
-  `0x0403` + RSASSA-PSS `0x0804`/`0x0805` 1- and 2-cert CA→intermediate→leaf
-  chains, and all three RFC 8446 AEAD cipher suites) directly over `{system}`
+  `0x0403` + ECDSA P-384 `0x0503` + RSASSA-PSS `0x0804`/`0x0805` 1- and 2-cert
+  CA→intermediate→leaf chains, and all three RFC 8446 AEAD cipher suites)
+  directly over `{system}`
   `ConnectedFlow` with strict monotonic readiness polling, explicit UTC validity
   checks, explicit caller entropy, O(1) stack buffers (`ChannelBuffers`),
   mandatory ALPN `"h2"` enforcement for HTTP/2, and zero plaintext release
@@ -46,9 +48,10 @@ filesystem reads**:
   isolation, non-poisoning refusals, server `Connection: close` retirement,
   `sweep_expired`, and strictly LRU eviction.
 
-Verify live against 5 non-root `nginx` vhosts serving 2-cert ECDSA P-256 and
-RSA-2048 chains (including single-connection `$connection_requests` keep-alive,
-HTTP/2 multi-stream reuse, multi-origin pooling with LRU eviction and
+Verify live against 6 non-root `nginx` vhosts serving 2-cert ECDSA P-256,
+ECDSA P-384, and RSA-2048 chains (including single-connection
+`$connection_requests` keep-alive, HTTP/2 multi-stream reuse over
+`TLS_AES_256_GCM_SHA384`, multi-origin pooling with LRU eviction and
 protocol/trust/cipher/UTC isolation, plus the `ldd` static-ELF
 `not a dynamic executable` check under a strict 3 MiB stack) with
 `make -f tests/native_https/Makefile check`.
