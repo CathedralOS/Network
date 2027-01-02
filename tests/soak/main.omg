@@ -1,21 +1,39 @@
-// Sustained memory-pressure & high-cardinality soak test (runs under 3 MiB stack).
-// Workload 1: 100,000 multi-protocol packets across 10,000 distinct flows through
+// Sustained memory-pressure, high-cardinality, and cryptographic soak suite (runs under 3 MiB stack).
+// Workload 1: 100,000 multi-protocol packets across 100,000 distinct flows through
 //             analysis/packet + analysis/dissector heuristics.
-// Workload 2: 20,000 IPv4 fragment reassembly pairs (40,000 fragments) through stack/reassembly.
+// Workload 2: 20,000 IPv6 fragment reassembly pairs (40,000 fragments) through stack/reassembly.
 // Workload 3: 50,000 stateless SYN cookies (generate + verify + forgery refusal).
+// Workload 4: 20,000 scrambled 4-segment TCP flows (80,000 OOO segments) through
+//             analysis/dissector/service_stream with hole-closing drains and slot recycling.
+// Workload 5: 10,000 x 1,024-byte pure-Omega TLS 1.3 ChaCha20-Poly1305 records (~10 MiB)
+//             across 20 RFC 8446 s4.6.3 KeyUpdate ratchets.
+// Workload 6: 1,000 x 512-byte pure-Omega QUIC v1 1-RTT AES-128-GCM STREAM packets
+//             across 20 bidirectional RFC 9001 s6 KeyUpdate phase flips with sliding-window
+//             consumption and stream-slot retirement.
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/collections/slice.omg;
 use {system}/time/time_host.omg as time;
 use {system}/console/console.omg;
 use {network_internet}/address.omg as ip;
 use {network_packet}/inspect.omg as packet;
 use {network_dissector}/heuristic.omg as heur;
+use {network_dissector}/service_stream.omg as sstream;
 use {network_reassembly}/reassembly.omg as reasm;
 use {network_sockets}/syn_cookie.omg as syncookie;
+use {network_tls13}/handshake.omg as tls;
+use {network_quic}/wire.omg as qwire;
+use {network_quic_dispatch}/transport.omg as qtr;
+use {network_quic_native}/session.omg as qsess;
 
 const SOAK_PACKETS: u64 = 100000;
 const SOAK_REASM_PAIRS: u64 = 20000;
 const SOAK_SYN_COOKIES: u64 = 50000;
+const SOAK_OOO_FLOWS: u64 = 20000;
+const SOAK_TLS_RECORDS: u64 = 10000;
+const SOAK_TLS_KU_INTERVAL: u64 = 500;
+const SOAK_QUIC_PACKETS: u64 = 1000;
+const SOAK_QUIC_KU_INTERVAL: u64 = 50;
 
 public machine main()
     reaches |io|::StandardOutput + |proc|::ProcessExit + |time|::TimeHost
@@ -32,12 +50,47 @@ public machine main()
     let syn_ok: u64 = soak_syn_cookies();
     let t3: u64 = |time|::TimeHost::monotonic_ticks();
 
-    let all_ok: bool8 = rate > 0 && pkt_ok == SOAK_PACKETS && reasm_ok == SOAK_REASM_PAIRS && syn_ok == SOAK_SYN_COOKIES;
+    let ooo_ok: u64 = soak_ooo_streams();
+    let t4: u64 = |time|::TimeHost::monotonic_ticks();
+
+    let tls_ok: u64 = soak_tls13_aead();
+    let t5: u64 = |time|::TimeHost::monotonic_ticks();
+
+    let quic_ok: u64 = soak_quic_keyupdate();
+    let t6: u64 = |time|::TimeHost::monotonic_ticks();
+
+    let all_ok: bool8 = rate > 0 && pkt_ok == SOAK_PACKETS && reasm_ok == SOAK_REASM_PAIRS && syn_ok == SOAK_SYN_COOKIES && ooo_ok == SOAK_OOO_FLOWS
+        && tls_ok == SOAK_TLS_RECORDS && quic_ok == SOAK_QUIC_PACKETS;
 
     transition all_ok {
-        true -> report(rate, t1 -| t0, t2 -| t1, t3 -| t2),
-        false -> |proc|::ProcessExit::exit_process(1)
+        true -> report(rate, t1 -| t0, t2 -| t1, t3 -| t2, t4 -| t3, t5 -| t4, t6 -| t5),
+        false -> report_failure(pkt_ok, reasm_ok, syn_ok, ooo_ok, tls_ok, quic_ok)
     }
+}
+
+machine report_failure(
+    pkt_ok: u64,
+    reasm_ok: u64,
+    syn_ok: u64,
+    ooo_ok: u64,
+    tls_ok: u64,
+    quic_ok: u64
+)
+    reaches |io|::StandardOutput + |proc|::ProcessExit
+{
+    |console|::Console::write("FAIL pkt_ok ");
+    print_u64(pkt_ok);
+    |console|::Console::write("FAIL reasm_ok ");
+    print_u64(reasm_ok);
+    |console|::Console::write("FAIL syn_ok ");
+    print_u64(syn_ok);
+    |console|::Console::write("FAIL ooo_ok ");
+    print_u64(ooo_ok);
+    |console|::Console::write("FAIL tls_ok ");
+    print_u64(tls_ok);
+    |console|::Console::write("FAIL quic_ok ");
+    print_u64(quic_ok);
+    |proc|::ProcessExit::exit_process(1)
 }
 
 machine soak_packets(
@@ -66,12 +119,12 @@ machine soak_packets(
     {
         let next_passed: u64 = match pkt_index < SOAK_PACKETS {
             true -> {
-                // Vary source port & DNS transaction ID across 10,000 distinct flows.
-                let flow: u64 = pkt_index % 10000;
-                f[36] = (0xc0u64 | ((flow >> 8u64) & 0x3fu64)) as u8;
-                f[37] = (flow & 0xffu64) as u8;
-                f[42] = ((flow >> 8u64) & 0xffu64) as u8;
-                f[43] = (flow & 0xffu64) as u8;
+                // Vary IPv4 dst low octet, UDP dst port & DNS transaction ID across 100,000 distinct flows.
+                f[33] = (1u64 + ((pkt_index >> 14u64) & 0xfeu64)) as u8;
+                f[36] = (0xc0u64 | ((pkt_index >> 8u64) & 0x3fu64)) as u8;
+                f[37] = (pkt_index & 0xffu64) as u8;
+                f[42] = ((pkt_index >> 8u64) & 0xffu64) as u8;
+                f[43] = (pkt_index & 0xffu64) as u8;
                 let rep: |packet|::Report = |packet|::inspect(@f[..], 1, 88);
                 let hd: |heur|::Detection = |heur|::detect(6, 40000, 9443, probe, false);
                 match rep.count >= 6 && hd.protocol == |heur|::PROTO_TLS && hd.provenance == |heur|::PROVENANCE_HEURISTIC {
@@ -178,11 +231,330 @@ machine soak_syn_cookies(
     }
 }
 
+// Workload 4: 20,000 scrambled 4-segment TCP flows (80,000 out-of-order segments)
+// through analysis/dissector/service_stream with contiguous hole-closing drains.
+machine soak_ooo_streams(
+) -> u64
+    reaches none
+{
+    mutable table: |sstream|::StreamTable;
+    let seg0: [u8; 16] = "SEG0-HEAD-000000";
+    let seg1: [u8; 16] = "SEG1-MID1-111111";
+    let seg2: [u8; 16] = "SEG2-MID2-222222";
+    let seg3: [u8; 16] = "SEG3-TAIL-333333";
+    run(@mutable table, @seg0[..], @seg1[..], @seg2[..], @seg3[..], 0, 0)
+
+    machine run(
+        tbl: @mutable |sstream|::StreamTable,
+        s0: @[u8],
+        s1: @[u8],
+        s2: @[u8],
+        s3: @[u8],
+        flow_index: u64,
+        completed: u64
+    ) -> u64
+        requires flow_index <= SOAK_OOO_FLOWS
+        terminates by SOAK_OOO_FLOWS - flow_index
+    {
+        let next_done: u64 = match flow_index < SOAK_OOO_FLOWS {
+            true -> {
+                let key: |sstream|::StreamKey = |sstream|::StreamKey {
+                    version: 4,
+                    src_high: 0,
+                    src_low: 0x0a000001u64 + (flow_index >> 12u64),
+                    dst_high: 0,
+                    dst_low: 0xc0000201u64,
+                    src_port: (10000u64 + (flow_index & 0xfffu64)) as u16,
+                    dst_port: 5432u16
+                };
+                let pkt_base: u64 = flow_index * 5 + 1;
+                let slot: u64 = |sstream|::find_or_allocate_slot(tbl, key, pkt_base);
+                let isn: u32 = 0xffffffe0u32 +% ((flow_index * 17) as u32);
+                |sstream|::seed_syn(@mutable tbl.slots[slot], isn);
+                let seq0: u32 = isn +% 1u32;
+                let seq1: u32 = seq0 +% 16u32;
+                let seq2: u32 = seq1 +% 16u32;
+                let seq3: u32 = seq2 +% 16u32;
+                // Arrive scrambled: seg3 -> seg1 -> seg2 (all buffered OOO) -> seg0 closes hole!
+                let r3: |sstream|::AppendResult = |sstream|::ingest_segment(tbl, slot, seq3, s3, pkt_base + 1);
+                let r1: |sstream|::AppendResult = |sstream|::ingest_segment(tbl, slot, seq1, s1, pkt_base + 2);
+                let r2: |sstream|::AppendResult = |sstream|::ingest_segment(tbl, slot, seq2, s2, pkt_base + 3);
+                let r0: |sstream|::AppendResult = |sstream|::ingest_segment(tbl, slot, seq0, s0, pkt_base + 4);
+                let ok: bool8 = r3.status == |sstream|::APPEND_BUFFERED && r1.status == |sstream|::APPEND_BUFFERED && r2.status == |sstream|::APPEND_BUFFERED
+                    && r0.status == |sstream|::APPEND_OK && r0.appended == 64 && r0.reordered == 3 && tbl.slots[slot].used == 64 && tbl.slots[slot].ooo_count == 0
+                    && |slice|::bytes_equal(@tbl.slots[slot].bytes[0..16], s0) && |slice|::bytes_equal(@tbl.slots[slot].bytes[48..64], s3);
+                |sstream|::reset_stream(@mutable tbl.slots[slot]);
+                match ok {
+                    true -> completed +| 1,
+                    false -> completed
+                }
+            },
+            false -> completed
+        };
+        transition flow_index >= SOAK_OOO_FLOWS {
+            true -> next_done,
+            false -> run(tbl, s0, s1, s2, s3, flow_index + 1, next_done)
+        }
+    }
+}
+
+// Workload 5: 10,000 x 1,024-byte pure-Omega TLS 1.3 ChaCha20-Poly1305 records (~10 MiB)
+// across 20 RFC 8446 s4.6.3 KeyUpdate secret ratchets.
+machine soak_tls13_aead(
+) -> u64
+    reaches none
+{
+    let c_rand: [u8; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+    ];
+    let c_priv: [u8; 32] = [
+        9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+    ];
+    let s_rand: [u8; 32] = [
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
+    ];
+    let s_priv: [u8; 32] = [
+        11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132, 143, 154, 165, 176, 187, 198, 209, 220, 231, 242, 13, 24, 35, 46, 57, 68, 79, 90, 101, 112
+    ];
+
+    mutable cli: |tls|::Connection;
+    mutable srv: |tls|::Connection;
+    mutable ch_buf: [u8; 512];
+    mutable srv_flight: [u8; 1024];
+    mutable cli_flight: [u8; 512];
+    mutable pt: [u8; 1024];
+    mutable ct: [u8; 1100];
+    mutable dec: [u8; 1100];
+
+    let ch_len: u64 = |tls|::client_begin(@mutable cli, @c_rand, @c_priv, "soak.local", "h2", false, @mutable ch_buf[..]);
+    let sf_len: u64 = |tls|::server_accept_client_hello(@mutable srv, @s_rand, @s_priv, @ch_buf[0..ch_len], @mutable srv_flight[..]);
+    let ev1: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[0..sf_len], @mutable dec[..], @mutable cli_flight[..]);
+    let ev2: |tls|::StepEvent = match ev1.consumed < sf_len {
+        true -> |tls|::client_step(@mutable cli, @srv_flight[ev1.consumed..sf_len], @mutable dec[..], @mutable cli_flight[..]),
+        false -> |tls|::StepEvent { .. }
+    };
+    let ev3: |tls|::StepEvent = |tls|::server_step(@mutable srv, @cli_flight[0..ev2.flight_len], @mutable dec[..]);
+    let ready: bool8 = ch_len > 0 && sf_len > 0 && ev1.kind == |tls|::EV_HANDSHAKE_PROGRESS && ev2.kind == |tls|::EV_ESTABLISHED && ev3.kind == |tls|::EV_ESTABLISHED
+        && cli.state == |tls|::STATE_ESTABLISHED && srv.state == |tls|::STATE_ESTABLISHED;
+    transition !ready {
+        true -> 0,
+        false -> run_records(@mutable cli, @mutable srv, @mutable pt, @mutable ct, @mutable dec, @mutable cli_flight, 0, 0)
+    }
+
+    machine run_records(
+        cli: @mutable |tls|::Connection,
+        srv: @mutable |tls|::Connection,
+        pt: @mutable [u8; 1024],
+        ct: @mutable [u8; 1100],
+        dec: @mutable [u8; 1100],
+        fl: @mutable [u8; 512],
+        rec_index: u64,
+        passed: u64
+    ) -> u64
+        requires rec_index <= SOAK_TLS_RECORDS
+        terminates by SOAK_TLS_RECORDS - rec_index
+    {
+        let next_passed: u64 = match rec_index < SOAK_TLS_RECORDS {
+            true -> {
+                let b0: u8 = (rec_index & 0xffu64) as u8;
+                let b1: u8 = (((rec_index >> 8u64) ^ 0x5au64) & 0xffu64) as u8;
+                pt[0] = b0;
+                pt[511] = b1;
+                pt[1023] = b0 ^ b1;
+
+                // Ratchet Server -> Client keys via RFC 8446 s4.6.3 KeyUpdate every 500 records (20 KeyUpdates total).
+                let ku_ok: bool8 = match rec_index > 0 && (rec_index % SOAK_TLS_KU_INTERVAL) == 0 {
+                    true -> {
+                        let ku_len: u64 = |tls|::write_key_update(srv, @mutable ct[..]);
+                        let ev_ku: |tls|::StepEvent = |tls|::client_step(cli, @ct[0..ku_len], @mutable dec[..], @mutable fl[..]);
+                        ku_len > 20 && ev_ku.kind == |tls|::EV_KEY_UPDATED && srv.tx_cipher.seq == 0 && cli.rx_cipher.seq == 0
+                    },
+                    false -> true
+                };
+
+                let ct_len: u64 = |tls|::write_app_data(srv, @pt[..], @mutable ct[..]);
+                let ev_rx: |tls|::StepEvent = |tls|::client_step(cli, @ct[0..ct_len], @mutable dec[..], @mutable fl[..]);
+                let ok: bool8 = ku_ok && ct_len == 5 + 1024 + 1 + 16 && ev_rx.kind == |tls|::EV_APP_DATA && ev_rx.app_data_len == 1024 && dec[0] == b0
+                    && dec[511] == b1 && dec[1023] == (b0 ^ b1);
+                match ok {
+                    true -> passed +| 1,
+                    false -> passed
+                }
+            },
+            false -> passed
+        };
+        transition rec_index >= SOAK_TLS_RECORDS {
+            true -> next_passed,
+            false -> run_records(cli, srv, pt, ct, dec, fl, rec_index + 1, next_passed)
+        }
+    }
+}
+
+// Workload 6: 1,000 x 512-byte pure-Omega QUIC v1 1-RTT AES-128-GCM STREAM packets
+// across 20 bidirectional RFC 9001 s6 KeyUpdate phase flips with sliding-window consumption
+// and completed stream-slot retirement.
+machine soak_quic_keyupdate(
+) -> u64
+    reaches none
+{
+    let c_cid: [u8; 8] = [0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8];
+    let init_dcid: [u8; 8] = [0x83u8, 0x94u8, 0xc8u8, 0xf0u8, 0x3eu8, 0x51u8, 0x57u8, 0x08u8];
+    let s_cid: [u8; 8] = [0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8];
+    let c_rand: [u8; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+    ];
+    let c_priv: [u8; 32] = [
+        2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64
+    ];
+    let s_rand: [u8; 32] = [
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
+    ];
+    let s_priv: [u8; 32] = [
+        3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72, 75, 78, 81, 84, 87, 90, 93, 96
+    ];
+    let leaf_seed: [u8; 32] = [
+        7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112, 119, 126, 133, 140, 147, 154, 161, 168, 175, 182, 189, 196, 203, 210, 217, 224
+    ];
+    let dummy_cert: [u8; 16] = [
+        0x30u8, 0x0eu8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x02u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ];
+
+    mutable cli: |qsess|::QuicSession;
+    mutable srv: |qsess|::QuicSession;
+    mutable init_pkt: [u8; 1400];
+    mutable srv_flight: [u8; 2048];
+    mutable cli_hs: [u8; 256];
+    mutable srv_done: [u8; 128];
+    mutable pkt_buf: [u8; 1280];
+    mutable payload: [u8; 512];
+    mutable rx_buf: [u8; 512];
+
+    let init_len: u64 = |qsess|::client_begin(
+        @mutable cli,
+        |qwire|::VERSION1,
+        @c_cid,
+        @init_dcid,
+        @c_rand,
+        @c_priv,
+        "soak.quic.local",
+        "h3",
+        false,
+        100,
+        @mutable init_pkt[..]
+    );
+    let srv_out: |qsess|::StepOutcome = |qsess|::server_accept_initial(
+        @mutable srv,
+        @s_cid,
+        @s_rand,
+        @s_priv,
+        @dummy_cert[..],
+        @leaf_seed,
+        @init_pkt[0..init_len],
+        110,
+        @mutable srv_flight[..]
+    );
+    let cli_out: |qsess|::StepOutcome = |qsess|::client_receive_server_flight(@mutable cli, @srv_flight[0..srv_out.flight_len], 120, @mutable cli_hs[..]);
+    let srv_fin: |qsess|::StepOutcome = |qsess|::server_receive_client_finished(@mutable srv, @cli_hs[0..cli_out.flight_len], 130, @mutable srv_done[..]);
+    let hd_ev: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(@mutable cli, @srv_done[0..srv_fin.flight_len], 140);
+    let ready: bool8 = init_len >= 1200 && srv_out.ok && cli_out.ok && srv_fin.ok && hd_ev.ok && cli.state == |qsess|::STATE_ESTABLISHED && srv.state == |qsess|::STATE_ESTABLISHED;
+    transition !ready {
+        true -> 0,
+        false -> run_quic(@mutable cli, @mutable srv, @mutable pkt_buf, @mutable payload, @mutable rx_buf, 0, 0)
+    }
+
+    machine run_quic(
+        cli: @mutable |qsess|::QuicSession,
+        srv: @mutable |qsess|::QuicSession,
+        pkt_buf: @mutable [u8; 1280],
+        payload: @mutable [u8; 512],
+        rx_buf: @mutable [u8; 512],
+        pkt_index: u64,
+        passed: u64
+    ) -> u64
+        requires pkt_index <= SOAK_QUIC_PACKETS
+        terminates by SOAK_QUIC_PACKETS - pkt_index
+    {
+        let next_passed: u64 = match pkt_index < SOAK_QUIC_PACKETS {
+            true -> {
+                let b0: u8 = (pkt_index & 0xffu64) as u8;
+                let b1: u8 = (((pkt_index >> 8u64) ^ 0xa5u64) & 0xffu64) as u8;
+                payload[0] = b0;
+                payload[255] = b1;
+                payload[511] = b0 ^ b1;
+
+                // Rotate client-initiated bidirectional stream ID every packet (FIN + immediate retire_stream)
+                // and trigger bidirectional RFC 9001 s6 KeyUpdate every 50 packets (20 phase flips total).
+                let sid: u64 = pkt_index * 4;
+                let now: u64 = 200 + pkt_index;
+                let do_ku: bool8 = pkt_index > 0 && (pkt_index % SOAK_QUIC_KU_INTERVAL) == 0;
+                let ku_init_ok: bool8 = match do_ku {
+                    true -> |qsess|::initiate_key_update(cli),
+                    false -> true
+                };
+
+                let tx_len: u64 = |qsess|::send_stream_packet(cli, sid, @payload[..], true, now, @mutable pkt_buf[..]);
+                let rx_ev: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(srv, @pkt_buf[0..tx_len], now);
+                let c_res: |qtr|::ConsumeResult = |qsess|::consume_stream_data(srv, sid, @mutable rx_buf[..]);
+                let srv_bytes_ok: bool8 = c_res.ok && c_res.fin && c_res.bytes_read == 512 && rx_buf[0] == b0 && rx_buf[255] == b1 && rx_buf[511] == (b0 ^ b1);
+                let srv_reply_len: u64 = |qsess|::send_stream_packet(srv, sid, @rx_buf[0..16], true, now, @mutable pkt_buf[..]);
+                let cli_rx: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(cli, @pkt_buf[0..srv_reply_len], now);
+                let cli_c: |qtr|::ConsumeResult = |qsess|::consume_stream_data(cli, sid, @mutable rx_buf[..]);
+                let win_s_len: u64 = |qsess|::send_window_update_packet(
+                    srv,
+                    sid,
+                    srv.transport.local_max_data,
+                    srv.transport.local_max_data,
+                    now,
+                    @mutable pkt_buf[..]
+                );
+                let cli_win: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(cli, @pkt_buf[0..win_s_len], now);
+                let win_c_len: u64 = |qsess|::send_window_update_packet(
+                    cli,
+                    sid,
+                    cli.transport.local_max_data,
+                    cli.transport.local_max_data,
+                    now,
+                    @mutable pkt_buf[..]
+                );
+                let srv_win: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(srv, @pkt_buf[0..win_c_len], now);
+                let ack_ok: bool8 = match (pkt_index & 7u64) == 7 {
+                    true -> {
+                        let a_s: u64 = |qsess|::send_ack_packet(srv, now, @mutable pkt_buf[..]);
+                        let a_c_rx: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(cli, @pkt_buf[0..a_s], now);
+                        let a_c: u64 = |qsess|::send_ack_packet(cli, now, @mutable pkt_buf[..]);
+                        let a_s_rx: |qsess|::StepOutcome = |qsess|::receive_1rtt_packet(srv, @pkt_buf[0..a_c], now);
+                        a_s > 20 && a_c_rx.ok && a_c > 20 && a_s_rx.ok
+                    },
+                    false -> true
+                };
+                let ret_s: bool8 = |qsess|::retire_stream(srv, sid);
+                let ret_c: bool8 = |qsess|::retire_stream(cli, sid);
+
+                let ok: bool8 = ku_init_ok && tx_len > 520 && rx_ev.ok && srv_bytes_ok && srv_reply_len > 20 && cli_rx.ok && cli_c.ok && cli_c.fin
+                    && cli_c.bytes_read == 16 && rx_buf[0] == b0 && win_s_len > 20 && cli_win.ok && win_c_len > 20 && srv_win.ok && ack_ok && ret_s
+                    && ret_c && cli.key_phase == srv.key_phase && cli.key_update_pending == 0u8;
+                match ok {
+                    true -> passed +| 1,
+                    false -> passed
+                }
+            },
+            false -> passed
+        };
+        transition pkt_index >= SOAK_QUIC_PACKETS {
+            true -> next_passed,
+            false -> run_quic(cli, srv, pkt_buf, payload, rx_buf, pkt_index + 1, next_passed)
+        }
+    }
+}
+
 machine report(
     rate: u64,
     pkt_ticks: u64,
     reasm_ticks: u64,
-    syn_ticks: u64
+    syn_ticks: u64,
+    ooo_ticks: u64,
+    tls_ticks: u64,
+    quic_ticks: u64
 )
     requires rate > 0
     reaches |io|::StandardOutput + |proc|::ProcessExit
@@ -190,12 +562,21 @@ machine report(
     let pkt_ms: u64 = (pkt_ticks *| 1000) / rate;
     let reasm_ms: u64 = (reasm_ticks *| 1000) / rate;
     let syn_ms: u64 = (syn_ticks *| 1000) / rate;
-    |console|::Console::write("soak_packets_100k_10k_flows_ms ");
+    let ooo_ms: u64 = (ooo_ticks *| 1000) / rate;
+    let tls_ms: u64 = (tls_ticks *| 1000) / rate;
+    let quic_ms: u64 = (quic_ticks *| 1000) / rate;
+    |console|::Console::write("soak_packets_100k_100k_flows_ms ");
     print_u64(pkt_ms);
     |console|::Console::write("soak_reassembly_20k_pairs_ms ");
     print_u64(reasm_ms);
     |console|::Console::write("soak_syn_cookies_50k_ms ");
     print_u64(syn_ms);
+    |console|::Console::write("soak_ooo_streams_20k_80k_segs_ms ");
+    print_u64(ooo_ms);
+    |console|::Console::write("soak_tls13_10k_1k_20ku_ms ");
+    print_u64(tls_ms);
+    |console|::Console::write("soak_quic_1k_512b_20ku_ms ");
+    print_u64(quic_ms);
     |console|::Console::write_line("SOAK QUALIFICATION PASSED!");
     |proc|::ProcessExit::exit_process(0)
 }
