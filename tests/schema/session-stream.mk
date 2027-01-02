@@ -240,4 +240,27 @@ check:
 	grep -qx '    bytes_b: 1' $(D)/pb-fed.txt
 	grep -qx '    preview_a: "\\000\\377AB\\n"' $(D)/pb-fed.txt
 	grep -qx '    preview_b: "R"' $(D)/pb-fed.txt
+
+	# 11. Federated persistent OMGIDX02 + --clock-offset full-duplex binary Protobuf (`built` -> `loaded`), canonical protoc round-trip verified!
+	rm -f $(D)/pb-fed.idx
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) $(D)/fed1.pcap --session --attach $(D)/fed2.pcap --clock-offset 2:-5000000000 --index-file $(D)/pb-fed.idx --protobuf --protobuf-in >$(D)/pb-fed-idx1.pb
+	requests { captures {} }
+	requests { flow { first: 1 limit: 10 offset: 0 } }
+	requests { quit {} }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-fed-idx1.pb >$(D)/pb-fed-idx1.txt
+	$(ENCODE_SESSION) <$(D)/pb-fed-idx1.txt | cmp - $(D)/pb-fed-idx1.pb
+	grep -qx '    index_source: "built"' $(D)/pb-fed-idx1.txt
+	grep -qx '    captures: 2' $(D)/pb-fed-idx1.txt
+	grep -qx '    clock_offset_ns: -5000000000' $(D)/pb-fed-idx1.txt
+	$$ENCODE_REQS <<'REQ' | timeout 15 $(INSPECT) $(D)/fed1.pcap --session --attach $(D)/fed2.pcap --clock-offset 2:-5000000000 --index-file $(D)/pb-fed.idx --protobuf --protobuf-in >$(D)/pb-fed-idx2.pb
+	requests { captures {} }
+	requests { flow { first: 1 limit: 10 offset: 0 } }
+	requests { quit {} }
+	REQ
+	$(DECODE_SESSION) <$(D)/pb-fed-idx2.pb >$(D)/pb-fed-idx2.txt
+	$(ENCODE_SESSION) <$(D)/pb-fed-idx2.txt | cmp - $(D)/pb-fed-idx2.pb
+	grep -qx '    index_source: "loaded"' $(D)/pb-fed-idx2.txt
+	grep -qx '    clock_offset_ns: -5000000000' $(D)/pb-fed-idx2.txt
+	grep -v 'index_source:' $(D)/pb-fed-idx1.txt | cmp - <(grep -v 'index_source:' $(D)/pb-fed-idx2.txt)
 	@echo "session-stream protobuf schema suite passed"

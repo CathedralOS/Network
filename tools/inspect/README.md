@@ -242,7 +242,7 @@ native and Psi checks and command examples. Use the
 
 ## Headless indexed session
 
-Use `inspect FILE --session [--attach FILE2 ...] [--capacity N] [--index-file PATH] [--protobuf] [--protobuf-in]` to
+Use `inspect FILE --session [--attach FILE2 ...] [--clock-offset N:OFFSET_NS]... [--capacity N] [--index-file PATH] [--protobuf] [--protobuf-in]` to
 index a seekable PCAP or PCAPNG capture — or a chronologically merged federation
 of up to 8 seekable PCAP/PCAPNG captures (`--attach`, up to 7 additional files) —
 once into a bounded OS-paged `PacketEntry` table (default 65,536 packets,
@@ -253,24 +253,32 @@ with JSONL or immediate length-delimited Protobuf (`--protobuf`,
 `cathedral.network.session.v1.Session`) responses over standard input/output
 without re-scanning on every request. Federated sessions stream a K-way
 chronological merge across mixed PCAP/PCAPNG timestamp resolutions
-([order.omg](../../analysis/capture/pcapng/order.omg)), stitch conversations
-split across rotated captures into unified flows, tag each entry with its
-capture index (`0..7`), route random-access reads directly to the owning file
-handle, and emit capture provenance (`captures`, `capture`) on federated
-responses while leaving single-capture output unchanged. When `--index-file PATH`
-is passed on a single capture, `inspect` persists and reuses the verified
-`OMGIDX01` index ([packet_index_wire.omg](../../analysis/conversations/packet_index_wire.omg),
-[index_store.omg](views/session/index_store.omg)) across restarts with SHA-256
-capture fingerprinting (size + head/tail 4 KiB) and a 128-bit streaming file
-checksum, reporting `index_source` (`"built"`, `"loaded"`, or `"rebuilt"`) in
-`session_ready` / `Meta` and refusing corrupted or non-index files with exit
-code 5 without overwriting them. Supported commands ([session_commands.omg](views/session/session_commands.omg),
-[session.omg](views/session/session.omg)) include `summary`, `captures`, `packet N`, `tree N`,
-`bytes N [OFFSET [LENGTH]]`, `query [--limit L] [--offset O] [--capture C] EXPR`,
-`timeline START END [--limit L] [--offset O] [--capture C]`, `conversations [--limit L] [--offset O]`,
-`flow FIRST [--limit L] [--offset O]`, `follow FIRST`, and `quit`/`exit`.
-Non-seekable inputs are refused with exit code 3; malformed or overlong
-(>4,096-byte) commands return a `session_error` / `Error` response.
+([order.omg](../../analysis/capture/pcapng/order.omg)) with optional per-capture
+signed nanosecond clock-offset calibration (`--clock-offset N:OFFSET_NS`,
+`1 <= N <= capture_count`, aligning captures from unsynchronized hosts before
+merging and storing calibrated timestamps), stitch conversations split across
+rotated captures into unified flows, tag each entry with its capture index
+(`0..7`), route random-access reads directly to the owning file handle, and
+emit capture provenance (`captures`, `capture`, and `clock_offset_ns`) on
+federated responses while leaving single-capture zero-offset output unchanged.
+When `--index-file PATH` is passed, `inspect` persists and reuses verified
+on-disk indexes across restarts — `OMGIDX01` on single zero-offset captures and
+`OMGIDX02` on multi-file federated or clock-calibrated captures
+([packet_index_wire.omg](../../analysis/conversations/packet_index_wire.omg),
+[index_store.omg](views/session/index_store.omg)) — with per-capture SHA-256
+fingerprinting (size + head/tail 4 KiB), stored `clock_offset_ns` validation,
+and a 128-bit streaming file checksum, reporting `index_source` (`"built"`,
+`"loaded"`, or `"rebuilt"`) in `session_ready` / `Meta` and refusing corrupted
+or non-index files with exit code 5 without overwriting them. Supported commands
+([session_commands.omg](views/session/session_commands.omg),
+[session.omg](views/session/session.omg)) include `summary`, `captures`,
+`packet N`, `tree N`, `bytes N [OFFSET [LENGTH]]`,
+`query [--limit L] [--offset O] [--capture C] EXPR`,
+`timeline START END [--limit L] [--offset O] [--capture C]`,
+`conversations [--limit L] [--offset O]`, `flow FIRST [--limit L] [--offset O]`,
+`follow FIRST`, and `quit`/`exit`. Non-seekable inputs are refused with exit
+code 3; malformed or overlong (>4,096-byte) commands return a `session_error` /
+`Error` response.
 
 ## Heuristic protocol classification
 

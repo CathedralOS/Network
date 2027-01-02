@@ -72,6 +72,7 @@ data SessionWork {
     # 15 capture_count: u64;
     # 16 capture_packets: [u64; 8];
     # 17 capture_indexed: [u64; 8];
+    # 18 clock_offsets: [i64; 8];
 }
 
 data ScanStep [copy] {
@@ -87,7 +88,8 @@ public machine run(
     protobuf: bool8,
     protobuf_in: bool8,
     index_file: @[u8],
-    attach_args: @[u64]
+    attach_args: @[u64],
+    clock_offsets: @[i64; 8]
 ) -> i32
     blocks?
     terminates?
@@ -96,10 +98,9 @@ public machine run(
     let index_ok: bool8 = index_file.length == 0 || |obs|::no_nul(index_file);
     let result: i32 = match {
         capacity == 0 || capacity > |pidx|::MAX_CAPACITY || attach_args.length > 7 -> |diagnostic|::usage(),
-        index_file.length > 0 && attach_args.length > 0 -> |diagnostic|::usage(),
         !|obs|::no_nul(path) -> |diagnostic|::fail("inspect: invalid capture path", 3),
         !index_ok -> |diagnostic|::fail("inspect: invalid index file path", 3),
-        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf, protobuf_in, index_file, attach_args)
+        _ -> blocks? allocate_and_run(path as + |paths|::Path, capacity, protobuf, protobuf_in, index_file, attach_args, clock_offsets)
     };
     result
 
@@ -109,7 +110,8 @@ public machine run(
         protobuf: bool8,
         protobuf_in: bool8,
         index_file: @[u8],
-        attach_args: @[u64]
+        attach_args: @[u64],
+        clock_offsets: @[i64; 8]
     ) -> i32
         requires capacity > 0 && capacity <= |pidx|::MAX_CAPACITY && attach_args.length <= 7
         blocks?
@@ -130,6 +132,7 @@ public machine run(
                             true -> {
                                 work_slice[0].protobuf = protobuf;
                                 work_slice[0].protobuf_in = protobuf_in;
+                                work_slice[0].clock_offsets = $clock_offsets;
                                 blocks? open_and_serve(@mutable work_slice[0], entries, capture_path, index_file, attach_args)
                             },
                             false -> |diagnostic|::fail("inspect: session allocation mismatch", 4)
@@ -272,6 +275,23 @@ machine open_attached_files(
     }
 }
 
+machine any_clock_offset(
+    offsets: @[i64; 8],
+    count: u64,
+    idx: u64
+) -> bool8
+    requires count <= 8 && idx <= count
+    terminates by count - idx
+    reaches none
+{
+    let nonzero: bool8 = idx < count && offsets[idx] != 0i64;
+    transition {
+        idx >= count -> false,
+        nonzero -> true,
+        _ -> any_clock_offset(offsets, count, idx + 1)
+    }
+}
+
 machine open_and_serve(
     work: @mutable SessionWork,
     entries: @mutable [|pidx|::PacketEntry],
@@ -294,10 +314,12 @@ machine open_and_serve(
                 true -> |diagnostic|::fail("inspect: unable to open attached capture file", 3),
                 false -> {
                     work.capture_count = sfiles.count;
+                    let has_offsets: bool8 = any_clock_offset(@work.clock_offsets, sfiles.count, 0);
                     match {
+                        index_file.length > 0 && (sfiles.count > 1 || has_offsets) -> blocks? serve_multi_with_index_file(work, entries, @sfiles, index_file),
+                        index_file.length > 0 -> blocks? serve_with_index_file(work, entries, @sfiles, index_file),
                         sfiles.count > 1 -> blocks? federated_scan_and_serve(work, entries, @sfiles),
-                        index_file.length == 0 -> blocks? scan_and_serve(work, entries, @sfiles, |idx_wire|::SOURCE_NONE),
-                        _ -> blocks? serve_with_index_file(work, entries, @sfiles, index_file)
+                        _ -> blocks? scan_and_serve(work, entries, @sfiles, |idx_wire|::SOURCE_NONE)
                     }
                 }
             };
@@ -455,6 +477,191 @@ machine serve_with_index_file(
     code
 }
 
+machine fingerprint_all_captures(
+    files: @SessionFiles,
+    clock_offsets: @[i64; 8],
+    caps: @mutable [|idx_wire|::CaptureIndexMeta; 8],
+    io_buf: @mutable [u8],
+    idx: u64
+) -> u8
+    requires files.count >= 1 && files.count <= 8 && idx <= files.count && io_buf.length >= 65536
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemMetadataQuery
+    terminates by files.count - idx
+{
+    transition idx >= files.count {
+        true -> 0,
+        false -> blocks? step_one(files, clock_offsets, caps, io_buf, idx)
+    }
+
+    machine step_one(
+        files: @SessionFiles,
+        clock_offsets: @[i64; 8],
+        caps: @mutable [|idx_wire|::CaptureIndexMeta; 8],
+        io_buf: @mutable [u8],
+        idx: u64
+    ) -> u8
+        requires files.count >= 1 && files.count <= 8 && idx < files.count && io_buf.length >= 65536
+        blocks?
+        reaches |files|::FilesystemContentRead + |files|::FilesystemMetadataQuery
+        terminates by files.count - idx
+    {
+        let fp_res: |store|::FingerprintResult = blocks? |store|::capture_fingerprint(files.handles[idx], io_buf);
+        let err: u8 = match !fp_res.ok {
+            true ->
+                match fp_res.not_seekable {
+                    true -> 1,
+                    false -> 2
+                },
+            false -> {
+                caps[idx] = |idx_wire|::CaptureIndexMeta {
+                    fingerprint: fp_res.fingerprint,
+                    clock_offset_ns: clock_offsets[idx],
+                    packets: 0,
+                    indexed: 0
+                };
+                0
+            }
+        };
+        transition err != 0 {
+            true -> err,
+            false -> blocks? fingerprint_all_captures(files, clock_offsets, caps, io_buf, idx + 1)
+        }
+    }
+}
+
+machine store_capture_counts(
+    caps: @mutable [|idx_wire|::CaptureIndexMeta; 8],
+    packets: @[u64; 8],
+    indexed: @[u64; 8],
+    count: u64,
+    idx: u64
+)
+    requires count <= 8 && idx <= count
+    terminates by count - idx
+    reaches none
+{
+    match idx < count {
+        true -> {
+            caps[idx].packets = packets[idx];
+            caps[idx].indexed = indexed[idx];
+        },
+        false -> {}
+    };
+    transition idx >= count {
+        true -> {},
+        false -> store_capture_counts(caps, packets, indexed, count, idx + 1)
+    }
+}
+
+machine serve_multi_with_index_file(
+    work: @mutable SessionWork,
+    entries: @mutable [|pidx|::PacketEntry],
+    files: @SessionFiles,
+    index_file: @[u8]
+) -> i32
+    requires files.count >= 1 && files.count <= 8 && entries.length >= 1 && entries.length <= |pidx|::MAX_CAPACITY
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |io|::StandardInput + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemMetadataQuery + |files|::FilesystemNamespaceMutation
+{
+    let code: i32 = match !|obs|::no_nul(index_file) {
+        true -> |diagnostic|::fail("inspect: invalid index file path", 3),
+        false -> {
+            let idx_path: @[u8] in |paths|::Path = index_file as + |paths|::Path;
+            mutable caps: [|idx_wire|::CaptureIndexMeta; 8];
+            let fp_err: u8 = blocks? fingerprint_all_captures(files, @work.clock_offsets, @mutable caps, @mutable work.frame_buf[..], 0);
+            match fp_err != 0 {
+                true ->
+                    match fp_err == 1 {
+                        true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
+                        false -> |diagnostic|::fail("inspect: unable to read capture file", 3)
+                    },
+                false -> {
+                    let load_status: u8 = blocks? |store|::try_load_multi_index(
+                        idx_path,
+                        @caps[..files.count],
+                        files.count,
+                        entries.length,
+                        @mutable work.summary,
+                        @mutable work.capture_packets,
+                        @mutable work.capture_indexed,
+                        entries,
+                        @mutable work.flows_table,
+                        @mutable work.frame_buf[..]
+                    );
+                    match {
+                        load_status == |store|::LOAD_REUSED -> blocks? serve_ready(work, @entries[..], files, |idx_wire|::SOURCE_LOADED),
+                        load_status == |store|::LOAD_CORRUPT -> |diagnostic|::fail("inspect: invalid or corrupted index file", 5),
+                        load_status == |store|::LOAD_IO_ERROR -> |diagnostic|::fail("inspect: unable to read index file", 3),
+                        _ -> {
+                            let scan_code: i32 = match files.count == 1 {
+                                true -> {
+                                    let sc: i32 = blocks? index_scan(work, entries, files.handles[0], 0, MAX_SCAN_STEPS);
+                                    work.capture_packets[0] = work.summary.total_packets;
+                                    work.capture_indexed[0] = work.summary.indexed;
+                                    sc
+                                },
+                                false -> blocks? federated_scan_only(work, entries, files)
+                            };
+                            match scan_code != 0 {
+                                true -> report_open_error(scan_code),
+                                false -> {
+                                    store_capture_counts(@mutable caps, @work.capture_packets, @work.capture_indexed, files.count, 0);
+                                    let saved: bool8 = blocks? |store|::save_multi_index(
+                                        idx_path,
+                                        @caps[..files.count],
+                                        files.count,
+                                        entries.length,
+                                        @work.summary,
+                                        @entries[..],
+                                        @work.flows_table,
+                                        @mutable work.frame_buf[..]
+                                    );
+                                    let src: u8 = match load_status == |store|::LOAD_STALE {
+                                        true -> |idx_wire|::SOURCE_REBUILT,
+                                        false -> |idx_wire|::SOURCE_BUILT
+                                    };
+                                    match !saved {
+                                        true -> |diagnostic|::fail("inspect: unable to write index file", 3),
+                                        false -> blocks? serve_ready(work, @entries[..], files, src)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    code
+}
+
+machine federated_scan_only(
+    work: @mutable SessionWork,
+    entries: @mutable [|pidx|::PacketEntry],
+    files: @SessionFiles
+) -> i32
+    requires files.count >= 2 && files.count <= 8
+    blocks?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead
+{
+    let code: i32 = match |pages|::allocate_zeroed::<CaptureStream>(files.count) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage as stream_storage } -> {
+            mutable stream_pages: |pages|::PageBuffer<CaptureStream> = move stream_storage;
+            let streams: @mutable [CaptureStream] = |pages|::as_mut_slice::<CaptureStream>(@mutable stream_pages);
+            let scan_code: i32 = match streams.length == files.count {
+                true -> blocks? federated_merge_loop(work, entries, files, streams, 0, MAX_SCAN_STEPS),
+                false -> 4
+            };
+            |pages|::release_plain::<CaptureStream>(move stream_pages);
+            scan_code
+        }
+    };
+    code
+}
+
 machine federated_scan_and_serve(
     work: @mutable SessionWork,
     entries: @mutable [|pidx|::PacketEntry],
@@ -468,23 +675,13 @@ machine federated_scan_and_serve(
     let seek_ok: bool8 = blocks? probe_all_seekable(files, 0);
     let code: i32 = match !seek_ok {
         true -> |diagnostic|::fail("inspect: --session requires a seekable capture file", 3),
-        false ->
-            match |pages|::allocate_zeroed::<CaptureStream>(files.count) {
-                |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate federated merge streams", 4),
-                |pages|::ZeroedAllocation::Ready { storage as stream_storage } -> {
-                    mutable stream_pages: |pages|::PageBuffer<CaptureStream> = move stream_storage;
-                    let streams: @mutable [CaptureStream] = |pages|::as_mut_slice::<CaptureStream>(@mutable stream_pages);
-                    let scan_code: i32 = match streams.length == files.count {
-                        true -> blocks? federated_merge_loop(work, entries, files, streams, 0, MAX_SCAN_STEPS),
-                        false -> 4
-                    };
-                    |pages|::release_plain::<CaptureStream>(move stream_pages);
-                    match scan_code != 0 {
-                        true -> report_open_error(scan_code),
-                        false -> blocks? serve_ready(work, @entries[..], files, |idx_wire|::SOURCE_NONE)
-                    }
-                }
+        false -> {
+            let scan_code: i32 = blocks? federated_scan_only(work, entries, files);
+            match scan_code != 0 {
+                true -> report_open_error(scan_code),
+                false -> blocks? serve_ready(work, @entries[..], files, |idx_wire|::SOURCE_NONE)
             }
+        }
     };
     code
 }
@@ -492,6 +689,7 @@ machine federated_scan_and_serve(
 machine advance_stream_to_packet(
     stream: @mutable CaptureStream,
     file: |fs|::File,
+    clock_offset_ns: i64,
     budget: u64
 ) -> i32
     blocks?
@@ -511,7 +709,7 @@ machine advance_stream_to_packet(
             match record.status {
                 |rec|::Status::Packet -> {
                     stream.head = record;
-                    stream.head_instant = |ord|::instant(record);
+                    stream.head_instant = |ord|::apply_offset_ns(|ord|::instant(record), clock_offset_ns);
                     stream.state = STREAM_READY;
                     ScanStep { action: 0, code: 0, .. }
                 },
@@ -535,14 +733,15 @@ machine advance_stream_to_packet(
     };
     transition {
         budget == 0 -> 4,
-        step.action == 1 -> blocks? advance_stream_to_packet(stream, file, budget - 1),
-        step.action == 2 -> blocks? refill_stream(stream, file, step.position, budget - 1),
+        step.action == 1 -> blocks? advance_stream_to_packet(stream, file, clock_offset_ns, budget - 1),
+        step.action == 2 -> blocks? refill_stream(stream, file, clock_offset_ns, step.position, budget - 1),
         _ -> step.code
     }
 
     machine refill_stream(
         stream: @mutable CaptureStream,
         file: |fs|::File,
+        clock_offset_ns: i64,
         position: u64,
         budget: u64
     ) -> i32
@@ -553,7 +752,7 @@ machine advance_stream_to_packet(
         let status: i32 = blocks? |input|::refill(@mutable stream.window, file, position);
         transition {
             budget == 0 -> 4,
-            status == 0 -> blocks? advance_stream_to_packet(stream, file, budget - 1),
+            status == 0 -> blocks? advance_stream_to_packet(stream, file, clock_offset_ns, budget - 1),
             _ -> status
         }
     }
@@ -561,6 +760,7 @@ machine advance_stream_to_packet(
 
 machine prime_streams(
     files: @SessionFiles,
+    clock_offsets: @[i64; 8],
     streams: @mutable [CaptureStream],
     idx: u64
 ) -> i32
@@ -572,7 +772,7 @@ machine prime_streams(
     let step_code: i32 = match idx < files.count {
         true ->
             match streams[idx].state == STREAM_NEED_RECORD {
-                true -> blocks? advance_stream_to_packet(@mutable streams[idx], files.handles[idx], 65536),
+                true -> blocks? advance_stream_to_packet(@mutable streams[idx], files.handles[idx], clock_offsets[idx], 65536),
                 false -> 0
             },
         false -> 0
@@ -580,7 +780,7 @@ machine prime_streams(
     transition {
         idx >= files.count -> 0,
         step_code != 0 -> step_code,
-        _ -> blocks? prime_streams(files, streams, idx + 1)
+        _ -> blocks? prime_streams(files, clock_offsets, streams, idx + 1)
     }
 }
 
@@ -623,7 +823,7 @@ machine federated_merge_loop(
 {
     let prime_code: i32 = match budget == 0 {
         true -> 4,
-        false -> blocks? prime_streams(files, streams, 0)
+        false -> blocks? prime_streams(files, @work.clock_offsets, streams, 0)
     };
     mutable ready: [bool8; 8];
     mutable instants: [|ord|::Instant; 8];
@@ -649,6 +849,10 @@ machine federated_merge_loop(
                         true -> work.flows_table.entries[item.slot - 1].stream,
                         false -> 0
                     };
+                    let adj_ts: u64 = match record.has_time && record.resolution <= 255 && work.clock_offsets[winner] != 0i64 {
+                        true -> |ord|::shift_timestamp_ticks(record.timestamp, record.resolution as u8, work.clock_offsets[winner]),
+                        false -> record.timestamp
+                    };
                     let raw_entry: |pidx|::PacketEntry = |pidx|::build_entry(
                         record.offset,
                         record.captured,
@@ -657,7 +861,7 @@ machine federated_merge_loop(
                         record.section,
                         record.interface_id,
                         record.has_time,
-                        record.timestamp,
+                        adj_ts,
                         record.resolution,
                         record.offset_seconds,
                         @report,
@@ -761,6 +965,10 @@ machine index_scan(
                                 true -> work.flows_table.entries[item.slot - 1].stream,
                                 false -> 0
                             };
+                            let adj_ts: u64 = match record.has_time && record.resolution <= 255 && work.clock_offsets[0] != 0i64 {
+                                true -> |ord|::shift_timestamp_ticks(record.timestamp, record.resolution as u8, work.clock_offsets[0]),
+                                false -> record.timestamp
+                            };
                             let entry: |pidx|::PacketEntry = |pidx|::build_entry(
                                 record.offset,
                                 record.captured,
@@ -769,7 +977,7 @@ machine index_scan(
                                 record.section,
                                 record.interface_id,
                                 record.has_time,
-                                record.timestamp,
+                                adj_ts,
                                 record.resolution,
                                 record.offset_seconds,
                                 @report,
@@ -1163,15 +1371,23 @@ machine handle_captures_cmd(
             true -> {
                 let pkts: u64 = work.capture_packets[idx];
                 let idxd: u64 = work.capture_indexed[idx];
+                let off: i64 = work.clock_offsets[idx];
                 match work.protobuf {
                     true -> {
-                        _ = |pb|::emit_session_capture(@mutable work.line, idx + 1, pkts, idxd);
+                        _ = |pb|::emit_session_capture(@mutable work.line, idx + 1, pkts, idxd, off);
                     },
                     false -> {
                         |out|::begin(@mutable work.line, "session_capture");
                         |out|::attribute(@mutable work.line, "capture", idx + 1);
                         |out|::attribute(@mutable work.line, "packets", pkts);
                         |out|::attribute(@mutable work.line, "indexed", idxd);
+                        match off != 0i64 {
+                            true -> {
+                                |out|::text(@mutable work.line, ",\"clock_offset_ns\":");
+                                |out|::signed(@mutable work.line, off);
+                            },
+                            false -> {}
+                        };
                         json_end(@mutable work.line);
                     }
                 };
