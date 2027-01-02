@@ -68,6 +68,15 @@ Choose the narrowest entry that fits the application.
   static ELF against live `dnsmasq`, `nginx`, OpenSSL 3, and `aioquic` over
   2-cert ECDSA P-256, ECDSA P-384, and RSA-2048 chains in
   [tests/native_dns](../tests/native_dns/)).
+- **Pure-Omega static authoritative DNS server — UDP, TCP, DoT, DoH & DoQ (zero OpenSSL, zero `libsoup`, zero `libquiche`, zero `libc`):**
+  Use [native DNS server](native_dns_server/) (shared `clients/dns/server.omg::Zone`
+  over RFC 1035 UDP/TCP, RFC 7858 DoT TLS 1.3 `ALPN dot`, RFC 8484 DoH HTTP/1.1 &
+  HTTP/2 `ALPN h2` `POST`/`GET`, and RFC 9250 DoQ QUIC v1 `ALPN doq` with `QID == 0`
+  and `DOQ_PROTOCOL_ERROR (0x2)` enforcement; zero `ForeignCodeExecution` and zero
+  `FilesystemContentRead`, verified as 100% static ELFs against both external
+  `curl`/Python `ssl`/`aioquic` and our pure-Omega static [native DNS](native_dns/)
+  client across IPv4/IPv6 and ECDSA P-256/P-384 in
+  [tests/native_dns_server](../tests/native_dns_server/)).
 - **Pure-Omega static proxy client — SOCKS5, HTTP CONNECT & nested TLS 1.3-in-TLS 1.3 HTTPS CONNECT (zero OpenSSL, zero `libsoup`, zero `libc`):**
   Use [native proxy](native_proxy/) (RFC 1928/1929 SOCKS5 `NO_AUTH`/`USERPASS`
   over IPv4/Domain/IPv6, RFC 9110 §9.3.6 plaintext HTTP `CONNECT` anonymous &
@@ -96,7 +105,8 @@ Choose the narrowest entry that fits the application.
 | Pure-Omega WebSocket over TLS 1.3 with zero `libsoup` and zero OpenSSL | [Native WSS](native_wss/) (HTTP/1.1) and [Native WSS2](native_wss2/) (RFC 8441 HTTP/2) over [tls13_channel](native_https/tls13_channel.omg) |
 | Pure-Omega EventSource (HTTP/1.1 & HTTP/2 SSE) over TLS 1.3 with zero `libsoup` and zero OpenSSL | [Native EventSource](native_eventsource/) over [tls13_channel](native_https/tls13_channel.omg), [clients/eventsource](../clients/eventsource/), and [protocols/sse](../protocols/sse/) |
 | Pure-Omega TLS 1.3 server (HTTPS/1.1 + HTTP/2 + gRPC + SSE + WSS) with zero OpenSSL | [Native server](native_server/) over [clients/tls13](../clients/tls13/), [clients/http](../clients/http/), [clients/http/http2](../clients/http/http2/), and [protocols/websocket](../protocols/websocket/) |
-| Pure-Omega encrypted DNS (DoT, DoH, DoQ) with zero OpenSSL/`libsoup`/`libquiche` | [Native DNS](native_dns/) over [tls13_channel](native_https/tls13_channel.omg), [native HTTPS](native_https/), and [clients/quic_native](../clients/quic_native/) |
+| Pure-Omega encrypted DNS client (DoT, DoH, DoQ) with zero OpenSSL/`libsoup`/`libquiche` | [Native DNS](native_dns/) over [tls13_channel](native_https/tls13_channel.omg), [native HTTPS](native_https/), and [clients/quic_native](../clients/quic_native/) |
+| Pure-Omega authoritative DNS server (UDP, TCP, DoT, DoH, DoQ) with zero OpenSSL/`libsoup`/`libquiche` | [Native DNS server](native_dns_server/) over [clients/dns/server.omg](../clients/dns/server.omg), [native server](native_server/), and [clients/quic_native](../clients/quic_native/) |
 | Full-method streaming HTTPS without `libsoup` (OpenSSL 3 TLS) | [Unified HTTPS](unified/) over [TLS flow](tls_flow/) and [racing](racing/) |
 | Resolve through a trusted peer (OpenSSL/`libsoup`/`libquiche` fallbacks) | [DNS over TLS](dot/), [HTTPS](doh/) or [QUIC](doq/) |
 | Verify names locally | [DNSSEC](dnssec/), [validated HTTPS](validated_https/) and [validated navigation](validated_navigation/) |

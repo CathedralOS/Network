@@ -1,0 +1,503 @@
+// 100% pure-Omega static authoritative DNS server fixture (UDP, TCP, DoT, DoH, DoQ).
+// Usage:
+//   native_dns_server_fixture <mode> <port> <max_count> [<cert_hex> <key_hex>]
+// Modes:
+//   udp4, udp6, tcp4, dot4-p256, dot6-p256, dot4-p384,
+//   doh4-p256, doh4-p384, doq4-p256, doq6-p256, doq4-p384
+use {network_dns_client}/server.omg as dns_srv;
+use {network_native_dns_server}/doh.omg as doh_srv;
+use {network_native_dns_server}/doq.omg as doq_srv;
+use {network_native_dns_server}/udp_tcp_dot.omg as d_srv;
+use {network_native_server}/server.omg as http_srv;
+use {network_native_server}/tls13_server.omg as tls_chan;
+use {network_tls13}/handshake.omg as tls;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> (ch - 97u8) + 10u8,
+        ch >= 65u8 && ch <= 70u8 -> (ch - 65u8) + 10u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex_var(
+    src: @[u8],
+    dst: @mutable [u8],
+    si: u64,
+    di: u64
+) -> u64
+    requires si <= src.length && di <= dst.length
+    ensures result <= dst.length
+    terminates by src.length - si
+    reaches none
+{
+    let done: bool8 = si == src.length;
+    let can_pair: bool8 = !done && src.length - si >= 2 && di < dst.length;
+    let hi: u8 = match can_pair {
+        true -> hex_nibble(src[si]),
+        false -> 255u8
+    };
+    let lo: u8 = match can_pair {
+        true -> hex_nibble(src[si + 1]),
+        false -> 255u8
+    };
+    let ok_b: bool8 = can_pair && hi <= 15u8 && lo <= 15u8;
+    match ok_b {
+        true -> {
+            dst[di] = (hi * 16u8) | lo;
+        },
+        false -> {}
+    };
+    transition {
+        done -> di,
+        !ok_b -> 0,
+        _ -> decode_hex_var(src, dst, si + 2, di + 1)
+    }
+}
+
+machine parse_u64(
+    src: @[u8],
+    idx: u64,
+    acc: u64
+) -> u64
+    requires idx <= src.length
+    terminates by src.length - idx
+    reaches none
+{
+    transition {
+        src.length == 0 || src.length > 10 -> 0,
+        idx >= src.length -> acc,
+        src[idx] < 48u8 || src[idx] > 57u8 -> 0,
+        _ -> parse_u64(src, idx + 1, acc *| 10 +| ((src[idx] - 48u8) as u64))
+    }
+}
+
+machine write_u64(
+    v: u64
+)
+    blocks?
+    reaches |io|::StandardOutput
+{
+    mutable buf: [u8; 24];
+    let n: u64 = fmt_digits(v, @mutable buf[..], 24);
+    match n < 24 {
+        true -> {
+            _ = blocks? |console|::Console::write_stdout_bytes(@buf[n..24]);
+        },
+        false -> {
+            _ = blocks? |console|::Console::write_stdout_bytes("0");
+        }
+    };
+
+    machine fmt_digits(
+        val: u64,
+        out: @mutable [u8],
+        pos: u64
+    ) -> u64
+        requires pos <= out.length
+        ensures result <= out.length
+        terminates by pos
+        reaches none
+    {
+        let next_p: u64 = match pos > 0 {
+            true -> pos - 1,
+            false -> 0
+        };
+        match val > 0 && pos > 0 {
+            true -> {
+                out[next_p] = 48u8 + ((val % 10) as u8);
+            },
+            false -> {}
+        };
+        transition val == 0 || pos == 0 {
+            true -> pos,
+            false -> fmt_digits(val / 10, out, next_p)
+        }
+    }
+}
+
+machine make_endpoint(
+    port: u16,
+    ipv6: bool8
+) -> |net|::EndpointAddress
+    reaches none
+{
+    mutable ep: |net|::EndpointAddress;
+    ep.port = port;
+    match ipv6 {
+        true -> {
+            ep.family = |net|::AddressFamily::Ipv6;
+            ep.octets[15] = 1u8;
+        },
+        false -> {
+            ep.family = |net|::AddressFamily::Ipv4;
+            ep.octets[0] = 127u8;
+            ep.octets[3] = 1u8;
+        }
+    };
+    ep
+}
+
+machine build_zone(
+) -> |dns_srv|::Zone
+    reaches none
+{
+    mutable z: |dns_srv|::Zone;
+    // api.omega.test -> \x03api\x05omega\x04test\x00 (16 bytes)
+    let q_api: [u8; 16] = [
+        3u8, 97u8, 112u8, 105u8, 5u8, 111u8, 109u8, 101u8, 103u8, 97u8, 4u8, 116u8, 101u8, 115u8, 116u8, 0u8
+    ];
+    let r_a: [u8; 4] = [198u8, 51u8, 100u8, 42u8];
+    let r_aaaa: [u8; 16] = [
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x42u8
+    ];
+    // TXT RDATA: length-prefixed character-string "\x0dv=omega-dns-1"
+    let r_txt: [u8; 14] = [
+        13u8, 118u8, 61u8, 111u8, 109u8, 101u8, 103u8, 97u8, 45u8, 100u8, 110u8, 115u8, 45u8, 49u8
+    ];
+    _ = |dns_srv|::add_record(@mutable z, @q_api[..], |dns_srv|::TYPE_A, 300u32, @r_a[..]);
+    _ = |dns_srv|::add_record(@mutable z, @q_api[..], |dns_srv|::TYPE_AAAA, 300u32, @r_aaaa[..]);
+    _ = |dns_srv|::add_record(@mutable z, @q_api[..], |dns_srv|::TYPE_TXT, 120u32, @r_txt[..]);
+
+    // onlyv4.omega.test -> \x06onlyv4\x05omega\x04test\x00 (19 bytes)
+    let q_v4: [u8; 19] = [
+        6u8, 111u8, 110u8, 108u8, 121u8, 118u8, 52u8, 5u8, 111u8, 109u8, 101u8, 103u8, 97u8, 4u8, 116u8, 101u8, 115u8, 116u8, 0u8
+    ];
+    let r_v4: [u8; 4] = [192u8, 0u8, 2u8, 7u8];
+    _ = |dns_srv|::add_record(@mutable z, @q_v4[..], |dns_srv|::TYPE_A, 60u32, @r_v4[..]);
+    z
+}
+
+machine fill_seed_32(
+    dst: @mutable [u8; 32],
+    base: u8,
+    i: u64
+)
+    requires i <= 32
+    terminates by 32 - i
+    reaches none
+{
+    match i < 32 {
+        true -> {
+            dst[i] = base +% ((i as u8) *% 29u8) +% 11u8;
+        },
+        false -> {}
+    };
+    transition i >= 32 {
+        true -> {},
+        false -> fill_seed_32(dst, base, i + 1)
+    }
+}
+
+machine make_tls_entropy(
+) -> |tls_chan|::ServerEntropy
+    reaches none
+{
+    mutable ent: |tls_chan|::ServerEntropy;
+    fill_seed_32(@mutable ent.server_random, 0x31u8, 0);
+    fill_seed_32(@mutable ent.eph_x25519_scalar, 0x57u8, 0);
+    fill_seed_32(@mutable ent.eph_p256_scalar, 0x73u8, 0);
+    ent
+}
+
+machine read_arg(
+    idx: u64,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches |io|::ProcessArguments
+{
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(idx, dst);
+    let out: u64 = match r {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= dst.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    out
+}
+
+machine run_dot(
+    ep: |net|::EndpointAddress,
+    max_conns: u64,
+    is_p384: bool8,
+    cert_der: @[u8],
+    key_bytes: @[u8],
+    zone: @|dns_srv|::Zone
+) -> i32
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardOutput
+{
+    mutable cfg: |d_srv|::DotServerConfig;
+    cfg.bind_address = ep;
+    cfg.backlog = 16u32;
+    cfg.max_connections = max_conns;
+    cfg.accept_timeout_ms = 15000;
+    cfg.io_timeout_ms = 5000;
+    cfg.identity.alpn_mode = |tls|::SERVER_ALPN_DOT;
+    let clen: u64 = match cert_der.length <= 2048 {
+        true -> cert_der.length,
+        false -> 0
+    };
+    _ = |slice|::copy_range::<u8>(cert_der, @mutable cfg.identity.leaf_cert_der[..], 0, 0, clen);
+    cfg.identity.leaf_cert_len = clen;
+    match is_p384 {
+        true -> {
+            cfg.identity.key_kind = |tls_chan|::KEY_P384;
+            match key_bytes.length == 48 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(key_bytes, @mutable cfg.identity.leaf_p384_scalar[..], 0, 0, 48);
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            cfg.identity.key_kind = |tls_chan|::KEY_P256;
+            match key_bytes.length == 32 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(key_bytes, @mutable cfg.identity.leaf_p256_scalar[..], 0, 0, 32);
+                },
+                false -> {}
+            };
+        }
+    };
+    cfg.base_entropy = make_tls_entropy();
+    let st: |d_srv|::DnsServerStats = blocks? |d_srv|::serve_dot(@cfg, zone);
+    _ = blocks? |console|::Console::write_stdout_bytes("DOT_STATS conns=");
+    blocks? write_u64(st.connections_accepted);
+    _ = blocks? |console|::Console::write_stdout_bytes(" hs_ok=");
+    blocks? write_u64(st.handshakes_ok);
+    _ = blocks? |console|::Console::write_stdout_bytes(" queries=");
+    blocks? write_u64(st.queries_served);
+    _ = blocks? |console|::Console::write_stdout_bytes("\n");
+    transition st.queries_served > 0 {
+        true -> 0,
+        false -> 1
+    }
+}
+
+machine run_doh(
+    ep: |net|::EndpointAddress,
+    max_conns: u64,
+    is_p384: bool8,
+    cert_der: @[u8],
+    key_bytes: @[u8],
+    zone: @|dns_srv|::Zone
+) -> i32
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardOutput
+{
+    mutable cfg: |http_srv|::ServerConfig;
+    cfg.bind_address = ep;
+    cfg.backlog = 16u32;
+    cfg.max_connections = max_conns;
+    cfg.accept_timeout_ms = 15000;
+    cfg.io_timeout_ms = 5000;
+    cfg.identity.alpn_mode = |tls|::SERVER_ALPN_H2_OR_H1;
+    let clen: u64 = match cert_der.length <= 2048 {
+        true -> cert_der.length,
+        false -> 0
+    };
+    _ = |slice|::copy_range::<u8>(cert_der, @mutable cfg.identity.leaf_cert_der[..], 0, 0, clen);
+    cfg.identity.leaf_cert_len = clen;
+    match is_p384 {
+        true -> {
+            cfg.identity.key_kind = |tls_chan|::KEY_P384;
+            match key_bytes.length == 48 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(key_bytes, @mutable cfg.identity.leaf_p384_scalar[..], 0, 0, 48);
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            cfg.identity.key_kind = |tls_chan|::KEY_P256;
+            match key_bytes.length == 32 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(key_bytes, @mutable cfg.identity.leaf_p256_scalar[..], 0, 0, 32);
+                },
+                false -> {}
+            };
+        }
+    };
+    cfg.base_entropy = make_tls_entropy();
+    let res: |doh_srv|::DohResult = blocks? |doh_srv|::serve_doh(@cfg, "/dns-query", zone);
+    _ = blocks? |console|::Console::write_stdout_bytes("DOH_STATS conns=");
+    blocks? write_u64(res.server.connections_accepted);
+    _ = blocks? |console|::Console::write_stdout_bytes(" post=");
+    blocks? write_u64(res.doh_post_ok);
+    _ = blocks? |console|::Console::write_stdout_bytes(" get=");
+    blocks? write_u64(res.doh_get_ok);
+    _ = blocks? |console|::Console::write_stdout_bytes(" refusals=");
+    blocks? write_u64(res.doh_refusals);
+    _ = blocks? |console|::Console::write_stdout_bytes("\n");
+    transition res.doh_post_ok +| res.doh_get_ok > 0 {
+        true -> 0,
+        false -> 1
+    }
+}
+
+machine run_doq(
+    ep: |net|::EndpointAddress,
+    max_conns: u64,
+    is_p384: bool8,
+    cert_der: @[u8],
+    key_bytes: @[u8],
+    zone: @|dns_srv|::Zone
+) -> i32
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardOutput
+{
+    mutable cfg: |doq_srv|::DoqServerConfig;
+    let clen: u64 = match cert_der.length <= 2048 {
+        true -> cert_der.length,
+        false -> 0
+    };
+    _ = |slice|::copy_range::<u8>(cert_der, @mutable cfg.leaf_cert_der[..], 0, 0, clen);
+    cfg.leaf_cert_len = clen;
+    cfg.key_kind = match is_p384 {
+        true -> |doq_srv|::KEY_KIND_P384,
+        false -> |doq_srv|::KEY_KIND_P256
+    };
+    let klen: u64 = match key_bytes.length <= 48 {
+        true -> key_bytes.length,
+        false -> 0
+    };
+    _ = |slice|::copy_range::<u8>(key_bytes, @mutable cfg.leaf_priv[..], 0, 0, klen);
+    fill_seed_32(@mutable cfg.seed_entropy, 0x91u8, 0);
+    cfg.max_connections = max_conns;
+    cfg.idle_timeout_ms = 2000;
+    cfg.overall_timeout_ms = 15000;
+    let st: |doq_srv|::DoqStats = blocks? |doq_srv|::serve_doq(ep, @cfg, zone);
+    _ = blocks? |console|::Console::write_stdout_bytes("DOQ_STATS conns=");
+    blocks? write_u64(st.connections_served);
+    _ = blocks? |console|::Console::write_stdout_bytes(" queries=");
+    blocks? write_u64(st.queries_served);
+    _ = blocks? |console|::Console::write_stdout_bytes(" proto_ref=");
+    blocks? write_u64(st.protocol_refusals);
+    _ = blocks? |console|::Console::write_stdout_bytes(" init_ref=");
+    blocks? write_u64(st.refused_initials);
+    _ = blocks? |console|::Console::write_stdout_bytes(" bad_pkt=");
+    blocks? write_u64(st.bad_packets_ignored);
+    _ = blocks? |console|::Console::write_stdout_bytes("\n");
+    transition st.ok && st.queries_served > 0 {
+        true -> 0,
+        false -> 1
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::ProcessArguments + |io|::StandardOutput + |proc|::ProcessExit
+{
+    mutable mode_b: [u8; 32];
+    mutable port_b: [u8; 16];
+    mutable max_b: [u8; 16];
+    let mlen: u64 = read_arg(1, @mutable mode_b[..]);
+    let plen: u64 = read_arg(2, @mutable port_b[..]);
+    let xlen: u64 = read_arg(3, @mutable max_b[..]);
+    let mode: @[u8] = @mode_b[0..mlen];
+    let port_raw: u64 = parse_u64(@port_b[0..plen], 0, 0);
+    let port: u16 = match port_raw <= 65535 {
+        true -> port_raw as u16,
+        false -> 0u16
+    };
+    let max_n: u64 = parse_u64(@max_b[0..xlen], 0, 0);
+    let zone: |dns_srv|::Zone = build_zone();
+
+    mutable cert_hex: [u8; 4096];
+    mutable key_hex: [u8; 128];
+    mutable cert_der: [u8; 2048];
+    mutable key_raw: [u8; 64];
+    let chlen: u64 = read_arg(4, @mutable cert_hex[..]);
+    let khlen: u64 = read_arg(5, @mutable key_hex[..]);
+    let cder_len: u64 = match chlen > 0 {
+        true -> decode_hex_var(@cert_hex[0..chlen], @mutable cert_der[..], 0, 0),
+        false -> 0
+    };
+    let kraw_len: u64 = match khlen > 0 {
+        true -> decode_hex_var(@key_hex[0..khlen], @mutable key_raw[..], 0, 0),
+        false -> 0
+    };
+
+    let code: i32 = match {
+        port == 0u16 -> 2,
+        |slice|::bytes_equal(mode, "udp4") -> {
+            let st: |d_srv|::DnsServerStats = blocks? |d_srv|::serve_udp(make_endpoint(port, false), @zone, max_n, 15000);
+            _ = blocks? |console|::Console::write_stdout_bytes("UDP_STATS queries=");
+            blocks? write_u64(st.queries_served);
+            _ = blocks? |console|::Console::write_stdout_bytes(" nx=");
+            blocks? write_u64(st.nxdomain_replies);
+            _ = blocks? |console|::Console::write_stdout_bytes(" err=");
+            blocks? write_u64(st.error_replies);
+            _ = blocks? |console|::Console::write_stdout_bytes(" ref=");
+            blocks? write_u64(st.refusals);
+            _ = blocks? |console|::Console::write_stdout_bytes("\n");
+            match st.queries_served > 0 {
+                true -> 0,
+                false -> 1
+            }
+        },
+        |slice|::bytes_equal(mode, "udp6") -> {
+            let st: |d_srv|::DnsServerStats = blocks? |d_srv|::serve_udp(make_endpoint(port, true), @zone, max_n, 15000);
+            _ = blocks? |console|::Console::write_stdout_bytes("UDP6_STATS queries=");
+            blocks? write_u64(st.queries_served);
+            _ = blocks? |console|::Console::write_stdout_bytes("\n");
+            match st.queries_served > 0 {
+                true -> 0,
+                false -> 1
+            }
+        },
+        |slice|::bytes_equal(mode, "tcp4") -> {
+            let st: |d_srv|::DnsServerStats = blocks? |d_srv|::serve_tcp(make_endpoint(port, false), 16u32, @zone, max_n, 15000, 5000);
+            _ = blocks? |console|::Console::write_stdout_bytes("TCP_STATS conns=");
+            blocks? write_u64(st.connections_accepted);
+            _ = blocks? |console|::Console::write_stdout_bytes(" queries=");
+            blocks? write_u64(st.queries_served);
+            _ = blocks? |console|::Console::write_stdout_bytes(" ref=");
+            blocks? write_u64(st.refusals);
+            _ = blocks? |console|::Console::write_stdout_bytes("\n");
+            match st.queries_served > 0 {
+                true -> 0,
+                false -> 1
+            }
+        },
+        |slice|::bytes_equal(mode, "dot4-p256") ->
+            blocks? run_dot(make_endpoint(port, false), max_n, false, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        |slice|::bytes_equal(mode, "dot6-p256") ->
+            blocks? run_dot(make_endpoint(port, true), max_n, false, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        |slice|::bytes_equal(mode, "dot4-p384") ->
+            blocks? run_dot(make_endpoint(port, false), max_n, true, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        |slice|::bytes_equal(mode, "doh4-p256") ->
+            blocks? run_doh(make_endpoint(port, false), max_n, false, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        |slice|::bytes_equal(mode, "doh4-p384") ->
+            blocks? run_doh(make_endpoint(port, false), max_n, true, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        |slice|::bytes_equal(mode, "doq4-p256") ->
+            blocks? run_doq(make_endpoint(port, false), max_n, false, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        |slice|::bytes_equal(mode, "doq6-p256") ->
+            blocks? run_doq(make_endpoint(port, true), max_n, false, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        |slice|::bytes_equal(mode, "doq4-p384") ->
+            blocks? run_doq(make_endpoint(port, false), max_n, true, @cert_der[0..cder_len], @key_raw[0..kraw_len], @zone),
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code);
+}

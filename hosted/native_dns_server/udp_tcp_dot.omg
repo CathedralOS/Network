@@ -1,0 +1,733 @@
+// 100% pure-Omega authoritative DNS server transports:
+//   - RFC 1035 plain UDP (`serve_udp`)
+//   - RFC 1035 §4.2.2 / RFC 7766 persistent multi-query TCP (`serve_tcp`)
+//   - RFC 7858 persistent multi-query DNS-over-TLS 1.3 (`serve_dot`, ALPN `dot`)
+// ZERO ForeignCodeExecution, ZERO OpenSSL, ZERO libc.
+use {network_dns}/stream.omg as dstream;
+use {network_dns_client}/server.omg as dns_srv;
+use {network_native_server}/tls13_server.omg as chan;
+use {network_tls13}/handshake.omg as tls;
+use {network_tls13}/sha256.omg as kdf;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+
+const MAX_DNS_BUF: u64 = 4096;
+const TCP_RX_CAP: u64 = 8192;
+
+public data DnsServerStats [copy] {
+    status: u8;
+    connections_accepted: u64;
+    handshakes_ok: u64;
+    handshakes_failed: u64;
+    queries_served: u64;
+    nxdomain_replies: u64;
+    error_replies: u64;
+    refusals: u64;
+}
+
+public data DotServerConfig [copy] {
+    bind_address: |net|::EndpointAddress;
+    backlog: u32;
+    max_connections: u64;
+    accept_timeout_ms: u64;
+    io_timeout_ms: u64;
+    identity: |chan|::ServerIdentity;
+    base_entropy: |chan|::ServerEntropy;
+}
+
+data DotRuntime {
+    tls_buf: |chan|::ServerChannelBuffers;
+    rx: [u8; 8192];
+    rx_len: u64;
+    resp_wire: [u8; 4098];
+}
+
+data TcpRuntime {
+    rx: [u8; 8192];
+    rx_len: u64;
+    resp_wire: [u8; 4098];
+}
+
+machine shift_bytes(
+    buf: @mutable [u8; 8192],
+    from: u64,
+    count: u64,
+    idx: u64
+)
+    requires from <= 8192 && count <= 8192 - from && idx <= count
+    terminates by count - idx
+    reaches none
+{
+    match idx < count && idx < 8192 && from + idx < 8192 {
+        true -> {
+            buf[idx] = buf[from + idx];
+        },
+        false -> {}
+    };
+    transition idx >= count {
+        true -> {},
+        false -> shift_bytes(buf, from, count, idx + 1)
+    }
+}
+
+machine derive_32(
+    seed: @[u8; 32],
+    seq: u64,
+    tag: u8
+) -> [u8; 32]
+    reaches none
+{
+    mutable h: |kdf|::Hasher = |kdf|::hasher_init();
+    |kdf|::hasher_update(@mutable h, @seed[..]);
+    mutable meta: [u8; 9];
+    meta[0] = tag;
+    meta[1] = (seq & 0xffu64) as u8;
+    meta[2] = ((seq >> 8u64) & 0xffu64) as u8;
+    meta[3] = ((seq >> 16u64) & 0xffu64) as u8;
+    meta[4] = ((seq >> 24u64) & 0xffu64) as u8;
+    meta[5] = ((seq >> 32u64) & 0xffu64) as u8;
+    meta[6] = ((seq >> 40u64) & 0xffu64) as u8;
+    meta[7] = ((seq >> 48u64) & 0xffu64) as u8;
+    meta[8] = ((seq >> 56u64) & 0xffu64) as u8;
+    |kdf|::hasher_update(@mutable h, @meta[..]);
+    |kdf|::hasher_digest(@h)
+}
+
+machine derive_entropy(
+    base: @|chan|::ServerEntropy,
+    seq: u64
+) -> |chan|::ServerEntropy
+    reaches none
+{
+    mutable out: |chan|::ServerEntropy;
+    out.server_random = derive_32(@base.server_random, seq, 1u8);
+    out.eph_x25519_scalar = derive_32(@base.eph_x25519_scalar, seq, 2u8);
+    out.eph_p256_scalar = derive_32(@base.eph_p256_scalar, seq, 3u8);
+    let p384_lo: [u8; 32] = derive_32(@base.server_random, seq, 4u8);
+    let p384_hi: [u8; 32] = derive_32(@base.eph_x25519_scalar, seq, 5u8);
+    _ = |slice|::copy_range::<u8>(@p384_lo[..], @mutable out.eph_p384_scalar[..], 0, 0, 32);
+    _ = |slice|::copy_range::<u8>(@p384_hi[..], @mutable out.eph_p384_scalar[..], 0, 32, 16);
+    out
+}
+
+machine record_reply_stats(
+    stats: @mutable DnsServerStats,
+    rcode: u8
+)
+    reaches none
+{
+    stats.queries_served = stats.queries_served +| 1;
+    match {
+        rcode == |dns_srv|::RCODE_NXDOMAIN -> {
+            stats.nxdomain_replies = stats.nxdomain_replies +| 1;
+        },
+        rcode != |dns_srv|::RCODE_NOERROR -> {
+            stats.error_replies = stats.error_replies +| 1;
+        },
+        _ -> {}
+    };
+}
+
+// =========================================================================
+// 1. Plain RFC 1035 UDP authoritative DNS responder
+// =========================================================================
+public machine serve_udp(
+    bind_address: |net|::EndpointAddress,
+    zone: @|dns_srv|::Zone,
+    max_queries: u64,
+    overall_timeout_ms: u64
+) -> DnsServerStats
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let bound: |net|::DatagramSocketOutcome = blocks? |net|::NetworkService::bind_datagram(bind_address);
+    let res: DnsServerStats = match bound {
+        |net|::DatagramSocketOutcome::Error { kind } -> DnsServerStats { status: |chan|::IO_FAILED, .. },
+        |net|::DatagramSocketOutcome::Ok { socket } -> {
+            mutable stats: DnsServerStats = DnsServerStats { status: |chan|::OK, .. };
+            let dl: u64 = |chan|::now() +| overall_timeout_ms;
+            blocks? udp_loop(@socket, zone, max_queries, dl, @mutable stats);
+            _ = blocks? |net|::NetworkService::close_datagram(move socket);
+            stats
+        }
+    };
+    res
+
+    machine udp_loop(
+        sock: @|net|::DatagramSocket,
+        z: @|dns_srv|::Zone,
+        limit: u64,
+        dl: u64,
+        st: @mutable DnsServerStats
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let now: u64 = |chan|::now();
+        let done: bool8 = (limit > 0 && st.queries_served >= limit) || now >= dl;
+        transition done {
+            true -> {},
+            false -> blocks? udp_step(sock, z, limit, dl, st)
+        }
+    }
+
+    machine udp_step(
+        sock: @|net|::DatagramSocket,
+        z: @|dns_srv|::Zone,
+        limit: u64,
+        dl: u64,
+        st: @mutable DnsServerStats
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let rem: u64 = dl -| |chan|::now();
+        let wait_ms: u32 = match rem > 200 {
+            true -> 200u32,
+            false -> rem as u32
+        };
+        mutable slots: [|poll|::Slot; 1];
+        let watched: bool8 = |poll|::Readiness::watch(@mutable slots[..], 0, @sock.socket, true, false);
+        let wres: |net|::TransferOutcome = match watched && wait_ms > 0u32 {
+            true -> blocks? |poll|::Readiness::wait(@mutable slots[..], wait_ms),
+            false -> |net|::TransferOutcome::Ok { count: 0 }
+        };
+        let ready: u64 = match wres {
+            |net|::TransferOutcome::Ok { count } -> count,
+            _ -> 0
+        };
+        mutable rx: [u8; 4096];
+        mutable tx: [u8; 4096];
+        match ready > 0 {
+            true -> {
+                let r: |net|::DatagramReceiveOutcome = blocks? |net|::NetworkService::receive_datagram(sock, @mutable rx[..], MAX_DNS_BUF);
+                match r {
+                    |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+                        match count >= 12 && count <= MAX_DNS_BUF {
+                            true -> {
+                                let rep: |dns_srv|::ReplyResult = |dns_srv|::handle_query(z, @rx[0..count], @mutable tx[..]);
+                                match rep.written >= 12 && rep.written <= MAX_DNS_BUF {
+                                    true -> {
+                                        _ = blocks? |net|::NetworkService::send_datagram_to(sock, peer, @tx[0..rep.written]);
+                                        record_reply_stats(st, rep.rcode);
+                                    },
+                                    false -> {
+                                        st.refusals = st.refusals +| 1;
+                                    }
+                                };
+                            },
+                            false -> {
+                                st.refusals = st.refusals +| 1;
+                            }
+                        },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        blocks? udp_loop(sock, z, limit, dl, st)
+    }
+}
+
+// =========================================================================
+// 2. Plain RFC 1035 §4.2.2 / RFC 7766 TCP authoritative DNS responder
+// =========================================================================
+machine wait_tcp_io(
+    flow: @|net|::ConnectedFlow,
+    read: bool8,
+    dl: u64
+) -> u8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network
+{
+    mutable slots: [|poll|::Slot; 1];
+    let rem: u64 = dl -| |chan|::now();
+    let res: u8 = match {
+        rem == 0 || rem > 300000 -> |chan|::TIMEOUT,
+        !|poll|::Readiness::watch(@mutable slots[..], 0, @flow.socket, read, !read) -> |chan|::IO_FAILED,
+        _ ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], rem as u32) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count == 1 {
+                        true -> |chan|::MORE,
+                        false -> |chan|::TIMEOUT
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match kind in |net|::NetworkErrorKind::Interrupted {
+                        true -> |chan|::MORE,
+                        false -> |chan|::IO_FAILED
+                    }
+            }
+    };
+    res
+}
+
+machine tcp_send_all(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    off: u64,
+    dl: u64
+) -> u8
+    requires off <= bytes.length
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+{
+    transition off >= bytes.length {
+        true -> |chan|::OK,
+        false -> blocks? step_send(flow, bytes, off, dl)
+    }
+
+    machine step_send(
+        f: @|net|::ConnectedFlow,
+        b: @[u8],
+        pos: u64,
+        deadline: u64
+    ) -> u8
+        requires pos < b.length
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let r: |net|::TransferOutcome = match |chan|::now() < deadline {
+            true -> blocks? |net|::NetworkService::send_flow(f, @b[pos..b.length]),
+            false -> |net|::TransferOutcome::Error { kind: |net|::NetworkErrorKind::TimedOut { } }
+        };
+        let sent_n: u64 = match r {
+            |net|::TransferOutcome::Ok { count } -> count,
+            _ -> 0
+        };
+        let action: u8 = match r {
+            |net|::TransferOutcome::Ok { count } ->
+                match count > 0 && count <= b.length - pos {
+                    true -> 1u8,
+                    false -> 4u8
+                },
+            |net|::TransferOutcome::Error { kind } ->
+                match kind {
+                    |net|::NetworkErrorKind::WouldBlock -> 2u8,
+                    |net|::NetworkErrorKind::Interrupted -> 3u8,
+                    |net|::NetworkErrorKind::TimedOut -> 5u8,
+                    _ -> 4u8
+                }
+        };
+        let next_pos: u64 = match action == 1u8 && sent_n <= b.length - pos {
+            true -> pos + sent_n,
+            false -> pos
+        };
+        transition {
+            action == 1u8 -> blocks? tcp_send_all(f, b, next_pos, deadline),
+            action == 2u8 -> blocks? retry_send(f, b, pos, deadline),
+            action == 3u8 -> blocks? tcp_send_all(f, b, pos, deadline),
+            action == 5u8 -> |chan|::TIMEOUT,
+            _ -> |chan|::IO_FAILED
+        }
+    }
+
+    machine retry_send(
+        f: @|net|::ConnectedFlow,
+        b: @[u8],
+        pos: u64,
+        deadline: u64
+    ) -> u8
+        requires pos < b.length
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let w: u8 = blocks? wait_tcp_io(f, false, deadline);
+        transition w == |chan|::MORE {
+            true -> blocks? tcp_send_all(f, b, pos, deadline),
+            false -> w
+        }
+    }
+}
+
+public machine serve_tcp(
+    bind_address: |net|::EndpointAddress,
+    backlog: u32,
+    zone: @|dns_srv|::Zone,
+    max_connections: u64,
+    accept_timeout_ms: u64,
+    io_timeout_ms: u64
+) -> DnsServerStats
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let bl: u32 = match backlog > 0u32 {
+        true -> backlog,
+        false -> 16u32
+    };
+    let bound: |net|::ListenerOutcome = blocks? |net|::NetworkService::bind_listener(bind_address, bl);
+    let res: DnsServerStats = match bound {
+        |net|::ListenerOutcome::Error { kind } -> DnsServerStats { status: |chan|::IO_FAILED, .. },
+        |net|::ListenerOutcome::Ok { listener } -> {
+            mutable stats: DnsServerStats = DnsServerStats { status: |chan|::OK, .. };
+            mutable rt: TcpRuntime;
+            let accept_dl: u64 = |chan|::now() +| accept_timeout_ms;
+            blocks? tcp_accept_loop(@listener, zone, max_connections, accept_dl, io_timeout_ms, @mutable rt, @mutable stats);
+            _ = blocks? |net|::NetworkService::close_listener(move listener);
+            stats
+        }
+    };
+    res
+
+    machine tcp_accept_loop(
+        listener: @|net|::ListenerSocket,
+        z: @|dns_srv|::Zone,
+        max_conns: u64,
+        accept_dl: u64,
+        io_ms: u64,
+        rt: @mutable TcpRuntime,
+        st: @mutable DnsServerStats
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let reached: bool8 = max_conns > 0 && st.connections_accepted >= max_conns;
+        let cont: bool8 = match {
+            reached -> false,
+            |chan|::now() >= accept_dl -> false,
+            _ ->
+                match blocks? |net|::NetworkService::accept_flow(listener) {
+                    |net|::FlowOutcome::Ok { flow } -> {
+                        st.connections_accepted = st.connections_accepted +| 1;
+                        rt.rx_len = 0;
+                        let io_dl: u64 = |chan|::now() +| io_ms;
+                        blocks? tcp_conn_loop(@flow, z, rt, st, io_dl);
+                        _ = blocks? |net|::NetworkService::close_flow(move flow);
+                        true
+                    },
+                    |net|::FlowOutcome::Error { kind } ->
+                        match kind {
+                            |net|::NetworkErrorKind::WouldBlock -> (blocks? |chan|::wait_listener(listener, accept_dl)) == |chan|::MORE,
+                            |net|::NetworkErrorKind::Interrupted -> true,
+                            _ -> false
+                        }
+                }
+        };
+        transition cont {
+            true -> blocks? tcp_accept_loop(listener, z, max_conns, accept_dl, io_ms, rt, st),
+            false -> {}
+        }
+    }
+
+    machine tcp_drain_frames(
+        flow: @|net|::ConnectedFlow,
+        z: @|dns_srv|::Zone,
+        rt: @mutable TcpRuntime,
+        st: @mutable DnsServerStats,
+        eof: bool8,
+        dl: u64,
+        fuel: u64
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let cur: u64 = rt.rx_len;
+        let fr: |dstream|::Frame = match cur <= TCP_RX_CAP {
+            true -> |dstream|::decode(@rt.rx[0..cur], eof),
+            false -> |dstream|::Frame { status: |dstream|::INVALID, .. }
+        };
+        let step_st: u8 = match {
+            fuel == 0 -> |chan|::LIMIT,
+            fr.status == |dstream|::END -> |chan|::CLOSED,
+            fr.status == |dstream|::SHORT -> |chan|::MORE,
+            fr.status != |dstream|::OK -> {
+                st.refusals = st.refusals +| 1;
+                |chan|::INVALID
+            },
+            fr.consumed > cur || fr.consumed < 14 || fr.consumed > MAX_DNS_BUF + 2 -> {
+                st.refusals = st.refusals +| 1;
+                |chan|::INVALID
+            },
+            _ -> {
+                let c: u64 = fr.consumed;
+                let rep: |dns_srv|::ReplyResult = |dns_srv|::handle_query(z, @rt.rx[2..c], @mutable rt.resp_wire[2..4098]);
+                let framed: u64 = match rep.written >= 12 && rep.written <= MAX_DNS_BUF {
+                    true -> |dstream|::prefix(@mutable rt.resp_wire[..], rep.written),
+                    false -> 0
+                };
+                let rem: u64 = cur - c;
+                match rem > 0 && c <= TCP_RX_CAP && rem <= TCP_RX_CAP - c {
+                    true -> shift_bytes(@mutable rt.rx, c, rem, 0),
+                    false -> {}
+                };
+                rt.rx_len = rem;
+                match framed >= 14 && framed <= 4098 {
+                    true -> {
+                        let sw: u8 = blocks? tcp_send_all(flow, @rt.resp_wire[0..framed], 0, dl);
+                        match sw == |chan|::OK {
+                            true -> {
+                                record_reply_stats(st, rep.rcode);
+                                |chan|::OK
+                            },
+                            false -> sw
+                        }
+                    },
+                    false -> {
+                        st.refusals = st.refusals +| 1;
+                        |chan|::INVALID
+                    }
+                }
+            }
+        };
+        transition step_st == |chan|::OK && fuel > 1 {
+            true -> blocks? tcp_drain_frames(flow, z, rt, st, eof, dl, fuel - 1),
+            false -> step_st
+        }
+    }
+
+    machine tcp_conn_loop(
+        flow: @|net|::ConnectedFlow,
+        z: @|dns_srv|::Zone,
+        rt: @mutable TcpRuntime,
+        st: @mutable DnsServerStats,
+        dl: u64
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let used: u64 = rt.rx_len;
+        let can_read: bool8 = used < TCP_RX_CAP && |chan|::now() < dl;
+        let r: |net|::TransferOutcome = match can_read {
+            true -> blocks? |net|::NetworkService::receive_flow(flow, @mutable rt.rx[used..TCP_RX_CAP], TCP_RX_CAP - used),
+            false -> |net|::TransferOutcome::Error { kind: |net|::NetworkErrorKind::TimedOut { } }
+        };
+        let keep: bool8 = match r {
+            |net|::TransferOutcome::Ok { count } ->
+                match count == 0 {
+                    true -> {
+                        _ = blocks? tcp_drain_frames(flow, z, rt, st, true, dl, 16);
+                        false
+                    },
+                    false ->
+                        match used <= TCP_RX_CAP && count <= TCP_RX_CAP - used {
+                            true -> {
+                                rt.rx_len = used + count;
+                                let ds: u8 = blocks? tcp_drain_frames(flow, z, rt, st, false, dl, 16);
+                                ds == |chan|::MORE || ds == |chan|::OK
+                            },
+                            false -> false
+                        }
+                },
+            |net|::TransferOutcome::Error { kind } ->
+                match kind {
+                    |net|::NetworkErrorKind::WouldBlock -> (blocks? wait_tcp_io(flow, true, dl)) == |chan|::MORE,
+                    |net|::NetworkErrorKind::Interrupted -> true,
+                    _ -> false
+                }
+        };
+        transition keep {
+            true -> blocks? tcp_conn_loop(flow, z, rt, st, dl),
+            false -> {}
+        }
+    }
+}
+
+// =========================================================================
+// 3. RFC 7858 DNS-over-TLS 1.3 authoritative DNS responder (ALPN `dot`)
+// =========================================================================
+public machine serve_dot(
+    config: @DotServerConfig,
+    zone: @|dns_srv|::Zone
+) -> DnsServerStats
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let bl: u32 = match config.backlog > 0u32 {
+        true -> config.backlog,
+        false -> 16u32
+    };
+    let bound: |net|::ListenerOutcome = blocks? |net|::NetworkService::bind_listener(config.bind_address, bl);
+    let res: DnsServerStats = match bound {
+        |net|::ListenerOutcome::Error { kind } -> DnsServerStats { status: |chan|::IO_FAILED, .. },
+        |net|::ListenerOutcome::Ok { listener } -> {
+            mutable stats: DnsServerStats = DnsServerStats { status: |chan|::OK, .. };
+            mutable rt: DotRuntime;
+            let accept_dl: u64 = |chan|::now() +| config.accept_timeout_ms;
+            blocks? dot_accept_loop(@listener, config, zone, accept_dl, 0, @mutable rt, @mutable stats);
+            _ = blocks? |net|::NetworkService::close_listener(move listener);
+            stats
+        }
+    };
+    res
+
+    machine dot_accept_loop(
+        listener: @|net|::ListenerSocket,
+        cfg: @DotServerConfig,
+        z: @|dns_srv|::Zone,
+        accept_dl: u64,
+        seq: u64,
+        rt: @mutable DotRuntime,
+        st: @mutable DnsServerStats
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkServe + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let reached: bool8 = cfg.max_connections > 0 && st.connections_accepted >= cfg.max_connections;
+        let cont: bool8 = match {
+            reached -> false,
+            |chan|::now() >= accept_dl -> false,
+            _ ->
+                match blocks? |net|::NetworkService::accept_flow(listener) {
+                    |net|::FlowOutcome::Ok { flow } -> {
+                        st.connections_accepted = st.connections_accepted +| 1;
+                        let ent: |chan|::ServerEntropy = derive_entropy(@cfg.base_entropy, seq +| 1);
+                        let io_dl: u64 = |chan|::now() +| cfg.io_timeout_ms;
+                        mutable id_copy: |chan|::ServerIdentity = cfg.identity;
+                        match id_copy.alpn_mode == |tls|::SERVER_ALPN_NONE {
+                            true -> {
+                                id_copy.alpn_mode = |tls|::SERVER_ALPN_DOT;
+                            },
+                            false -> {}
+                        };
+                        let hs: u8 = blocks? |chan|::accept_handshake(@flow, @id_copy, @ent, io_dl, @mutable rt.tls_buf);
+                        match hs == |chan|::OK {
+                            true -> {
+                                st.handshakes_ok = st.handshakes_ok +| 1;
+                                rt.rx_len = 0;
+                                blocks? dot_conn_loop(@flow, z, rt, st, io_dl);
+                                _ = blocks? |chan|::write_close(@flow, @mutable rt.tls_buf, |chan|::now() +| 500);
+                            },
+                            false -> {
+                                st.handshakes_failed = st.handshakes_failed +| 1;
+                            }
+                        };
+                        _ = blocks? |net|::NetworkService::close_flow(move flow);
+                        true
+                    },
+                    |net|::FlowOutcome::Error { kind } ->
+                        match kind {
+                            |net|::NetworkErrorKind::WouldBlock -> (blocks? |chan|::wait_listener(listener, accept_dl)) == |chan|::MORE,
+                            |net|::NetworkErrorKind::Interrupted -> true,
+                            _ -> false
+                        }
+                }
+        };
+        transition cont {
+            true -> blocks? dot_accept_loop(listener, cfg, z, accept_dl, seq +| 1, rt, st),
+            false -> {}
+        }
+    }
+
+    machine dot_drain_frames(
+        flow: @|net|::ConnectedFlow,
+        z: @|dns_srv|::Zone,
+        rt: @mutable DotRuntime,
+        st: @mutable DnsServerStats,
+        eof: bool8,
+        dl: u64,
+        fuel: u64
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let cur: u64 = rt.rx_len;
+        let fr: |dstream|::Frame = match cur <= TCP_RX_CAP {
+            true -> |dstream|::decode(@rt.rx[0..cur], eof),
+            false -> |dstream|::Frame { status: |dstream|::INVALID, .. }
+        };
+        let step_st: u8 = match {
+            fuel == 0 -> |chan|::LIMIT,
+            fr.status == |dstream|::END -> |chan|::CLOSED,
+            fr.status == |dstream|::SHORT -> |chan|::MORE,
+            fr.status != |dstream|::OK -> {
+                st.refusals = st.refusals +| 1;
+                |chan|::INVALID
+            },
+            fr.consumed > cur || fr.consumed < 14 || fr.consumed > MAX_DNS_BUF + 2 -> {
+                st.refusals = st.refusals +| 1;
+                |chan|::INVALID
+            },
+            _ -> {
+                let c: u64 = fr.consumed;
+                let rep: |dns_srv|::ReplyResult = |dns_srv|::handle_query(z, @rt.rx[2..c], @mutable rt.resp_wire[2..4098]);
+                let framed: u64 = match rep.written >= 12 && rep.written <= MAX_DNS_BUF {
+                    true -> |dstream|::prefix(@mutable rt.resp_wire[..], rep.written),
+                    false -> 0
+                };
+                let rem: u64 = cur - c;
+                match rem > 0 && c <= TCP_RX_CAP && rem <= TCP_RX_CAP - c {
+                    true -> shift_bytes(@mutable rt.rx, c, rem, 0),
+                    false -> {}
+                };
+                rt.rx_len = rem;
+                match framed >= 14 && framed <= 4098 {
+                    true -> {
+                        let sw: u8 = blocks? |chan|::write_app(flow, @mutable rt.tls_buf, @rt.resp_wire[0..framed], dl);
+                        match sw == |chan|::OK {
+                            true -> {
+                                record_reply_stats(st, rep.rcode);
+                                |chan|::OK
+                            },
+                            false -> sw
+                        }
+                    },
+                    false -> {
+                        st.refusals = st.refusals +| 1;
+                        |chan|::INVALID
+                    }
+                }
+            }
+        };
+        transition step_st == |chan|::OK && fuel > 1 {
+            true -> blocks? dot_drain_frames(flow, z, rt, st, eof, dl, fuel - 1),
+            false -> step_st
+        }
+    }
+
+    machine dot_conn_loop(
+        flow: @|net|::ConnectedFlow,
+        z: @|dns_srv|::Zone,
+        rt: @mutable DotRuntime,
+        st: @mutable DnsServerStats,
+        dl: u64
+    )
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let ro: |chan|::ReadOutcome = blocks? |chan|::read_app(flow, @mutable rt.tls_buf, dl);
+        let keep: bool8 = match {
+            ro.status == |chan|::CLOSED -> {
+                _ = blocks? dot_drain_frames(flow, z, rt, st, true, dl, 16);
+                false
+            },
+            ro.status != |chan|::OK -> false,
+            ro.length == 0 -> true,
+            rt.rx_len <= TCP_RX_CAP && ro.length <= TCP_RX_CAP - rt.rx_len && ro.length <= 16384 -> {
+                let copied: bool8 = |slice|::copy_bytes_range(@rt.tls_buf.app[0..ro.length], @mutable rt.rx[..], 0, rt.rx_len, ro.length);
+                match copied {
+                    true -> {
+                        rt.rx_len = rt.rx_len + ro.length;
+                        let ds: u8 = blocks? dot_drain_frames(flow, z, rt, st, false, dl, 16);
+                        ds == |chan|::MORE || ds == |chan|::OK
+                    },
+                    false -> false
+                }
+            },
+            _ -> {
+                st.refusals = st.refusals +| 1;
+                false
+            }
+        };
+        transition keep {
+            true -> blocks? dot_conn_loop(flow, z, rt, st, dl),
+            false -> {}
+        }
+    }
+}
