@@ -170,7 +170,14 @@ Use trusted dependencies and keep the test peers isolated.
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
 - [WebSocket origin identity](../hosted/wss/) uses five websocketd
   servers. `make -f tests/wss/Makefile trace` checks numeric peers,
-  connection counts, certificate failures and close accounting.
+  connection counts, certificate failures and close accounting. Run
+  `make -f tests/native_wss/Makefile trace` for 100% static pure-Omega
+  [native WSS over TLS 1.3](../hosted/native_wss/) (zero `libsoup-3.0`, zero
+  OpenSSL, zero `libc`, 4/4 Native+Psi on pure [clients/websocket](../clients/websocket/),
+  27 live TLS 1.3 `wsproto` cases across IPv4/IPv6, 2-cert ECDSA P-256/P-384 &
+  RSA-2048 chains, all three AEAD suites, fragmented UTF-8 + interleaved
+  `PING`/`PONG`, subprotocol negotiation, refusals, and 23/23 cleanly closed
+  sockets under `ulimit -s 3072`).
 - [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
   independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
   [OpenSSL TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes, or

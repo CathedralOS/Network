@@ -1,69 +1,115 @@
-// RFC 6455 client opening. Caller supplies a fresh random nonce and validates
-// the transport peer. This package has no socket or random source.
+// Pure-Omega RFC 6455 client opening handshake (`reaches none`).
+// Caller supplies a fresh 16-byte random nonce and validates the transport peer.
+// Supports optional Origin header and optional exact case-sensitive Sec-WebSocket-Protocol.
 use {network_http}/wire.omg as http;
 use {network_http}/syntax.omg;
 use {network_url}/target.omg as url;
-use {crypto_openssl}/digest.omg;
-use {omega}/language/core/encoding/base64.omg;
 use {omega}/language/core/collections/slice.omg;
+use challenge.omg;
+
+public const MAX_OPENING_BYTES: u64 = 4608;
+public const MAX_ORIGIN_BYTES: u64 = 267;
+public const MAX_PROTOCOL_BYTES: u64 = 128;
 
 public data Opening {
     bytes: [u8; 4608];
     length: u64;
     accept: [u8; 28];
+    protocol: [u8; 128];
+    protocol_length: u64;
 }
 
 public machine request(
     endpoint: @[u8],
     nonce: @[u8; 16]
-) -> Opening {
+) -> Opening
+    ensures result.length <= MAX_OPENING_BYTES && result.protocol_length <= MAX_PROTOCOL_BYTES
+    reaches none
+{
+    request_with(endpoint, nonce, "", "")
+}
+
+// Build an RFC 6455 GET upgrade request with optional Origin and optional single
+// exact Sec-WebSocket-Protocol token. Fails closed with length == 0 on any invalid input.
+public machine request_with(
+    endpoint: @[u8],
+    nonce: @[u8; 16],
+    origin: @[u8],
+    protocol: @[u8]
+) -> Opening
+    ensures result.length <= MAX_OPENING_BYTES && result.protocol_length <= MAX_PROTOCOL_BYTES
+    reaches none
+{
     let peer: |url|::Target = |url|::prepare(endpoint);
     mutable opening: Opening;
-    mutable scratch: [u8; 2048];
-    let size: u64 = |base64|::encode(@nonce[..], @mutable scratch, false, true);
-    mutable challenge: [u8; 60];
-    let ok: bool8 = size == 24 && |slice|::copy_bytes_range(@scratch[..], @mutable challenge[..], 0, 0, 24) && |slice|::copy_bytes_range(
-        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
-        @mutable challenge[..],
-        0,
-        24,
-        36
-    );
-    let result: |digest|::Digest = |digest|::websocket_challenge(@challenge);
-    let ready: bool8 = ok && result.length == 20 && |base64|::encode(@result.bytes[..20], @mutable scratch, false, true) == 28 && |slice|::copy_bytes_range(
-        @scratch[..],
-        @mutable opening.accept[..],
-        0,
-        0,
-        28
-    ) && peer.status == |url|::OK && peer.path_length <= 4096 && peer.authority_length <= 259 && append(@mutable opening, "GET ") && append(
-        @mutable opening,
-        @peer.path[..peer.path_length]
-    ) && append(@mutable opening, " HTTP/1.1\r\nHost: ") && append(@mutable opening, @peer.authority[..peer.authority_length]) && append(
+    mutable key: [u8; 24];
+    let key_ok: bool8 = |challenge|::derive_accept(nonce, @mutable key, @mutable opening.accept);
+    let origin_ok: bool8 = origin.length <= MAX_ORIGIN_BYTES && valid_origin(origin, 0);
+    let proto_ok: bool8 = protocol.length <= MAX_PROTOCOL_BYTES && (protocol.length == 0 || |syntax|::token(protocol, 0, protocol.length));
+    let proto_stored: bool8 = proto_ok && (protocol.length == 0 || |slice|::copy_bytes_range(protocol, @mutable opening.protocol[..], 0, 0, protocol.length));
+    let stored_proto_len: u64 = match proto_stored {
+        true -> protocol.length,
+        false -> 0
+    };
+    opening.protocol_length = stored_proto_len;
+    let head_ok: bool8 = key_ok && origin_ok && proto_stored && peer.status == |url|::OK && peer.path_length <= 4096 && peer.authority_length <= 259
+        && append(@mutable opening, "GET ") && append(@mutable opening, @peer.path[..peer.path_length]) && append(@mutable opening, " HTTP/1.1\r\nHost: ")
+        && append(@mutable opening, @peer.authority[..peer.authority_length]) && append(
         @mutable opening,
         "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
-    ) && append(@mutable opening, @challenge[..24]) && append(@mutable opening, "\r\nSec-WebSocket-Version: 13\r\n\r\n");
-    match !ready {
-        true -> {
-            opening.length = 0;
-        },
-        false -> {}
+    ) && append(@mutable opening, @key[..24]) && append(@mutable opening, "\r\nSec-WebSocket-Version: 13\r\n");
+    let orig_written: bool8 = head_ok && (origin.length == 0 || (append(@mutable opening, "Origin: ") && append(@mutable opening, origin) && append(
+        @mutable opening,
+        "\r\n"
+    )));
+    let proto_written: bool8 = orig_written && (protocol.length == 0 || (append(@mutable opening, "Sec-WebSocket-Protocol: ") && append(
+        @mutable opening,
+        protocol
+    ) && append(@mutable opening, "\r\n")));
+    let ready: bool8 = proto_written && append(@mutable opening, "\r\n");
+    let cur_len: u64 = opening.length;
+    let final_len: u64 = match ready && cur_len <= MAX_OPENING_BYTES {
+        true -> cur_len,
+        false -> 0
     };
+    let final_proto_len: u64 = match ready && cur_len <= MAX_OPENING_BYTES {
+        true -> stored_proto_len,
+        false -> 0
+    };
+    opening.length = final_len;
+    opening.protocol_length = final_proto_len;
     opening
+}
+
+machine valid_origin(
+    bytes: @[u8],
+    idx: u64
+) -> bool8
+    requires idx <= bytes.length
+    terminates by bytes.length - idx
+    reaches none
+{
+    transition {
+        idx >= bytes.length -> true,
+        bytes[idx] <= 32u8 || bytes[idx] >= 127u8 -> false,
+        _ -> valid_origin(bytes, idx + 1)
+    }
 }
 
 machine append(
     opening: @mutable Opening,
     text: @[u8]
-) -> bool8 {
+) -> bool8
+    reaches none
+{
     let at: u64 = opening.length;
-    let ok: bool8 = |slice|::copy_bytes_range(text, @mutable opening.bytes[..], 0, at, text.length);
-    match ok {
-        true -> {
-            opening.length = at +| text.length;
-        },
-        false -> {}
+    let fits: bool8 = at <= MAX_OPENING_BYTES && text.length <= MAX_OPENING_BYTES - at;
+    let ok: bool8 = fits && |slice|::copy_bytes_range(text, @mutable opening.bytes[..], 0, at, text.length);
+    let next_len: u64 = match ok {
+        true -> at + text.length,
+        false -> at
     };
+    opening.length = next_len;
     ok
 }
 
@@ -79,6 +125,7 @@ data Seen {
     connection: bool8;
     upgrade: bool8;
     accept: bool8;
+    protocol: bool8;
 }
 
 // Retain the entire prefix up to the end of the headers. Any suffix is
@@ -87,12 +134,27 @@ public machine verify(
     opening: @Opening,
     prefix: @[u8],
     eof: bool8
-) -> Switch {
+) -> Switch
+    ensures result.status != READY || result.consumed <= prefix.length
+    reaches none
+{
     mutable parser: |http|::Stream;
     let parsed: u8 = |http|::feed(@mutable parser, prefix, eof);
     mutable seen: Seen;
-    let valid: bool8 = opening.length != 0 && parsed == |http|::OK && parser.message.is_response && parser.message.status_code == 101 && parser.message.tunnel
-        && inspect(prefix, @parser.message, @opening.accept, @mutable seen, 0) && seen.connection && seen.upgrade && seen.accept;
+    let need_proto: bool8 = opening.protocol_length > 0 && opening.protocol_length <= MAX_PROTOCOL_BYTES;
+    let proto_slice: @[u8] = match need_proto {
+        true -> @opening.protocol[..opening.protocol_length],
+        false -> ""
+    };
+    let valid: bool8 = opening.length != 0 && opening.protocol_length <= MAX_PROTOCOL_BYTES && parsed == |http|::OK && parser.message.is_response
+        && parser.message.status_code == 101 && parser.message.tunnel && parser.message.consumed <= prefix.length && inspect(
+        prefix,
+        @parser.message,
+        @opening.accept,
+        proto_slice,
+        @mutable seen,
+        0
+    ) && seen.connection && seen.upgrade && seen.accept && (!need_proto || seen.protocol);
     transition {
         valid -> Switch { status: READY, consumed: parser.message.consumed },
         parsed == |http|::SHORT && opening.length != 0 -> Switch { status: SHORT, .. },
@@ -104,17 +166,19 @@ machine inspect(
     bytes: @[u8],
     message: @|http|::Message,
     expected: @[u8; 28],
+    expected_protocol: @[u8],
     seen: @mutable Seen,
     field_index: u64
 ) -> bool8
     requires field_index <= 64
     terminates by 64u64 - field_index
+    reaches none
 {
-    let ok: bool8 = field_index < message.count && field_index < 64 && field(bytes, message.fields[field_index], expected, seen);
+    let ok: bool8 = field_index < message.count && field_index < 64 && field(bytes, message.fields[field_index], expected, expected_protocol, seen);
     transition {
         field_index == message.count -> true,
         !ok || field_index >= 64 -> false,
-        _ -> inspect(bytes, message, expected, seen, field_index + 1)
+        _ -> inspect(bytes, message, expected, expected_protocol, seen, field_index + 1)
     }
 }
 
@@ -122,8 +186,11 @@ machine field(
     bytes: @[u8],
     header: |syntax|::Field,
     expected: @[u8; 28],
+    expected_protocol: @[u8],
     seen: @mutable Seen
-) -> bool8 {
+) -> bool8
+    reaches none
+{
     let from: u64 = header.name.offset;
     let end: u64 = from +| header.name.length;
     let value_start: u64 = header.value.offset;
@@ -140,7 +207,12 @@ machine field(
             seen.accept = true;
             valid
         },
-        |syntax|::same(bytes, from, end, "sec-websocket-protocol", true) || |syntax|::same(bytes, from, end, "sec-websocket-extensions", true) -> false,
+        |syntax|::same(bytes, from, end, "sec-websocket-protocol", true) -> {
+            let valid: bool8 = expected_protocol.length > 0 && !seen.protocol && |syntax|::same(bytes, value_start, value_end, expected_protocol, false);
+            seen.protocol = true;
+            valid
+        },
+        |syntax|::same(bytes, from, end, "sec-websocket-extensions", true) -> false,
         _ -> true
     };
     ok
@@ -154,6 +226,7 @@ machine connection(
     left: u64
 ) -> bool8
     terminates by left
+    reaches none
 {
     let comma: u64 = |syntax|::find(bytes, at, end, 44);
     let begin: u64 = |syntax|::trim_start(bytes, at, comma);
