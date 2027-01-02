@@ -22,14 +22,29 @@ use {network_quic}/wire.omg as qwire;
 use {network_quic}/frames.omg as qframes;
 use {network_quic}/protection.omg as qprot;
 use {network_http2}/frame.omg as h2f;
+use {network_http2}/hpack.omg;
 use {network_http3_wire}/qpack.omg as qpack_static;
 use {network_http3_wire}/qpack_dynamic.omg as qpack;
 use {network_websocket}/server.omg as ws;
 use {network_url}/target.omg as urlt;
+use {network_dns}/wire.omg as dns;
+use {network_mqtt}/wire.omg as mqtt;
+use {network_sse}/stream.omg as sse;
+use {network_stun}/wire.omg as stun;
 use {network_socks5_client}/client.omg as socks5;
 use {network_http_client}/server.omg as h1srv;
+use {network_http_client}/tunnel.omg as h1tun;
+use {network_http2_client}/server.omg as h2srv;
+use {network_ice_full}/dtls_srtp.omg;
+use {network_ice_full}/srtp.omg;
+use {network_dhcpv6_client}/client.omg as dhcpv6;
+use {network_tls13}/handshake.omg as tls13;
+use {network_quic_native}/session.omg as quic_nat;
 use {network_reassembly}/reassembly.omg as reasm;
 use {network_sockets}/syn_cookie.omg as syncookie;
+use {network_tcp_window}/congestion.omg as cc;
+use {network_tcp_window}/connection.omg as tcp_conn;
+use {network_tcp_window}/scalable.omg as tcp_sc;
 public trait FuzzCorpusTests {
     machine run()
         crashes? Trap;
@@ -402,6 +417,407 @@ machine test_fuzz_reassembly_and_stack_state_machines()
         transition step_index >= 64 {
             true -> {},
             false -> fuzz_reasm(tbl, st, pkt, step_index + 1)
+        }
+    }
+}
+
+// 4. Fuzz DNS, MQTT, SSE, STUN, HTTP CONNECT tunnel, ICE/DTLS-SRTP AEAD, DHCPv6,
+//    and HTTP/2 server state machine (post-preface frame + HPACK mutations).
+machine test_fuzz_protocol_parsers_and_h2_server()
+    satisfies FuzzCorpusTests::run
+{
+    mutable seed: u64 = 0x3243f6a8885a308du64;
+    mutable buf: [u8; 160];
+    let mac6: [u8; 6] = [0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x42u8];
+    let key16: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let salt12: [u8; 12] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+    mutable srtp_ctx: |srtp|::SrtpContext = |srtp|::init_raw_session(|dtls_srtp|::SRTP_AEAD_AES_128_GCM, @key16[..], @salt12[..]);
+    check(srtp_ctx.active);
+
+    // Explicit HTTP CONNECT response smuggling & trailing-byte refusal.
+    mutable bad_tun: |h1tun|::Reply;
+    let d_bad: |h1tun|::Decision = |h1tun|::receive(@mutable bad_tun, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false);
+    check(d_bad in |h1tun|::Decision::Refused);
+
+    run_proto(@mutable seed, @mutable buf, @mac6, @mutable srtp_ctx, 0);
+
+    machine run_proto(
+        st: @mutable u64,
+        scratch: @mutable [u8; 160],
+        mac: @[u8; 6],
+        sctx: @mutable |srtp|::SrtpContext,
+        case_index: u64
+    )
+        requires case_index <= 64
+        crashes? Trap
+        terminates by 64u64 - case_index
+    {
+        match case_index < 64 {
+            true -> {
+                let len: u64 = match case_index < 24 {
+                    true -> case_index,
+                    false -> (prng_next(st) % 160u64) + 1
+                };
+                let mode: u64 = case_index % 5;
+                fill_fuzzed_bytes(st, scratch, len, mode);
+                let slice: @[u8] = @scratch[0..len];
+
+                // DNS wire message & compressed name reader (pointer-loop safe).
+                let dm: |dns|::Message = |dns|::inspect(slice);
+                check(dm.status != |dns|::OK || dm.question_end <= len);
+                let dn: |dns|::Name = |dns|::read_name(slice, 0);
+                check(dn.status != |dns|::OK || dn.size <= 255);
+
+                // MQTT packet framing & variable-length decoder.
+                let mq: |mqtt|::View = |mqtt|::read(slice);
+                check(!(mq.status in |mqtt|::Status::Complete) || mq.extent <= len);
+
+                // Server-Sent Events (SSE) streaming parser.
+                mutable sse_st: |sse|::Stream;
+                let sr: |sse|::Result = |sse|::feed(@mutable sse_st, slice, (case_index & 1u64) == 0);
+                check(sr.consumed <= len);
+
+                // STUN message & unverified envelope decoder.
+                let st_msg: |stun|::Message = |stun|::decode(slice);
+                check(st_msg.status <= 16);
+                let st_env: |stun|::Envelope = |stun|::inspect_envelope(slice);
+                check(st_env.unverified.status <= 16);
+
+                // HTTP CONNECT proxy tunnel response parser.
+                mutable tun_rep: |h1tun|::Reply;
+                let td: |h1tun|::Decision = |h1tun|::receive(@mutable tun_rep, slice, (case_index & 1u64) == 0);
+                check((td in |h1tun|::Decision::Open) || (td in |h1tun|::Decision::More) || (td in |h1tun|::Decision::Refused) || (td in |h1tun|::Decision::Limit));
+
+                // DTLS-SRTP RFC 5764 demux + use_srtp extension + RFC 7714 AEAD unprotect commit-after-auth.
+                let fb: u8 = match len > 0 {
+                    true -> slice[0],
+                    false -> 0u8
+                };
+                let dmx: u8 = |dtls_srtp|::demux_datagram(fb);
+                check(dmx <= 3u8);
+                let use_ext: |dtls_srtp|::UseSrtpExt = |dtls_srtp|::parse_use_srtp_ext(slice);
+                check(use_ext.status != |dtls_srtp|::OK || (use_ext.profile_count >= 1 && use_ext.profile_count <= 8));
+                match case_index < 12 {
+                    true -> {
+                        mutable pt_out: [u8; 160];
+                        let rtp_h_before: u64 = sctx.rtp_replay.highest;
+                        let rtp_res: |srtp|::SrtpOutcome = |srtp|::unprotect_rtp(sctx, slice, @mutable pt_out[..]);
+                        check(rtp_res.status != |srtp|::OK && sctx.rtp_replay.highest == rtp_h_before);
+                        let rtcp_h_before: u64 = sctx.rtcp_replay.highest;
+                        let rtcp_res: |srtp|::SrtpOutcome = |srtp|::unprotect_rtcp(sctx, slice, @mutable pt_out[..]);
+                        check(rtcp_res.status != |srtp|::OK && sctx.rtcp_replay.highest == rtcp_h_before);
+                    },
+                    false -> {}
+                };
+
+                // RFC 8415 DHCPv6 client state machine + monotonic clock regression refusal.
+                mutable d6c: |dhcpv6|::Client = |dhcpv6|::init(mac, 1u32);
+                check(|dhcpv6|::start_solicit(@mutable d6c, 0x123456u32, 1000));
+                let ev_back: u8 = |dhcpv6|::input(@mutable d6c, slice, 500);
+                check(ev_back == |dhcpv6|::EV_CLOCK);
+                let ev_fwd: u8 = |dhcpv6|::input(@mutable d6c, slice, 1100 + case_index * 10);
+                check(ev_fwd <= 16u8);
+
+                // RFC 9113 HTTP/2 server state machine (after valid preface, fuzz frames + HPACK!).
+                mutable h2s: |h2srv|::ServerSession = |h2srv|::init();
+                mutable h2blk: |hpack|::Block;
+                let pre_ev: |h2srv|::ServerEvent = |h2srv|::step_input(@mutable h2s, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", @mutable h2blk);
+                check(pre_ev.consumed == 24 && h2s.preface_received);
+                let f_ev: |h2srv|::ServerEvent = |h2srv|::step_input(@mutable h2s, slice, @mutable h2blk);
+                check(f_ev.consumed <= len);
+            },
+            false -> {}
+        };
+        transition case_index >= 64 {
+            true -> {},
+            false -> run_proto(st, scratch, mac, sctx, case_index + 1)
+        }
+    }
+}
+
+// 5. Fuzz pure-Omega TLS 1.3 (client & server) and High-BDP ScalableEndpoint TCP
+//    state machines against adversarial inputs.
+machine test_fuzz_tls13_and_scalable_tcp()
+    satisfies FuzzCorpusTests::run
+{
+    mutable seed: u64 = 0x243f6a8885a308d3u64;
+    mutable buf: [u8; 160];
+    let rand32: [u8; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+    ];
+    let scalar32: [u8; 32] = [
+        9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+    ];
+
+    // 5a. TLS 1.3 client (1 X25519 handshake fed record-framed + raw garbage) &
+    //     TLS 1.3 server (8 iterations reusing hoisted Connection & flight scratch).
+    mutable tls_conn: |tls13|::Connection;
+    mutable ch_out: [u8; 512];
+    mutable app_out: [u8; 256];
+    mutable fl_out: [u8; 512];
+    let ch_len: u64 = |tls13|::client_begin(@mutable tls_conn, @rand32, @scalar32, "fuzz.example", "h2", true, @mutable ch_out[..]);
+    check(ch_len > 0 && tls_conn.state == |tls13|::STATE_WAIT_SH);
+    fuzz_tls13_client_feed(@mutable tls_conn, @mutable seed, @mutable buf, @mutable app_out, @mutable fl_out, 0);
+    fuzz_tls13_server(@mutable tls_conn, @mutable seed, @mutable buf, @rand32, @scalar32, @mutable fl_out, 0);
+
+    // 5b. High-BDP ScalableEndpoint TCP adversarial segment fuzzing (4 KiB hoisted rings).
+    mutable rx_buf: [u8; 4096];
+    mutable rx_p: [bool8; 4096];
+    fuzz_tcp(@mutable rx_buf, @mutable rx_p, @mutable seed, @mutable buf, 0);
+
+    machine fuzz_tls13_client_feed(
+        cli: @mutable |tls13|::Connection,
+        st: @mutable u64,
+        scratch: @mutable [u8; 160],
+        app_out: @mutable [u8; 256],
+        fl_out: @mutable [u8; 512],
+        case_index: u64
+    )
+        requires case_index <= 4
+        crashes? Trap
+        terminates by 4u64 - case_index
+    {
+        match case_index < 4 {
+            true -> {
+                let len: u64 = (prng_next(st) % 150u64) + 1;
+                fill_fuzzed_bytes(st, scratch, len, case_index % 5);
+                // Case 0 prepends a valid TLS 1.2 record header (0x16 0x03 0x03 len) so parser enters inner handshake.
+                match case_index == 0 && len >= 6 {
+                    true -> {
+                        let pay: u64 = len - 5;
+                        scratch[0] = 0x16u8;
+                        scratch[1] = 0x03u8;
+                        scratch[2] = 0x03u8;
+                        scratch[3] = ((pay >> 8) & 0xffu64) as u8;
+                        scratch[4] = (pay & 0xffu64) as u8;
+                    },
+                    false -> {}
+                };
+                let slice: @[u8] = @scratch[0..len];
+                let ev: |tls13|::StepEvent = |tls13|::client_step(cli, slice, @mutable app_out[..], @mutable fl_out[..]);
+                check(ev.consumed <= len && ev.app_data_len == 0 && ev.flight_len <= 512);
+            },
+            false -> {}
+        };
+        transition case_index >= 4 {
+            true -> {},
+            false -> fuzz_tls13_client_feed(cli, st, scratch, app_out, fl_out, case_index + 1)
+        }
+    }
+
+    machine fuzz_tls13_server(
+        srv: @mutable |tls13|::Connection,
+        st: @mutable u64,
+        scratch: @mutable [u8; 160],
+        rand: @[u8; 32],
+        scalar: @[u8; 32],
+        fl_out: @mutable [u8; 512],
+        case_index: u64
+    )
+        requires case_index <= 8
+        crashes? Trap
+        terminates by 8u64 - case_index
+    {
+        match case_index < 8 {
+            true -> {
+                let len: u64 = (prng_next(st) % 150u64) + 1;
+                fill_fuzzed_bytes(st, scratch, len, case_index % 5);
+                match (case_index & 1u64) == 0 && len >= 6 {
+                    true -> {
+                        let pay: u64 = len - 5;
+                        scratch[0] = 0x16u8;
+                        scratch[1] = 0x03u8;
+                        scratch[2] = 0x01u8;
+                        scratch[3] = ((pay >> 8) & 0xffu64) as u8;
+                        scratch[4] = (pay & 0xffu64) as u8;
+                    },
+                    false -> {}
+                };
+                let slice: @[u8] = @scratch[0..len];
+                let s_len: u64 = |tls13|::server_accept_client_hello(srv, rand, scalar, slice, @mutable fl_out[..]);
+                check(s_len == 0 && srv.state == |tls13|::STATE_FAILED);
+            },
+            false -> {}
+        };
+        transition case_index >= 8 {
+            true -> {},
+            false -> fuzz_tls13_server(srv, st, scratch, rand, scalar, fl_out, case_index + 1)
+        }
+    }
+
+    machine fuzz_tcp(
+        rx_buf: @mutable [u8; 4096],
+        rx_p: @mutable [bool8; 4096],
+        st: @mutable u64,
+        scratch: @mutable [u8; 160],
+        case_index: u64
+    )
+        requires case_index <= 16
+        crashes? Trap
+        terminates by 16u64 - case_index
+    {
+        match case_index < 16 {
+            true -> {
+                let len: u64 = (prng_next(st) % 160u64) + 1;
+                fill_fuzzed_bytes(st, scratch, len, case_index % 5);
+                let slice: @[u8] = @scratch[0..len];
+
+                let path: |tcp_conn|::Path = |tcp_conn|::Path {
+                    local: |ip|::ipv4(0xc0000201u32),
+                    remote: |ip|::ipv4(0xc0000202u32),
+                    local_port: 8443,
+                    remote_port: 44000
+                };
+                mutable ep: |tcp_sc|::ScalableEndpoint;
+                check(|tcp_sc|::open(@mutable ep, path, 0x10000000u32, (case_index & 1u64) == 0, 4096, 4096, 1500, |cc|::ALGO_CUBIC, true, true, true));
+                _ = |tcp_sc|::input_with_ecn(@mutable ep, @mutable rx_buf[..], @mutable rx_p[..], slice, (case_index & 2u64) != 0, 1000 + case_index);
+                check(ep.rx.sack_count <= 4 && ep.tx.capacity == 4096 && ep.rx.capacity == 4096);
+            },
+            false -> {}
+        };
+        transition case_index >= 16 {
+            true -> {},
+            false -> fuzz_tcp(rx_buf, rx_p, st, scratch, case_index + 1)
+        }
+    }
+}
+
+// 6. Fuzz pure-Omega QUIC v1 client and server state machines against both
+//    crafted Initial long-header datagrams and raw adversarial byte streams.
+machine test_fuzz_quic_v1_client_and_server()
+    satisfies FuzzCorpusTests::run
+{
+    mutable seed: u64 = 0x13198a2e03707344u64;
+    mutable buf: [u8; 160];
+    let rand32: [u8; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+    ];
+    let scalar32: [u8; 32] = [
+        9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+    ];
+    let cid_a: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let cid_b: [u8; 8] = [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+    let fake_cert: [u8; 16] = [
+        0x30, 0x0e, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0
+    ];
+
+    // 6a. QUIC v1 client: one full Initial flight fed 8 adversarial datagrams (crafted Initial + raw garbage).
+    mutable qsess: |quic_nat|::QuicSession;
+    mutable fl_out: [u8; 1500];
+    let ilen: u64 = |quic_nat|::client_begin(
+        @mutable qsess,
+        0x00000001u32,
+        @cid_a,
+        @cid_b,
+        @rand32,
+        @scalar32,
+        "fuzz.example",
+        "h3",
+        true,
+        1000,
+        @mutable fl_out[..]
+    );
+    check(ilen >= 1200 && qsess.state == |quic_nat|::STATE_WAIT_SH);
+    fuzz_quic_client_feed(@mutable qsess, @mutable seed, @mutable buf, @mutable fl_out, 0);
+
+    // 6b. QUIC v1 server: 4 adversarial datagrams reusing hoisted QuicSession (1 crafted v1 Initial + 3 raw).
+    fuzz_quic_server(@mutable qsess, @mutable seed, @mutable buf, @cid_b, @rand32, @scalar32, @fake_cert[..], @mutable fl_out, 0);
+
+    machine fuzz_quic_client_feed(
+        qcli: @mutable |quic_nat|::QuicSession,
+        st: @mutable u64,
+        scratch: @mutable [u8; 160],
+        fl_out: @mutable [u8; 1500],
+        case_index: u64
+    )
+        requires case_index <= 8
+        crashes? Trap
+        terminates by 8u64 - case_index
+    {
+        match case_index < 8 {
+            true -> {
+                let len: u64 = (prng_next(st) % 120u64) + 32;
+                fill_fuzzed_bytes(st, scratch, len, case_index % 5);
+                match case_index == 0 {
+                    true -> {
+                        // Crafted QUIC v1 Initial long header (DCID=8, SCID=8, token=0, length=24).
+                        scratch[0] = 0xc3u8;
+                        scratch[1] = 0x00u8;
+                        scratch[2] = 0x00u8;
+                        scratch[3] = 0x00u8;
+                        scratch[4] = 0x01u8;
+                        scratch[5] = 0x08u8;
+                        scratch[14] = 0x08u8;
+                        scratch[23] = 0x00u8;
+                        scratch[24] = 24u8;
+                    },
+                    false -> {}
+                };
+                let slice: @[u8] = @scratch[0..len];
+                let co: |quic_nat|::StepOutcome = |quic_nat|::client_feed_datagram(qcli, slice, 1050 + case_index, @mutable fl_out[..]);
+                check(co.flight_len <= 1500);
+            },
+            false -> {}
+        };
+        transition case_index >= 8 {
+            true -> {},
+            false -> fuzz_quic_client_feed(qcli, st, scratch, fl_out, case_index + 1)
+        }
+    }
+
+    machine fuzz_quic_server(
+        qsrv: @mutable |quic_nat|::QuicSession,
+        st: @mutable u64,
+        scratch: @mutable [u8; 160],
+        cid_b: @[u8; 8],
+        rand: @[u8; 32],
+        scalar: @[u8; 32],
+        cert_der: @[u8],
+        fl_out: @mutable [u8; 1500],
+        case_index: u64
+    )
+        requires case_index <= 4
+        crashes? Trap
+        terminates by 4u64 - case_index
+    {
+        match case_index < 4 {
+            true -> {
+                let len: u64 = (prng_next(st) % 120u64) + 32;
+                fill_fuzzed_bytes(st, scratch, len, case_index % 5);
+                match case_index == 0 {
+                    true -> {
+                        // Crafted QUIC v1 Initial long header (DCID=8, SCID=8, token=0, length=24).
+                        scratch[0] = 0xc3u8;
+                        scratch[1] = 0x00u8;
+                        scratch[2] = 0x00u8;
+                        scratch[3] = 0x00u8;
+                        scratch[4] = 0x01u8;
+                        scratch[5] = 0x08u8;
+                        scratch[14] = 0x08u8;
+                        scratch[23] = 0x00u8;
+                        scratch[24] = 24u8;
+                    },
+                    false -> {}
+                };
+                let slice: @[u8] = @scratch[0..len];
+                let so: |quic_nat|::StepOutcome = |quic_nat|::server_accept_initial(
+                    qsrv,
+                    cid_b,
+                    rand,
+                    scalar,
+                    cert_der,
+                    scalar,
+                    slice,
+                    1050,
+                    @mutable fl_out[..]
+                );
+                check(!so.ok && so.flight_len <= 1500);
+            },
+            false -> {}
+        };
+        transition case_index >= 4 {
+            true -> {},
+            false -> fuzz_quic_server(qsrv, st, scratch, cid_b, rand, scalar, cert_der, fl_out, case_index + 1)
         }
     }
 }
