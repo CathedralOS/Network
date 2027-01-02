@@ -1,0 +1,459 @@
+// Multi-origin pure-Omega TLS 1.3 HTTPS/1.1 + HTTP/2 connection pool.
+// ZERO ForeignCodeExecution, ZERO OpenSSL, ZERO libsoup, ZERO heap allocation.
+// Enforces strict (protocol, origin, trust_anchor, preferred_cipher, UTC window)
+// isolation, monotonic idle TTL expiration, LRU eviction, and compile-time
+// linear socket-leak prevention (`PoolHandles` must be consumed by `close_all`).
+use {omega}/language/core/collections/slice.omg;
+use {network_url}/target.omg as url;
+use {network_racing}/race.omg;
+use tls13_channel.omg as channel;
+use client.omg;
+use pool_policy.omg as policy;
+
+public const POOL_CAPACITY: u64 = |policy|::POOL_CAPACITY;
+public const DEFAULT_IDLE_TTL_MS: u64 = |policy|::DEFAULT_IDLE_TTL_MS;
+public const MAX_IDLE_TTL_MS: u64 = |policy|::MAX_IDLE_TTL_MS;
+
+// Linear resource container for up to 4 pooled pure-Omega TLS 1.3 sockets.
+// Because `ConnectionHandle` is linear, Omega statically forbids dropping
+// `PoolHandles` without consuming every open socket through `close_all`.
+public data PoolHandles {
+    h0: |client|::ConnectionHandle;
+    h1: |client|::ConnectionHandle;
+    h2: |client|::ConnectionHandle;
+    h3: |client|::ConnectionHandle;
+}
+
+// Caller-owned storage for pooled TLS 1.3 + HTTP/2 session buffers and metadata.
+// Fits comfortably inside a 3 MiB stack (`ulimit -s 3072`) with zero heap allocation.
+public data PoolState {
+    meta: |policy|::PoolMeta;
+    s0: |client|::SessionState;
+    s1: |client|::SessionState;
+    s2: |client|::SessionState;
+    s3: |client|::SessionState;
+}
+
+public data PoolReply {
+    handles: PoolHandles;
+    response: |client|::Response;
+    reused: bool8;
+    evicted: bool8;
+    slot_index: u8;
+}
+
+data SlotResult {
+    handle: |client|::ConnectionHandle;
+    response: |client|::Response;
+    reused: bool8;
+    evicted: bool8;
+}
+
+public machine empty(
+) -> PoolHandles
+    reaches none
+{
+    PoolHandles {
+        h0: |client|::ConnectionHandle::Closed {},
+        h1: |client|::ConnectionHandle::Closed {},
+        h2: |client|::ConnectionHandle::Closed {},
+        h3: |client|::ConnectionHandle::Closed {}
+    }
+}
+
+public machine init(
+    state: @mutable PoolState,
+    idle_ttl_ms: u64
+)
+    reaches none
+    ensures state.meta.active_count == 0
+    ensures state.meta.idle_ttl_ms > 0 && state.meta.idle_ttl_ms <= MAX_IDLE_TTL_MS
+{
+    |policy|::init_meta(@mutable state.meta, idle_ttl_ms);
+    state.s0.open = false;
+    state.s1.open = false;
+    state.s2.open = false;
+    state.s3.open = false;
+}
+
+public machine active_count(
+    state: @PoolState
+) -> u64
+    reaches none
+    ensures result <= POOL_CAPACITY
+{
+    state.meta.active_count
+}
+
+public machine hits(
+    state: @PoolState
+) -> u64
+    reaches none
+{
+    state.meta.hits
+}
+
+public machine misses(
+    state: @PoolState
+) -> u64
+    reaches none
+{
+    state.meta.misses
+}
+
+public machine evictions(
+    state: @PoolState
+) -> u64
+    reaches none
+{
+    state.meta.evictions
+}
+
+machine valid_anchor(
+    anchor: @|client|::TrustAnchor
+) -> bool8
+    reaches none
+{
+    anchor.kind == |client|::KEY_KIND_ED25519 || anchor.kind == |client|::KEY_KIND_P256 || (anchor.kind == |client|::KEY_KIND_RSA && anchor.rsa_modulus_len >= 256
+        && anchor.rsa_modulus_len <= 512 && anchor.rsa_exponent >= 3u64 && (anchor.rsa_exponent & 1u64) == 1u64)
+}
+
+machine sweep_one(
+    handle: |client|::ConnectionHandle,
+    sess: @mutable |client|::SessionState,
+    meta: @mutable |policy|::PoolMeta,
+    slot: u64,
+    now_ms: u64,
+    has_utc: bool8,
+    utc_unix: i64,
+    budget: |client|::Window
+) -> |client|::ConnectionHandle
+    requires slot < POOL_CAPACITY
+    blocks?
+    terminates?
+{
+    let drop_it: bool8 = meta.slots[slot].occupied && (|policy|::slot_expired(@meta.slots[slot], now_ms, has_utc, utc_unix, meta.idle_ttl_ms) || !sess.open);
+    let out: |client|::ConnectionHandle = match drop_it {
+        true -> {
+            blocks? |client|::close(handle, sess, budget);
+            |policy|::record_close(meta, slot);
+            |client|::ConnectionHandle::Closed {}
+        },
+        false -> handle
+    };
+    out
+}
+
+// Explicitly close and reclaim any slots whose monotonic idle TTL or UTC window has expired.
+public machine sweep_expired(
+    handles: PoolHandles,
+    state: @mutable PoolState,
+    has_utc: bool8,
+    utc_unix: i64,
+    budget: |client|::Window
+) -> PoolHandles
+    blocks?
+    terminates?
+{
+    let now_ms: u64 = |channel|::now();
+    let PoolHandles { h0, h1, h2, h3 } = handles;
+    let nh0: |client|::ConnectionHandle = blocks? sweep_one(h0, @mutable state.s0, @mutable state.meta, 0, now_ms, has_utc, utc_unix, budget);
+    let nh1: |client|::ConnectionHandle = blocks? sweep_one(h1, @mutable state.s1, @mutable state.meta, 1, now_ms, has_utc, utc_unix, budget);
+    let nh2: |client|::ConnectionHandle = blocks? sweep_one(h2, @mutable state.s2, @mutable state.meta, 2, now_ms, has_utc, utc_unix, budget);
+    let nh3: |client|::ConnectionHandle = blocks? sweep_one(h3, @mutable state.s3, @mutable state.meta, 3, now_ms, has_utc, utc_unix, budget);
+    PoolHandles { h0: nh0, h1: nh1, h2: nh2, h3: nh3 }
+}
+
+machine run_hit(
+    handle: |client|::ConnectionHandle,
+    sess: @mutable |client|::SessionState,
+    meta: @mutable |policy|::PoolMeta,
+    slot: u64,
+    method: @[u8],
+    request_url: @[u8],
+    extra_headers: @[u8],
+    request_body: @[u8],
+    budget: |client|::Window,
+    response_body: @mutable [u8]
+) -> SlotResult
+    requires slot < POOL_CAPACITY
+    requires slot != 0 || meta.slots[0].occupied
+    requires slot != 1 || meta.slots[1].occupied
+    requires slot != 2 || meta.slots[2].occupied
+    requires slot != 3 || meta.slots[3].occupied
+    blocks?
+    terminates?
+{
+    let resp: |client|::Response = blocks? |client|::send(@handle, sess, method, request_url, extra_headers, request_body, budget, response_body);
+    let keep: bool8 = sess.open;
+    let out: SlotResult = match keep {
+        true -> {
+            let now_ms: u64 = |channel|::now();
+            |policy|::record_hit(meta, slot, now_ms);
+            SlotResult { handle: handle, response: resp, reused: true, evicted: false }
+        },
+        false -> {
+            blocks? |client|::close(handle, sess, budget);
+            |policy|::record_close(meta, slot);
+            SlotResult {
+                handle: |client|::ConnectionHandle::Closed {},
+                response: resp,
+                reused: true,
+                evicted: false
+            }
+        }
+    };
+    out
+}
+
+machine run_miss(
+    old_handle: |client|::ConnectionHandle,
+    sess: @mutable |client|::SessionState,
+    meta: @mutable |policy|::PoolMeta,
+    slot: u64,
+    protocol: u8,
+    grant: @[u8],
+    method: @[u8],
+    request_url: @[u8],
+    sec: @|client|::SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: |client|::Window,
+    response_body: @mutable [u8]
+) -> SlotResult
+    requires slot < POOL_CAPACITY && (protocol == 1u8 || protocol == 2u8) && grant.length > 0 && grant.length <= 267
+    blocks?
+    terminates?
+{
+    let was_occ: bool8 = meta.slots[slot].occupied;
+    blocks? |client|::close(old_handle, sess, budget);
+    |policy|::record_close(meta, slot);
+    match was_occ {
+        true -> {
+            meta.evictions = meta.evictions +| 1;
+        },
+        false -> {}
+    };
+    meta.misses = meta.misses +| 1;
+    let opened: |client|::Opened = blocks? |client|::open(sess, protocol, grant, endpoints, sec, budget);
+    let |client|::Opened { handle, response } = opened;
+    let open_ok: bool8 = response.outcome == |client|::OK && sess.open;
+    let out: SlotResult = match open_ok {
+        false -> {
+            blocks? |client|::close(handle, sess, budget);
+            SlotResult {
+                handle: |client|::ConnectionHandle::Closed {},
+                response: response,
+                reused: false,
+                evicted: was_occ
+            }
+        },
+        true -> {
+            let resp: |client|::Response = blocks? |client|::send(@handle, sess, method, request_url, extra_headers, request_body, budget, response_body);
+            let keep: bool8 = sess.open;
+            let res: SlotResult = match keep {
+                true -> {
+                    let now_ms: u64 = |channel|::now();
+                    |policy|::record_open(meta, slot, protocol, grant, sec, now_ms);
+                    SlotResult {
+                        handle: handle,
+                        response: resp,
+                        reused: false,
+                        evicted: was_occ
+                    }
+                },
+                false -> {
+                    blocks? |client|::close(handle, sess, budget);
+                    SlotResult {
+                        handle: |client|::ConnectionHandle::Closed {},
+                        response: resp,
+                        reused: false,
+                        evicted: was_occ
+                    }
+                }
+            };
+            res
+        }
+    };
+    out
+}
+
+machine slot_open(
+    state: @PoolState,
+    slot: u64
+) -> bool8
+    requires slot < POOL_CAPACITY
+    reaches none
+{
+    transition slot {
+        0 -> state.s0.open,
+        1 -> state.s1.open,
+        2 -> state.s2.open,
+        _ -> state.s3.open
+    }
+}
+
+// Execute an HTTPS/1.1 or HTTPS/2 request using the multi-origin connection pool.
+// Reuses an existing authenticated TLS 1.3 connection ONLY when protocol, canonical
+// origin, trust anchor, preferred cipher, monotonic idle TTL, and UTC window all match.
+// Otherwise evicts an empty, expired, or strictly LRU slot, dials fresh, and caches
+// the live connection when the server keeps it open.
+public machine request(
+    handles: PoolHandles,
+    state: @mutable PoolState,
+    protocol: u8,
+    grant: @[u8],
+    method: @[u8],
+    request_url: @[u8],
+    sec: @|client|::SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: |client|::Window,
+    response_body: @mutable [u8]
+) -> PoolReply
+    blocks?
+    terminates?
+{
+    let now_ms: u64 = |channel|::now();
+    let target: |url|::Target = |url|::prepare(request_url);
+    let origin_len: u64 = target.origin_length;
+    let proto_ok: bool8 = protocol == |client|::PROTO_HTTP11 || protocol == |client|::PROTO_HTTP2;
+    let origin_ok: bool8 = target.status == |url|::OK && target.host_kind == |url|::DOMAIN && target.tls && grant.length > 0 && grant.length <= 267
+        && origin_len == grant.length && |slice|::bytes_equal(@target.origin[..origin_len], grant);
+    let pre_err: u8 = match {
+        budget.deadline == 0 || budget.deadline -| now_ms > 300000 || !proto_ok || !origin_ok || !valid_anchor(@sec.anchor) -> |client|::REFUSED,
+        now_ms >= budget.deadline -> |client|::TIMEOUT,
+        _ -> |client|::OK
+    };
+    transition pre_err != |client|::OK {
+        true -> fail_pre(handles, protocol, pre_err),
+        false ->
+            blocks? dispatch(handles, state, protocol, grant, method, request_url, sec, extra_headers, request_body, endpoints, budget, response_body, now_ms)
+    }
+
+    machine fail_pre(
+        h: PoolHandles,
+        proto: u8,
+        err: u8
+    ) -> PoolReply
+        reaches none
+    {
+        mutable r: |client|::Response;
+        r.outcome = err;
+        r.protocol = proto;
+        PoolReply {
+            handles: h,
+            response: r,
+            reused: false,
+            evicted: false,
+            slot_index: 4u8
+        }
+    }
+
+    machine dispatch(
+        h: PoolHandles,
+        st: @mutable PoolState,
+        proto: u8,
+        origin: @[u8],
+        meth: @[u8],
+        req_url: @[u8],
+        sp: @|client|::SecurityPolicy,
+        xhdr: @[u8],
+        req_body: @[u8],
+        peers: @[|race|::Candidate],
+        win: |client|::Window,
+        resp_body: @mutable [u8],
+        now: u64
+    ) -> PoolReply
+        requires (proto == 1u8 || proto == 2u8) && origin.length > 0 && origin.length <= 267
+        blocks?
+        terminates?
+    {
+        let hit_slot: u64 = |policy|::find_match(@st.meta, proto, origin, sp, now);
+        let is_hit: bool8 = hit_slot < POOL_CAPACITY && slot_open(@$st, hit_slot);
+        let chosen: u64 = match is_hit {
+            true -> hit_slot,
+            false -> |policy|::select_victim(@st.meta, now, sp.has_utc_time, sp.utc_now_unix)
+        };
+        let PoolHandles { h0, h1, h2, h3 } = h;
+        let reply: PoolReply = match chosen {
+            0 -> {
+                let res: SlotResult = match is_hit && st.meta.slots[0].occupied {
+                    true -> blocks? run_hit(h0, @mutable st.s0, @mutable st.meta, 0, meth, req_url, xhdr, req_body, win, resp_body),
+                    false -> blocks? run_miss(h0, @mutable st.s0, @mutable st.meta, 0, proto, origin, meth, req_url, sp, xhdr, req_body, peers, win, resp_body)
+                };
+                let SlotResult { handle, response, reused, evicted } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: handle, h1: h1, h2: h2, h3: h3 },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    slot_index: 0u8
+                }
+            },
+            1 -> {
+                let res: SlotResult = match is_hit && st.meta.slots[1].occupied {
+                    true -> blocks? run_hit(h1, @mutable st.s1, @mutable st.meta, 1, meth, req_url, xhdr, req_body, win, resp_body),
+                    false -> blocks? run_miss(h1, @mutable st.s1, @mutable st.meta, 1, proto, origin, meth, req_url, sp, xhdr, req_body, peers, win, resp_body)
+                };
+                let SlotResult { handle, response, reused, evicted } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: h0, h1: handle, h2: h2, h3: h3 },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    slot_index: 1u8
+                }
+            },
+            2 -> {
+                let res: SlotResult = match is_hit && st.meta.slots[2].occupied {
+                    true -> blocks? run_hit(h2, @mutable st.s2, @mutable st.meta, 2, meth, req_url, xhdr, req_body, win, resp_body),
+                    false -> blocks? run_miss(h2, @mutable st.s2, @mutable st.meta, 2, proto, origin, meth, req_url, sp, xhdr, req_body, peers, win, resp_body)
+                };
+                let SlotResult { handle, response, reused, evicted } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: h0, h1: h1, h2: handle, h3: h3 },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    slot_index: 2u8
+                }
+            },
+            _ -> {
+                let res: SlotResult = match is_hit && st.meta.slots[3].occupied {
+                    true -> blocks? run_hit(h3, @mutable st.s3, @mutable st.meta, 3, meth, req_url, xhdr, req_body, win, resp_body),
+                    false -> blocks? run_miss(h3, @mutable st.s3, @mutable st.meta, 3, proto, origin, meth, req_url, sp, xhdr, req_body, peers, win, resp_body)
+                };
+                let SlotResult { handle, response, reused, evicted } = res;
+                PoolReply {
+                    handles: PoolHandles { h0: h0, h1: h1, h2: h2, h3: handle },
+                    response: response,
+                    reused: reused,
+                    evicted: evicted,
+                    slot_index: 3u8
+                }
+            }
+        };
+        reply
+    }
+}
+
+// Gracefully close every pooled TLS 1.3 connection (close_notify + TCP close)
+// and reset all pool slot metadata. Consumes linear `PoolHandles`.
+public machine close_all(
+    handles: PoolHandles,
+    state: @mutable PoolState,
+    budget: |client|::Window
+)
+    blocks?
+    terminates?
+{
+    let PoolHandles { h0, h1, h2, h3 } = handles;
+    blocks? |client|::close(h0, @mutable state.s0, budget);
+    blocks? |client|::close(h1, @mutable state.s1, budget);
+    blocks? |client|::close(h2, @mutable state.s2, budget);
+    blocks? |client|::close(h3, @mutable state.s3, budget);
+    |policy|::reset_all(@mutable state.meta);
+}

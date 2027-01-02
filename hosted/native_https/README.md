@@ -38,8 +38,17 @@ filesystem reads**:
   or sequential odd HTTP/2 streams (`1, 3, 5, ...` via `next_request`,
   preserving HPACK dynamic table state and connection flow-control windows)
   while enforcing strict origin pinning on every request.
+- **Multi-origin connection pool (`pool.omg` / `pool_policy.omg`):** Caller-owned
+  4-slot `PoolState` + linear `PoolHandles` (statically forbidding leaked pooled
+  sockets until consumed by `close_all`), backed by a pure `reaches none`
+  formally verified slot policy (`pool_policy.omg`) enforcing strict
+  `(protocol, origin, trust_anchor, preferred_cipher, monotonic idle TTL, UTC window)`
+  isolation, non-poisoning refusals, server `Connection: close` retirement,
+  `sweep_expired`, and strictly LRU eviction.
 
-Verify live against non-root `nginx` serving 2-cert ECDSA P-256 and RSA-2048
-chains (including single-connection `$connection_requests` keep-alive and HTTP/2
-multi-stream reuse plus the `ldd` static-ELF `not a dynamic executable` check
-under a strict 3 MiB stack) with `make -f tests/native_https/Makefile check`.
+Verify live against 5 non-root `nginx` vhosts serving 2-cert ECDSA P-256 and
+RSA-2048 chains (including single-connection `$connection_requests` keep-alive,
+HTTP/2 multi-stream reuse, multi-origin pooling with LRU eviction and
+protocol/trust/cipher/UTC isolation, plus the `ldd` static-ELF
+`not a dynamic executable` check under a strict 3 MiB stack) with
+`make -f tests/native_https/Makefile check`.
