@@ -15,6 +15,7 @@ use {omega}/language/core/process/process_exit.omg as proc;
 use {system}/arguments/arguments.omg as args;
 use {system}/network/network.omg as net;
 use {network_native_http3}/client.omg as h3;
+use {network_native_http3}/pool.omg as h3pool;
 
 machine hex_nibble(
     ch: u8
@@ -1051,6 +1052,365 @@ machine run_streaming_suite(
     }
 }
 
+machine run_pool_suite(
+    port_main: u16,
+    port_retry: u16,
+    port_rsa: u16,
+    port_alt: u16,
+    ca_pub: @[u8; 65],
+    wrong_pub: @[u8; 65],
+    rsa_ca: @[u8; 512],
+    utc_now: i64
+) -> i32
+    requires utc_now > 0i64 && utc_now <= 4000000000i64
+    blocks?
+{
+    let peer_main: |net|::EndpointAddress = |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_main);
+    let peer_retry: |net|::EndpointAddress = |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_retry);
+    let peer_rsa: |net|::EndpointAddress = |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_rsa);
+    let peer_alt: |net|::EndpointAddress = |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_alt);
+    let win_v1: |h3|::Window = |h3|::window(|h3|::Options { total_ms: 15000u32, quic_version: |h3|::QUIC_V1, request_key_update: false });
+    let win_v2: |h3|::Window = |h3|::window(|h3|::Options { total_ms: 15000u32, quic_version: |h3|::QUIC_V2, request_key_update: false });
+    let empty: [u8; 0] = [];
+    mutable pstate: |h3pool|::PoolState;
+    |h3pool|::init(@mutable pstate, 30000);
+    let h0: |h3pool|::PoolHandles = |h3pool|::empty();
+
+    mutable u_main_conn: [u8; 160];
+    let l_main_conn: u64 = format_url("https://", "app.native.test", port_main, "/conn", @mutable u_main_conn);
+    mutable u_main_up: [u8; 160];
+    let l_main_up: u64 = format_url("https://", "app.native.test", port_main, "/upload", @mutable u_main_up);
+    mutable u_rsa_conn: [u8; 160];
+    let l_rsa_conn: u64 = format_url("https://", "app.native.test", port_rsa, "/conn", @mutable u_rsa_conn);
+    mutable u_retry_conn: [u8; 160];
+    let l_retry_conn: u64 = format_url("https://", "app.native.test", port_retry, "/conn", @mutable u_retry_conn);
+    mutable u_alt_conn: [u8; 160];
+    let l_alt_conn: u64 = format_url("https://", "alt.native.test", port_alt, "/conn", @mutable u_alt_conn);
+    mutable body: [u8; 512];
+
+    // 1. Multi-origin open: p_main (P-256) and p_rsa (RSA-2048) in slots 0 and 1.
+    let pol_main1: |h3|::SecurityPolicy = make_policy(ca_pub, 0xa1u8, utc_now);
+    let r1: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        h0,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_main1,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok1: bool8 = r1.response.outcome == |h3|::OK && r1.response.status == 200u16 && !r1.reused && !r1.evicted && !r1.resumed_0rtt && r1.response.length == 8
+        && |slice|::bytes_equal(@body[0..8], "h3-req:1") && |h3pool|::active_count(@pstate) == 1;
+
+    let pol_rsa1: |h3|::SecurityPolicy = make_rsa_policy(rsa_ca, 0xa2u8, utc_now);
+    let r2: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r1.handles,
+        @mutable pstate,
+        @u_rsa_conn[0..l_rsa_conn],
+        peer_rsa,
+        "app.native.test",
+        port_rsa,
+        "GET",
+        "",
+        @empty[..],
+        @pol_rsa1,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok2: bool8 = ok1 && r2.response.outcome == |h3|::OK && r2.response.status == 200u16 && !r2.reused && !r2.evicted && !r2.resumed_0rtt && r2.slot_index != r1.slot_index
+        && r2.response.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:1") && |h3pool|::active_count(@pstate) == 2;
+
+    // 2. Multi-origin reuse: p_main -> h3-req:2 (HIT), p_rsa -> h3-req:2 (HIT).
+    let r3: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r2.handles,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_main1,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok3: bool8 = ok2 && r3.response.outcome == |h3|::OK && r3.reused && !r3.evicted && !r3.resumed_0rtt && r3.slot_index == r1.slot_index
+        && r3.response.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:2");
+
+    let r4: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r3.handles,
+        @mutable pstate,
+        @u_rsa_conn[0..l_rsa_conn],
+        peer_rsa,
+        "app.native.test",
+        port_rsa,
+        "GET",
+        "",
+        @empty[..],
+        @pol_rsa1,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok4: bool8 = ok3 && r4.response.outcome == |h3|::OK && r4.reused && !r4.evicted && !r4.resumed_0rtt && r4.slot_index == r2.slot_index
+        && r4.response.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:2") && |h3pool|::hits(@pstate) == 2 && |h3pool|::misses(@pstate) == 2;
+
+    // 3. Trust-anchor, UTC-expiry, and grant isolation: MUST miss and fail closed without touching warm slots!
+    let pol_wrong_ca: |h3|::SecurityPolicy = make_policy(wrong_pub, 0xa3u8, utc_now);
+    let r_bad_ca: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r4.handles,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_wrong_ca,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_ca_iso: bool8 = ok4 && r_bad_ca.response.outcome == |h3|::TLS_FAILED && r_bad_ca.response.quic_error == |h3|::QUIC_ERR_CERT_MISMATCH
+        && !r_bad_ca.reused && !r_bad_ca.evicted && !r_bad_ca.resumed_0rtt && |h3pool|::active_count(@pstate) == 2;
+
+    let pol_exp_utc: |h3|::SecurityPolicy = make_policy(ca_pub, 0xa4u8, utc_now + 1000000);
+    let r_exp: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r_bad_ca.handles,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_exp_utc,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_utc_iso: bool8 = ok_ca_iso && r_exp.response.outcome == |h3|::TLS_FAILED && r_exp.response.quic_error == |h3|::QUIC_ERR_CERT_EXPIRED
+        && !r_exp.reused && !r_exp.evicted && !r_exp.resumed_0rtt && |h3pool|::active_count(@pstate) == 2;
+
+    let r_ref: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r_exp.handles,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "other.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_main1,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_ref: bool8 = ok_utc_iso && r_ref.response.outcome == |h3|::REFUSED && !r_ref.reused && !r_ref.evicted && !r_ref.resumed_0rtt && |h3pool|::active_count(@pstate) == 2;
+
+    // 4. Fill remaining 2 slots (p_retry and p_alt) -> active_count == 4; touch p_main so p_rsa is strictly LRU!
+    let pol_retry: |h3|::SecurityPolicy = make_policy(ca_pub, 0xa5u8, utc_now);
+    let r5: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r_ref.handles,
+        @mutable pstate,
+        @u_retry_conn[0..l_retry_conn],
+        peer_retry,
+        "app.native.test",
+        port_retry,
+        "GET",
+        "",
+        @empty[..],
+        @pol_retry,
+        win_v1,
+        @mutable body[..]
+    );
+    let pol_alt: |h3|::SecurityPolicy = make_policy(ca_pub, 0xa6u8, utc_now);
+    let r6: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r5.handles,
+        @mutable pstate,
+        @u_alt_conn[0..l_alt_conn],
+        peer_alt,
+        "alt.native.test",
+        port_alt,
+        "GET",
+        "",
+        @empty[..],
+        @pol_alt,
+        win_v1,
+        @mutable body[..]
+    );
+    // Touch p_main (h3-req:3) so p_rsa (slot 1) is strictly the least-recently-used slot!
+    let r7: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r6.handles,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_main1,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_full: bool8 = ok_ref && r5.response.outcome == |h3|::OK && !r5.reused && !r5.evicted && r6.response.outcome == |h3|::OK && !r6.reused
+        && !r6.evicted && r7.response.outcome == |h3|::OK && r7.reused && !r7.evicted && r7.response.length == 8 && |slice|::bytes_equal(
+        @body[0..8],
+        "h3-req:3"
+    ) && |h3pool|::active_count(@pstate) == 4;
+
+    // 5. QUIC v2 request to p_main (5th distinct pool key!) MUST evict strictly LRU slot (r2.slot_index = p_rsa)!
+    let pol_v2: |h3|::SecurityPolicy = make_policy(ca_pub, 0xa7u8, utc_now);
+    let r8: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r7.handles,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_v2,
+        win_v2,
+        @mutable body[..]
+    );
+    let ok_evict: bool8 = ok_full && r8.response.outcome == |h3|::OK && !r8.reused && r8.evicted && r8.slot_index == r2.slot_index && |h3pool|::evictions(@pstate) == 1
+        && |h3pool|::active_count(@pstate) == 4;
+
+    // 6. SNI-bound single-use 0-RTT ticket cache!
+    // Capture NewSessionTicket from p_main's V1 slot (r1.slot_index) into pool's ticket cache.
+    let got_tkt: bool8 = blocks? |h3pool|::capture_ticket(@r8.handles, @mutable pstate, r1.slot_index as u64, utc_now, 500u32);
+    let tkt_cnt1: u64 = |h3pool|::ticket_count(@pstate);
+    // Sweep all live slots via expired UTC -> active_count == 0, cached ticket preserved!
+    let h12: |h3pool|::PoolHandles = blocks? |h3pool|::sweep_expired(r8.handles, @mutable pstate, utc_now + 100000);
+    let ok_swept: bool8 = ok_evict && got_tkt && tkt_cnt1 >= 1 && |h3pool|::active_count(@pstate) == 0;
+
+    // 6a. Non-idempotent POST to p_main MUST NOT consume/use the 0-RTT ticket (RFC 8470)!
+    let pol_post: |h3|::SecurityPolicy = make_policy(ca_pub, 0xa8u8, utc_now);
+    let r_post: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        h12,
+        @mutable pstate,
+        @u_main_up[0..l_main_up],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "POST",
+        "x-client-token: pool0rtt\r\n",
+        "no-early-data",
+        @pol_post,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_no_post_0rtt: bool8 = ok_swept && r_post.response.outcome == |h3|::OK && r_post.response.status == 201u16 && !r_post.reused && !r_post.resumed_0rtt
+        && |h3pool|::ticket_count(@pstate) >= 1 && |h3pool|::zero_rtt_resumptions(@pstate) == 0;
+
+    // 6b. Same-SNI + same-CA but DIFFERENT PORT (p_retry, no --0rtt) MUST NOT consume p_main's cached ticket!
+    let pol_retry2: |h3|::SecurityPolicy = make_policy(ca_pub, 0xa9u8, utc_now);
+    let r_retry2: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r_post.handles,
+        @mutable pstate,
+        @u_retry_conn[0..l_retry_conn],
+        peer_retry,
+        "app.native.test",
+        port_retry,
+        "GET",
+        "",
+        @empty[..],
+        @pol_retry2,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_no_xorig_0rtt: bool8 = ok_no_post_0rtt && r_retry2.response.outcome == |h3|::OK && !r_retry2.resumed_0rtt && |h3pool|::ticket_count(@pstate) >= 1
+        && |h3pool|::zero_rtt_resumptions(@pstate) == 0;
+
+    // 6c. Sweep slots again, then idempotent GET /conn to p_main automatically resumes via single-use 0-RTT PSK!
+    let h15: |h3pool|::PoolHandles = blocks? |h3pool|::sweep_expired(r_retry2.handles, @mutable pstate, utc_now + 100000);
+    let pol_0rtt: |h3|::SecurityPolicy = make_policy(ca_pub, 0xaau8, utc_now);
+    let r_0rtt: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        h15,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_0rtt,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_0rtt: bool8 = ok_no_xorig_0rtt && r_0rtt.response.outcome == |h3|::OK && r_0rtt.response.status == 200u16 && !r_0rtt.reused && r_0rtt.resumed_0rtt
+        && r_0rtt.response.psk_accepted && r_0rtt.response.early_data_accepted && r_0rtt.response.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:1")
+        && |h3pool|::zero_rtt_resumptions(@pstate) == 1;
+
+    // 6d. Follow-up GET /conn to p_main hits the 0-RTT-resumed pooled session -> h3-req:2!
+    let r_after: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r_0rtt.handles,
+        @mutable pstate,
+        @u_main_conn[0..l_main_conn],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_0rtt,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_after: bool8 = ok_0rtt && r_after.response.outcome == |h3|::OK && r_after.reused && !r_after.resumed_0rtt && r_after.response.length == 8
+        && |slice|::bytes_equal(@body[0..8], "h3-req:2");
+
+    // 6e. Independent second origin (alt.native.test:p_alt) ALSO resumes via its own cached 0-RTT ticket!
+    let pol_alt2: |h3|::SecurityPolicy = make_policy(ca_pub, 0xabu8, utc_now);
+    let r_alt2: |h3pool|::PoolReply = blocks? |h3pool|::request(
+        r_after.handles,
+        @mutable pstate,
+        @u_alt_conn[0..l_alt_conn],
+        peer_alt,
+        "alt.native.test",
+        port_alt,
+        "GET",
+        "",
+        @empty[..],
+        @pol_alt2,
+        win_v1,
+        @mutable body[..]
+    );
+    let ok_alt_0rtt: bool8 = ok_after && r_alt2.response.outcome == |h3|::OK && !r_alt2.reused && r_alt2.resumed_0rtt && r_alt2.response.psk_accepted
+        && r_alt2.response.early_data_accepted && |h3pool|::zero_rtt_resumptions(@pstate) == 2;
+
+    blocks? |h3pool|::close_all(r_alt2.handles, @mutable pstate);
+    let ok_closed: bool8 = ok_alt_0rtt && |h3pool|::active_count(@pstate) == 0;
+
+    transition {
+        !ok1 -> 80,
+        !ok2 -> 81,
+        !ok3 -> 82,
+        !ok4 -> 83,
+        !ok_ca_iso -> 84,
+        !ok_utc_iso -> 85,
+        !ok_ref -> 86,
+        !ok_full -> 87,
+        !ok_evict -> 88,
+        !ok_swept -> 89,
+        !ok_no_post_0rtt -> 90,
+        !ok_no_xorig_0rtt -> 91,
+        !ok_0rtt -> 92,
+        !ok_after -> 93,
+        !ok_closed -> 94,
+        _ -> 0
+    }
+}
+
 public machine main()
     blocks?
     terminates?
@@ -1063,6 +1423,7 @@ public machine main()
     mutable a6: [u8; 16];
     mutable a7: [u8; 640];
     mutable a8: [u8; 640];
+    mutable a9: [u8; 16];
     let n1: u64 = read_arg(1, @mutable a1[..]);
     let n2: u64 = read_arg(2, @mutable a2[..]);
     let n3: u64 = read_arg(3, @mutable a3[..]);
@@ -1071,10 +1432,12 @@ public machine main()
     let n6: u64 = read_arg(6, @mutable a6[..]);
     let n7: u64 = read_arg(7, @mutable a7[..]);
     let n8: u64 = read_arg(8, @mutable a8[..]);
+    let n9: u64 = read_arg(9, @mutable a9[..]);
     let p_main: u64 = parse_u64_ascii(@a1[0..n1]);
     let p_retry: u64 = parse_u64_ascii(@a2[0..n2]);
     let utc_u: u64 = parse_u64_ascii(@a5[0..n5]);
     let p_rsa: u64 = parse_u64_ascii(@a6[0..n6]);
+    let p_alt: u64 = parse_u64_ascii(@a9[0..n9]);
     mutable ca_pub: [u8; 65];
     mutable wrong_pub: [u8; 65];
     mutable rsa_ca: [u8; 512];
@@ -1083,8 +1446,8 @@ public machine main()
     let ok_wrong: bool8 = parse_hex65(@a4[0..n4], @mutable wrong_pub);
     let ok_rsa_ca: bool8 = parse_hex256(@a7[0..n7], @mutable rsa_ca);
     let ok_rsa_wrong: bool8 = parse_hex256(@a8[0..n8], @mutable rsa_wrong);
-    let args_ok: bool8 = p_main > 0 && p_main <= 65535 && p_retry > 0 && p_retry <= 65535 && p_rsa > 0 && p_rsa <= 65535 && utc_u > 0 && utc_u <= 4000000000
-        && ok_ca && ok_wrong && ok_rsa_ca && ok_rsa_wrong;
+    let args_ok: bool8 = p_main > 0 && p_main <= 65535 && p_retry > 0 && p_retry <= 65535 && p_rsa > 0 && p_rsa <= 65535 && p_alt > 0 && p_alt <= 65535
+        && utc_u > 0 && utc_u <= 4000000000 && ok_ca && ok_wrong && ok_rsa_ca && ok_rsa_wrong;
     let c1: i32 = match args_ok && utc_u <= 4000000000 {
         true -> blocks? run_suite(p_main as u16, p_retry as u16, @ca_pub, @wrong_pub, utc_u as i64),
         false -> 2
@@ -1097,5 +1460,9 @@ public machine main()
         true -> blocks? run_streaming_suite(p_main as u16, @ca_pub, utc_u as i64),
         false -> c2
     };
-    |proc|::ProcessExit::exit_process(c3);
+    let c4: i32 = match c3 == 0 && args_ok && utc_u <= 4000000000 {
+        true -> blocks? run_pool_suite(p_main as u16, p_retry as u16, p_rsa as u16, p_alt as u16, @ca_pub, @wrong_pub, @rsa_ca, utc_u as i64),
+        false -> c3
+    };
+    |proc|::ProcessExit::exit_process(c4);
 }

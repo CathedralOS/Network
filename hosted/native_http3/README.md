@@ -43,11 +43,21 @@
 5. **`poll_ticket` / `has_ticket` / `take_ticket` / `close` / `request`** —
    session ticket retrieval, graceful `CONNECTION_CLOSE` + socket close, and
    single-shot convenience wrapper.
+6. **`pool_policy.omg` (`reaches none`) + `pool.omg` (`PoolHandles` / `PoolState`)**
+   — formally verified 4-slot multi-origin HTTP/3 connection pool with caller-owned
+   zero-heap storage, strict `(host, port, quic_version, trust_anchor, UTC window)`
+   isolation, monotonic idle TTL expiration (`sweep_expired`), strict LRU eviction,
+   compile-time linear `PoolHandles` socket-leak prevention (`close_all`), and a
+   formally verified 4-entry single-use SNI+port+version+trust-bound RFC 8470
+   0-RTT ticket cache (`capture_ticket` + automatic 0-RTT resumption restricted
+   to idempotent `GET`/`HEAD` with empty bodies).
 
 ## Verification
 
 - Static verification: `omega --check --verify hosted/native_http3/build.omg`
 - Live independent peer verification: `make -f tests/native_http3/Makefile check`
-  (static ELF verified against local `aioquic` HTTP/3 servers over 2-cert
-  ECDSA P-256 and RSA-2048 chains including 24 KiB streaming downloads and
-  16 KiB streaming uploads/echoes under `ulimit -s 3072`).
+  (100% static zero-BSS ELF verified against 4 local `aioquic` HTTP/3 origins
+  over 2-cert ECDSA P-256 and RSA-2048 chains including 24 KiB streaming
+  downloads, 16 KiB streaming uploads/echoes, multi-origin pooling with LRU
+  eviction, and SNI/port/trust-bound single-use 0-RTT ticket resumption under
+  `ulimit -s 3072`).

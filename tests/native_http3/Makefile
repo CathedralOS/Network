@@ -48,15 +48,21 @@ check:
 	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$$d/rsa_wrong.key" 2>/dev/null; \
 	  rsa_wrong_hex=$$(openssl rsa -in "$$d/rsa_wrong.key" -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
 	  test "$${#rsa_wrong_hex}" -eq 512 && test "$$rsa_ca_hex" != "$$rsa_wrong_hex"; \
+	  printf 'subjectAltName=DNS:alt.native.test\nextendedKeyUsage=serverAuth\n' >"$$d/alt_san.cnf"; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$$d/alt_leaf.key" 2>/dev/null; \
+	  openssl req -new -key "$$d/alt_leaf.key" -subj /CN=alt.native.test -out "$$d/alt_leaf.csr" 2>/dev/null; \
+	  openssl x509 -req -in "$$d/alt_leaf.csr" -CA "$$d/inter.pem" -CAkey "$$d/inter.key" -CAcreateserial -days 1 -extfile "$$d/alt_san.cnf" -out "$$d/alt_leaf.pem" 2>/dev/null; \
+	  cat "$$d/alt_leaf.pem" "$$d/inter.pem" >"$$d/alt_chain.pem"; \
 	  now_utc=$$(( $$(date -u +%s) + 10 )); \
 	  "$$py" tests/native_http3/aioquic_server.py "$$d/chain.pem" "$$d/leaf.key" "$$d/port_main" --0rtt & peers+=($$!); \
 	  "$$py" tests/native_http3/aioquic_server.py "$$d/chain.pem" "$$d/leaf.key" "$$d/port_retry" --v1-only --retry --key-update & peers+=($$!); \
 	  "$$py" tests/native_http3/aioquic_server.py "$$d/rsa_chain.pem" "$$d/rsa_leaf.key" "$$d/port_rsa" & peers+=($$!); \
-	  for pf in "$$d/port_main" "$$d/port_retry" "$$d/port_rsa"; do \
+	  "$$py" tests/native_http3/aioquic_server.py "$$d/alt_chain.pem" "$$d/alt_leaf.key" "$$d/port_alt" --0rtt & peers+=($$!); \
+	  for pf in "$$d/port_main" "$$d/port_retry" "$$d/port_rsa" "$$d/port_alt"; do \
 	    for _ in $$(seq 1 50); do [[ -s "$$pf" ]] && break; sleep 0.1; done; \
 	    test -s "$$pf"; \
 	  done; \
-	  p_main=$$(cat "$$d/port_main"); p_retry=$$(cat "$$d/port_retry"); p_rsa=$$(cat "$$d/port_rsa"); \
-	  code=0; (ulimit -s 3072; timeout 30 build/native_http3/pure_http3 "$$p_main" "$$p_retry" "$$ca_hex" "$$wrong_hex" "$$now_utc" "$$p_rsa" "$$rsa_ca_hex" "$$rsa_wrong_hex") </dev/null || code=$$?; \
+	  p_main=$$(cat "$$d/port_main"); p_retry=$$(cat "$$d/port_retry"); p_rsa=$$(cat "$$d/port_rsa"); p_alt=$$(cat "$$d/port_alt"); \
+	  code=0; (ulimit -s 3072; timeout 30 build/native_http3/pure_http3 "$$p_main" "$$p_retry" "$$ca_hex" "$$wrong_hex" "$$now_utc" "$$p_rsa" "$$rsa_ca_hex" "$$rsa_wrong_hex" "$$p_alt") </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then echo "pure_http3 failed with code $$code" >&2; exit "$$code"; fi; \
-	  echo "pure_http3 (100% static, zero-libquiche, zero-OpenSSL, 2-cert ECDSA P-256 & RSA-2048, 6-stream persistent reuse, 24 KiB streaming download & 16 KiB streaming upload/echo, 0-RTT PSK, VN+Retry+KeyUpdate, full refusals) live aioquic verification passed!"
+	  echo "pure_http3 (100% static, zero-libquiche, zero-OpenSSL, 2-cert ECDSA P-256 & RSA-2048, 6-stream persistent reuse, 24 KiB streaming download & 16 KiB streaming upload/echo, multi-origin 4-slot pool with LRU eviction & SNI-bound 0-RTT ticket cache, VN+Retry+KeyUpdate, full refusals) live aioquic verification passed!"

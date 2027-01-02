@@ -1,0 +1,959 @@
+// Pure, formally verified multi-origin HTTP/3 connection pool and SNI-bound
+// 0-RTT ticket cache policy (reaches none).
+// Enforces strict (host, port, quic_version, trust_anchor, UTC-validity)
+// isolation, monotonic idle expiration, exact slot-count conservation, LRU
+// eviction, and single-use SNI+trust+version-bound RFC 8470 0-RTT ticket lookup.
+use {omega}/language/core/collections/slice.omg;
+use client.omg;
+
+public const POOL_CAPACITY: u64 = 4;
+public const NO_SLOT: u64 = 4;
+public const TICKET_CAPACITY: u64 = 4;
+public const DEFAULT_IDLE_TTL_MS: u64 = 30000;
+public const MAX_IDLE_TTL_MS: u64 = 300000;
+
+public data SlotMeta [copy]
+    requires !self.occupied || (self.host_len > 0 && self.host_len <= 120 && (self.quic_version == |client|::QUIC_V1 || self.quic_version == |client|::QUIC_V2))
+{
+    occupied: bool8;
+    host: [u8; 120];
+    host_len: u64;
+    port: u16;
+    quic_version: u32;
+    trust: |client|::TrustAnchor;
+    opened_utc_unix: i64;
+    idle_deadline_ms: u64;
+    last_used_seq: u64;
+}
+
+public data TicketEntry [copy]
+    requires !self.occupied
+        || (self.host_len > 0 && self.host_len <= 120 && (self.quic_version == |client|::QUIC_V1 || self.quic_version == |client|::QUIC_V2) && self.ticket.valid && self.ticket.early_data_allowed)
+{
+    occupied: bool8;
+    host: [u8; 120];
+    host_len: u64;
+    port: u16;
+    quic_version: u32;
+    trust: |client|::TrustAnchor;
+    saved_ms: u64;
+    saved_utc_unix: i64;
+    last_used_seq: u64;
+    ticket: |client|::ResumptionTicket;
+}
+
+public data PoolMeta [copy]
+    requires self.active_count <= 4
+    requires self.ticket_count <= 4
+    requires self.idle_ttl_ms <= MAX_IDLE_TTL_MS
+{
+    slots: [SlotMeta; 4];
+    tickets: [TicketEntry; 4];
+    active_count: u64;
+    ticket_count: u64;
+    idle_ttl_ms: u64;
+    use_seq: u64;
+    evictions: u64;
+    hits: u64;
+    misses: u64;
+    zero_rtt_resumptions: u64;
+}
+
+public data TicketLookup [copy] {
+    found: bool8;
+    age_ms: u32;
+    ticket: |client|::ResumptionTicket;
+}
+
+public machine count_occupied(
+    slots: @[SlotMeta; 4]
+) -> u64
+    reaches none
+    ensures result <= 4
+    ensures (!slots[0].occupied && !slots[1].occupied && !slots[2].occupied && !slots[3].occupied) || result >= 1
+    ensures (slots[0].occupied && slots[1].occupied && slots[2].occupied && slots[3].occupied) || result <= 3
+    ensures !(slots[0].occupied && slots[1].occupied && slots[2].occupied && slots[3].occupied) || result == 4
+    ensures !(!slots[0].occupied && !slots[1].occupied && !slots[2].occupied && !slots[3].occupied) || result == 0
+{
+    let c0: u64 = match slots[0].occupied {
+        true -> 1,
+        false -> 0
+    };
+    let c1: u64 = match slots[1].occupied {
+        true -> 1,
+        false -> 0
+    };
+    let c2: u64 = match slots[2].occupied {
+        true -> 1,
+        false -> 0
+    };
+    let c3: u64 = match slots[3].occupied {
+        true -> 1,
+        false -> 0
+    };
+    c0 + c1 + c2 + c3
+}
+
+machine count4(
+    b0: bool8,
+    b1: bool8,
+    b2: bool8,
+    b3: bool8
+) -> u64
+    reaches none
+    ensures result <= 4
+    ensures (!b0 && !b1 && !b2 && !b3) || result >= 1
+    ensures (b0 && b1 && b2 && b3) || result <= 3
+    ensures !(b0 && b1 && b2 && b3) || result == 4
+    ensures !(!b0 && !b1 && !b2 && !b3) || result == 0
+{
+    let c0: u64 = match b0 {
+        true -> 1,
+        false -> 0
+    };
+    let c1: u64 = match b1 {
+        true -> 1,
+        false -> 0
+    };
+    let c2: u64 = match b2 {
+        true -> 1,
+        false -> 0
+    };
+    let c3: u64 = match b3 {
+        true -> 1,
+        false -> 0
+    };
+    c0 + c1 + c2 + c3
+}
+
+public machine count_tickets(
+    tickets: @[TicketEntry; 4]
+) -> u64
+    reaches none
+    ensures result <= 4
+    ensures (!tickets[0].occupied && !tickets[1].occupied && !tickets[2].occupied && !tickets[3].occupied) || result >= 1
+    ensures (tickets[0].occupied && tickets[1].occupied && tickets[2].occupied && tickets[3].occupied) || result <= 3
+    ensures !(tickets[0].occupied && tickets[1].occupied && tickets[2].occupied && tickets[3].occupied) || result == 4
+    ensures !(!tickets[0].occupied && !tickets[1].occupied && !tickets[2].occupied && !tickets[3].occupied) || result == 0
+{
+    count4(tickets[0].occupied, tickets[1].occupied, tickets[2].occupied, tickets[3].occupied)
+}
+
+public machine trust_equal(
+    a: @|client|::TrustAnchor,
+    b: @|client|::TrustAnchor
+) -> bool8
+    reaches none
+    ensures !result || a.key_kind == b.key_kind
+{
+    let eq: bool8 = match {
+        a.key_kind != b.key_kind -> false,
+        a.key_kind == |client|::KEY_KIND_ED25519 -> |slice|::bytes_equal(@a.ed25519_key[..], @b.ed25519_key[..]),
+        a.key_kind == |client|::KEY_KIND_P256 -> |slice|::bytes_equal(@a.p256_key[..], @b.p256_key[..]),
+        a.key_kind == |client|::KEY_KIND_RSA ->
+            match a.rsa_modulus_len == b.rsa_modulus_len && a.rsa_modulus_len >= 256 && a.rsa_modulus_len <= 512 && a.rsa_exponent == b.rsa_exponent {
+                true -> |slice|::bytes_equal(@a.rsa_modulus[0..a.rsa_modulus_len], @b.rsa_modulus[0..b.rsa_modulus_len]),
+                false -> false
+            },
+        _ -> false
+    };
+    eq
+}
+
+public machine utc_within_window(
+    opened_utc: i64,
+    now_utc: i64,
+    idle_ttl_ms: u64
+) -> bool8
+    requires idle_ttl_ms <= MAX_IDLE_TTL_MS
+    reaches none
+{
+    let max_drift: i64 = ((idle_ttl_ms / 1000) as i64) + 1i64;
+    let ok: bool8 = match opened_utc > 0i64 && now_utc >= opened_utc && opened_utc <= 4000000000i64 && now_utc <= 4000000000i64 {
+        true -> (now_utc - opened_utc) <= max_drift,
+        false -> false
+    };
+    ok
+}
+
+public machine slot_expired(
+    slot: @SlotMeta,
+    now_ms: u64,
+    utc_unix: i64,
+    idle_ttl_ms: u64
+) -> bool8
+    requires idle_ttl_ms <= MAX_IDLE_TTL_MS
+    reaches none
+    ensures slot.occupied || result
+    ensures now_ms < slot.idle_deadline_ms || result
+{
+    let utc_bad: bool8 = !utc_within_window(slot.opened_utc_unix, utc_unix, idle_ttl_ms);
+    transition {
+        !slot.occupied -> true,
+        now_ms >= slot.idle_deadline_ms -> true,
+        utc_bad -> true,
+        _ -> false
+    }
+}
+
+public machine slot_matches(
+    slot: @SlotMeta,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    now_ms: u64,
+    utc_unix: i64,
+    idle_ttl_ms: u64
+) -> bool8
+    requires idle_ttl_ms <= MAX_IDLE_TTL_MS
+    reaches none
+    ensures !result
+        || (slot.occupied && slot.port == port && slot.quic_version == quic_version && slot.host_len == host.length && slot.host_len > 0 && slot.host_len <= 120 && slot.trust.key_kind == trust.key_kind && now_ms < slot.idle_deadline_ms)
+{
+    let exp: bool8 = slot_expired(slot, now_ms, utc_unix, idle_ttl_ms);
+    let host_ok: bool8 = slot.occupied && slot.host_len > 0 && slot.host_len <= 120 && slot.host_len == host.length && |slice|::bytes_equal(
+        @slot.host [0..slot.host_len],
+        host
+    );
+    !exp && host_ok && slot.port == port && slot.quic_version == quic_version && trust_equal(@slot.trust, trust)
+}
+
+public machine find_match(
+    meta: @PoolMeta,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    now_ms: u64,
+    utc_unix: i64
+) -> u64
+    reaches none
+    ensures result <= POOL_CAPACITY
+    ensures result != 0 || meta.slots[0].occupied
+    ensures result != 1 || meta.slots[1].occupied
+    ensures result != 2 || meta.slots[2].occupied
+    ensures result != 3 || meta.slots[3].occupied
+{
+    let ttl: u64 = meta.idle_ttl_ms;
+    let m0: bool8 = slot_matches(@meta.slots[0], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    let m1: bool8 = slot_matches(@meta.slots[1], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    let m2: bool8 = slot_matches(@meta.slots[2], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    let m3: bool8 = slot_matches(@meta.slots[3], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    transition {
+        m0 -> 0,
+        m1 -> 1,
+        m2 -> 2,
+        m3 -> 3,
+        _ -> NO_SLOT
+    }
+}
+
+public machine select_victim(
+    meta: @PoolMeta,
+    now_ms: u64,
+    utc_unix: i64
+) -> u64
+    reaches none
+    ensures result < POOL_CAPACITY
+{
+    let ttl: u64 = meta.idle_ttl_ms;
+    let e0: bool8 = slot_expired(@meta.slots[0], now_ms, utc_unix, ttl);
+    let e1: bool8 = slot_expired(@meta.slots[1], now_ms, utc_unix, ttl);
+    let e2: bool8 = slot_expired(@meta.slots[2], now_ms, utc_unix, ttl);
+    let e3: bool8 = slot_expired(@meta.slots[3], now_ms, utc_unix, ttl);
+    let s0: u64 = meta.slots[0].last_used_seq;
+    let s1: u64 = meta.slots[1].last_used_seq;
+    let s2: u64 = meta.slots[2].last_used_seq;
+    let s3: u64 = meta.slots[3].last_used_seq;
+    let b01: u64 = match s1 < s0 {
+        true -> 1,
+        false -> 0
+    };
+    let seq01: u64 = match s1 < s0 {
+        true -> s1,
+        false -> s0
+    };
+    let b012: u64 = match s2 < seq01 {
+        true -> 2,
+        false -> b01
+    };
+    let seq012: u64 = match s2 < seq01 {
+        true -> s2,
+        false -> seq01
+    };
+    let lru: u64 = match s3 < seq012 {
+        true -> 3,
+        false -> b012
+    };
+    transition {
+        !meta.slots[0].occupied -> 0,
+        !meta.slots[1].occupied -> 1,
+        !meta.slots[2].occupied -> 2,
+        !meta.slots[3].occupied -> 3,
+        e0 -> 0,
+        e1 -> 1,
+        e2 -> 2,
+        e3 -> 3,
+        _ -> lru
+    }
+}
+
+public machine init_meta(
+    meta: @mutable PoolMeta,
+    idle_ttl_ms: u64
+)
+    reaches none
+    ensures meta.active_count == 0 && meta.ticket_count == 0
+    ensures meta.idle_ttl_ms > 0 && meta.idle_ttl_ms <= MAX_IDLE_TTL_MS
+{
+    let ttl: u64 = match {
+        idle_ttl_ms == 0 -> DEFAULT_IDLE_TTL_MS,
+        idle_ttl_ms > MAX_IDLE_TTL_MS -> MAX_IDLE_TTL_MS,
+        _ -> idle_ttl_ms
+    };
+    meta.slots[0].occupied = false;
+    meta.slots[1].occupied = false;
+    meta.slots[2].occupied = false;
+    meta.slots[3].occupied = false;
+    meta.tickets[0].occupied = false;
+    meta.tickets[1].occupied = false;
+    meta.tickets[2].occupied = false;
+    meta.tickets[3].occupied = false;
+    meta.active_count = 0;
+    meta.ticket_count = 0;
+    meta.idle_ttl_ms = ttl;
+    meta.use_seq = 0;
+    meta.evictions = 0;
+    meta.hits = 0;
+    meta.misses = 0;
+    meta.zero_rtt_resumptions = 0;
+}
+
+machine fill_slot_open(
+    s: @mutable SlotMeta,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    utc_unix: i64,
+    dl: u64,
+    seq: u64
+)
+    requires host.length > 0 && host.length <= 120 && (quic_version == |client|::QUIC_V1 || quic_version == |client|::QUIC_V2)
+    reaches none
+    ensures s.occupied && s.host_len == host.length && s.port == port && s.quic_version == quic_version
+{
+    s.occupied = false;
+    s.host_len = host.length;
+    _ = |slice|::copy_range::<u8>(host, @mutable s.host [..], 0, 0, host.length);
+    s.port = port;
+    s.quic_version = quic_version;
+    s.trust = $trust;
+    s.opened_utc_unix = utc_unix;
+    s.idle_deadline_ms = dl;
+    s.last_used_seq = seq;
+    s.occupied = true;
+}
+
+public machine record_open(
+    meta: @mutable PoolMeta,
+    slot: u64,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    utc_unix: i64,
+    now_ms: u64
+)
+    requires slot < POOL_CAPACITY && host.length > 0 && host.length <= 120 && (quic_version == |client|::QUIC_V1 || quic_version == |client|::QUIC_V2)
+    reaches none
+    ensures slot != 0 || (meta.slots[0].occupied && meta.slots[0].host_len == host.length && meta.slots[0].port == port)
+    ensures slot != 1 || (meta.slots[1].occupied && meta.slots[1].host_len == host.length && meta.slots[1].port == port)
+    ensures slot != 2 || (meta.slots[2].occupied && meta.slots[2].host_len == host.length && meta.slots[2].port == port)
+    ensures slot != 3 || (meta.slots[3].occupied && meta.slots[3].host_len == host.length && meta.slots[3].port == port)
+    ensures meta.active_count >= 1 && meta.active_count <= 4
+{
+    meta.use_seq = meta.use_seq +| 1;
+    let seq: u64 = meta.use_seq;
+    let dl: u64 = now_ms +| meta.idle_ttl_ms;
+    transition slot {
+        0 -> open0(meta, host, port, quic_version, trust, utc_unix, dl, seq),
+        1 -> open1(meta, host, port, quic_version, trust, utc_unix, dl, seq),
+        2 -> open2(meta, host, port, quic_version, trust, utc_unix, dl, seq),
+        _ -> open3(meta, host, port, quic_version, trust, utc_unix, dl, seq)
+    }
+
+    machine open0(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        u: i64,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2)
+        reaches none
+        ensures m.slots[0].occupied && m.slots[0].host_len == h.length && m.slots[0].port == p && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[0], h, p, v, t, u, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine open1(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        u: i64,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2)
+        reaches none
+        ensures m.slots[1].occupied && m.slots[1].host_len == h.length && m.slots[1].port == p && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[1], h, p, v, t, u, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine open2(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        u: i64,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2)
+        reaches none
+        ensures m.slots[2].occupied && m.slots[2].host_len == h.length && m.slots[2].port == p && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[2], h, p, v, t, u, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine open3(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        u: i64,
+        dl_arg: u64,
+        seq_arg: u64
+    )
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2)
+        reaches none
+        ensures m.slots[3].occupied && m.slots[3].host_len == h.length && m.slots[3].port == p && m.active_count >= 1 && m.active_count <= 4
+    {
+        fill_slot_open(@mutable m.slots[3], h, p, v, t, u, dl_arg, seq_arg);
+        m.active_count = count_occupied(@m.slots);
+    }
+}
+
+public machine record_hit(
+    meta: @mutable PoolMeta,
+    slot: u64,
+    now_ms: u64
+)
+    requires slot < POOL_CAPACITY
+    requires slot != 0 || meta.slots[0].occupied
+    requires slot != 1 || meta.slots[1].occupied
+    requires slot != 2 || meta.slots[2].occupied
+    requires slot != 3 || meta.slots[3].occupied
+    reaches none
+    ensures slot != 0 || meta.slots[0].occupied
+    ensures slot != 1 || meta.slots[1].occupied
+    ensures slot != 2 || meta.slots[2].occupied
+    ensures slot != 3 || meta.slots[3].occupied
+    ensures meta.active_count >= 1 && meta.active_count <= 4
+{
+    meta.use_seq = meta.use_seq +| 1;
+    meta.hits = meta.hits +| 1;
+    let seq: u64 = meta.use_seq;
+    let dl: u64 = now_ms +| meta.idle_ttl_ms;
+    transition slot {
+        0 -> hit0(meta, seq, dl),
+        1 -> hit1(meta, seq, dl),
+        2 -> hit2(meta, seq, dl),
+        _ -> hit3(meta, seq, dl)
+    }
+
+    machine hit0(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[0].occupied
+        reaches none
+        ensures m.slots[0].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[0].last_used_seq = seq_arg;
+        m.slots[0].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine hit1(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[1].occupied
+        reaches none
+        ensures m.slots[1].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[1].last_used_seq = seq_arg;
+        m.slots[1].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine hit2(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[2].occupied
+        reaches none
+        ensures m.slots[2].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[2].last_used_seq = seq_arg;
+        m.slots[2].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine hit3(
+        m: @mutable PoolMeta,
+        seq_arg: u64,
+        dl_arg: u64
+    )
+        requires m.slots[3].occupied
+        reaches none
+        ensures m.slots[3].occupied && m.active_count >= 1 && m.active_count <= 4
+    {
+        m.slots[3].last_used_seq = seq_arg;
+        m.slots[3].idle_deadline_ms = dl_arg;
+        m.active_count = count_occupied(@m.slots);
+    }
+}
+
+public machine record_close(
+    meta: @mutable PoolMeta,
+    slot: u64
+)
+    requires slot < POOL_CAPACITY
+    reaches none
+    ensures slot != 0 || !meta.slots[0].occupied
+    ensures slot != 1 || !meta.slots[1].occupied
+    ensures slot != 2 || !meta.slots[2].occupied
+    ensures slot != 3 || !meta.slots[3].occupied
+    ensures meta.active_count <= 3
+{
+    transition slot {
+        0 -> close0(meta),
+        1 -> close1(meta),
+        2 -> close2(meta),
+        _ -> close3(meta)
+    }
+
+    machine close0(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[0].occupied && m.active_count <= 3
+    {
+        m.slots[0].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine close1(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[1].occupied && m.active_count <= 3
+    {
+        m.slots[1].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine close2(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[2].occupied && m.active_count <= 3
+    {
+        m.slots[2].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+
+    machine close3(
+        m: @mutable PoolMeta
+    )
+        reaches none
+        ensures !m.slots[3].occupied && m.active_count <= 3
+    {
+        m.slots[3].occupied = false;
+        m.active_count = count_occupied(@m.slots);
+    }
+}
+
+public machine reset_all(
+    meta: @mutable PoolMeta
+)
+    reaches none
+    ensures meta.active_count == 0 && !meta.slots[0].occupied && !meta.slots[1].occupied && !meta.slots[2].occupied && !meta.slots[3].occupied
+{
+    meta.slots[0].occupied = false;
+    meta.slots[1].occupied = false;
+    meta.slots[2].occupied = false;
+    meta.slots[3].occupied = false;
+    meta.active_count = 0;
+}
+
+// --- SNI + Port + QUIC-Version + Trust-Anchor Bound Single-Use 0-RTT Ticket Cache ---
+public machine ticket_matches(
+    entry: @TicketEntry,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    now_ms: u64,
+    utc_unix: i64,
+    idle_ttl_ms: u64
+) -> bool8
+    requires idle_ttl_ms <= MAX_IDLE_TTL_MS
+    reaches none
+    ensures !result
+        || (entry.occupied && entry.ticket.valid && entry.ticket.early_data_allowed && entry.port == port && entry.quic_version == quic_version && entry.host_len == host.length && entry.host_len > 0 && entry.host_len <= 120 && entry.trust.key_kind == trust.key_kind && now_ms >= entry.saved_ms)
+{
+    let host_ok: bool8 = entry.occupied && entry.ticket.valid && entry.ticket.early_data_allowed && entry.host_len > 0 && entry.host_len <= 120
+        && entry.host_len == host.length && |slice|::bytes_equal(@entry.host [0..entry.host_len], host) && entry.ticket.sni_len == host.length
+        && |slice|::bytes_equal(@entry.ticket.sni[0..entry.ticket.sni_len], host);
+    let age_ok: bool8 = match now_ms >= entry.saved_ms && entry.ticket.ticket_lifetime > 0u32 {
+        true -> {
+            let elapsed_s: u64 = (now_ms - entry.saved_ms) / 1000;
+            elapsed_s < (entry.ticket.ticket_lifetime as u64)
+        },
+        false -> false
+    };
+    let utc_ok: bool8 = utc_within_window(entry.saved_utc_unix, utc_unix, idle_ttl_ms);
+    host_ok && age_ok && utc_ok && entry.port == port && entry.quic_version == quic_version && trust_equal(@entry.trust, trust)
+}
+
+machine fill_ticket_entry(
+    e: @mutable TicketEntry,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    ticket: @|client|::ResumptionTicket,
+    now_ms: u64,
+    utc_unix: i64,
+    seq: u64
+)
+    requires host.length > 0 && host.length <= 120 && (quic_version == |client|::QUIC_V1 || quic_version == |client|::QUIC_V2)
+    requires ticket.valid && ticket.early_data_allowed
+    reaches none
+    ensures e.occupied && e.host_len == host.length && e.port == port && e.quic_version == quic_version
+{
+    e.occupied = false;
+    e.host_len = host.length;
+    _ = |slice|::copy_range::<u8>(host, @mutable e.host [..], 0, 0, host.length);
+    e.port = port;
+    e.quic_version = quic_version;
+    e.trust = $trust;
+    e.saved_ms = now_ms;
+    e.saved_utc_unix = utc_unix;
+    e.last_used_seq = seq;
+    e.ticket = $ticket;
+    e.occupied = true;
+}
+
+machine ticket_same_key(
+    e: @TicketEntry,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor
+) -> bool8
+    reaches none
+{
+    let host_ok: bool8 = e.occupied && e.host_len > 0 && e.host_len <= 120 && e.host_len == host.length && |slice|::bytes_equal(@e.host [0..e.host_len], host);
+    host_ok && e.port == port && e.quic_version == quic_version && trust_equal(@e.trust, trust)
+}
+
+public machine store_ticket(
+    meta: @mutable PoolMeta,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    ticket: @|client|::ResumptionTicket,
+    now_ms: u64,
+    utc_unix: i64
+) -> bool8
+    reaches none
+    ensures meta.ticket_count <= 4
+{
+    let sni_ok: bool8 = ticket.ticket_lifetime > 0u32 && ticket.sni_len == host.length && |slice|::bytes_equal(@ticket.sni[0..ticket.sni_len], host)
+        && utc_unix > 0i64;
+    let ver_ok: bool8 = quic_version == |client|::QUIC_V1 || quic_version == |client|::QUIC_V2;
+    transition {
+        host.length == 0 || host.length > 120 -> false,
+        !ver_ok -> false,
+        !ticket.valid || !ticket.early_data_allowed || !sni_ok -> false,
+        _ -> do_store(meta, host, port, quic_version, trust, ticket, now_ms, utc_unix)
+    }
+
+    machine do_store(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        tkt: @|client|::ResumptionTicket,
+        now: u64,
+        utc: i64
+    ) -> bool8
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2) && tkt.valid && tkt.early_data_allowed
+        reaches none
+        ensures m.ticket_count >= 1 && m.ticket_count <= 4
+    {
+        let k0: bool8 = ticket_same_key(@m.tickets[0], h, p, v, t);
+        let k1: bool8 = ticket_same_key(@m.tickets[1], h, p, v, t);
+        let k2: bool8 = ticket_same_key(@m.tickets[2], h, p, v, t);
+        let k3: bool8 = ticket_same_key(@m.tickets[3], h, p, v, t);
+        let s0: u64 = m.tickets[0].last_used_seq;
+        let s1: u64 = m.tickets[1].last_used_seq;
+        let s2: u64 = m.tickets[2].last_used_seq;
+        let s3: u64 = m.tickets[3].last_used_seq;
+        let b01: u64 = match s1 < s0 {
+            true -> 1,
+            false -> 0
+        };
+        let q01: u64 = match s1 < s0 {
+            true -> s1,
+            false -> s0
+        };
+        let b012: u64 = match s2 < q01 {
+            true -> 2,
+            false -> b01
+        };
+        let q012: u64 = match s2 < q01 {
+            true -> s2,
+            false -> q01
+        };
+        let lru: u64 = match s3 < q012 {
+            true -> 3,
+            false -> b012
+        };
+        let idx: u64 = match {
+            k0 -> 0,
+            k1 -> 1,
+            k2 -> 2,
+            k3 -> 3,
+            !m.tickets[0].occupied -> 0,
+            !m.tickets[1].occupied -> 1,
+            !m.tickets[2].occupied -> 2,
+            !m.tickets[3].occupied -> 3,
+            _ -> lru
+        };
+        m.use_seq = m.use_seq +| 1;
+        let seq: u64 = m.use_seq;
+        transition idx {
+            0 -> put0(m, h, p, v, t, tkt, now, utc, seq),
+            1 -> put1(m, h, p, v, t, tkt, now, utc, seq),
+            2 -> put2(m, h, p, v, t, tkt, now, utc, seq),
+            _ -> put3(m, h, p, v, t, tkt, now, utc, seq)
+        }
+    }
+
+    machine put0(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        tkt: @|client|::ResumptionTicket,
+        now: u64,
+        utc: i64,
+        seq: u64
+    ) -> bool8
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2) && tkt.valid && tkt.early_data_allowed
+        reaches none
+        ensures m.ticket_count >= 1 && m.ticket_count <= 4
+    {
+        fill_ticket_entry(@mutable m.tickets[0], h, p, v, t, tkt, now, utc, seq);
+        m.ticket_count = count_tickets(@m.tickets);
+        true
+    }
+
+    machine put1(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        tkt: @|client|::ResumptionTicket,
+        now: u64,
+        utc: i64,
+        seq: u64
+    ) -> bool8
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2) && tkt.valid && tkt.early_data_allowed
+        reaches none
+        ensures m.ticket_count >= 1 && m.ticket_count <= 4
+    {
+        fill_ticket_entry(@mutable m.tickets[1], h, p, v, t, tkt, now, utc, seq);
+        m.ticket_count = count_tickets(@m.tickets);
+        true
+    }
+
+    machine put2(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        tkt: @|client|::ResumptionTicket,
+        now: u64,
+        utc: i64,
+        seq: u64
+    ) -> bool8
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2) && tkt.valid && tkt.early_data_allowed
+        reaches none
+        ensures m.ticket_count >= 1 && m.ticket_count <= 4
+    {
+        fill_ticket_entry(@mutable m.tickets[2], h, p, v, t, tkt, now, utc, seq);
+        m.ticket_count = count_tickets(@m.tickets);
+        true
+    }
+
+    machine put3(
+        m: @mutable PoolMeta,
+        h: @[u8],
+        p: u16,
+        v: u32,
+        t: @|client|::TrustAnchor,
+        tkt: @|client|::ResumptionTicket,
+        now: u64,
+        utc: i64,
+        seq: u64
+    ) -> bool8
+        requires h.length > 0 && h.length <= 120 && (v == |client|::QUIC_V1 || v == |client|::QUIC_V2) && tkt.valid && tkt.early_data_allowed
+        reaches none
+        ensures m.ticket_count >= 1 && m.ticket_count <= 4
+    {
+        fill_ticket_entry(@mutable m.tickets[3], h, p, v, t, tkt, now, utc, seq);
+        m.ticket_count = count_tickets(@m.tickets);
+        true
+    }
+}
+
+// Single-use atomic ticket take: returns the cached ticket ONLY if host, port,
+// QUIC version, trust anchor, ticket lifetime, and UTC window all match, and
+// immediately removes the entry so the ticket is never replayed across handshakes.
+public machine take_matching_ticket(
+    meta: @mutable PoolMeta,
+    host: @[u8],
+    port: u16,
+    quic_version: u32,
+    trust: @|client|::TrustAnchor,
+    now_ms: u64,
+    utc_unix: i64
+) -> TicketLookup
+    reaches none
+    ensures meta.ticket_count <= 4
+    ensures !result.found || (result.ticket.valid && result.ticket.early_data_allowed && meta.ticket_count <= 3)
+{
+    let ttl: u64 = meta.idle_ttl_ms;
+    let m0: bool8 = ticket_matches(@meta.tickets[0], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    let m1: bool8 = ticket_matches(@meta.tickets[1], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    let m2: bool8 = ticket_matches(@meta.tickets[2], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    let m3: bool8 = ticket_matches(@meta.tickets[3], host, port, quic_version, trust, now_ms, utc_unix, ttl);
+    transition {
+        m0 -> take0(meta, now_ms),
+        m1 -> take1(meta, now_ms),
+        m2 -> take2(meta, now_ms),
+        m3 -> take3(meta, now_ms),
+        _ -> TicketLookup { found: false, .. }
+    }
+
+    machine clamp_age(
+        now: u64,
+        saved: u64
+    ) -> u32
+        requires now >= saved
+        reaches none
+    {
+        let diff: u64 = now - saved;
+        transition diff > 0xffffffffu64 {
+            true -> 0xffffffffu32,
+            false -> diff as u32
+        }
+    }
+
+    machine take0(
+        m: @mutable PoolMeta,
+        now: u64
+    ) -> TicketLookup
+        requires m.tickets[0].occupied && m.tickets[0].ticket.valid && m.tickets[0].ticket.early_data_allowed && now >= m.tickets[0].saved_ms
+        reaches none
+        ensures result.found && result.ticket.valid && result.ticket.early_data_allowed && !m.tickets[0].occupied && m.ticket_count <= 3
+    {
+        let age: u32 = clamp_age(now, m.tickets[0].saved_ms);
+        let tkt: |client|::ResumptionTicket = m.tickets[0].ticket;
+        m.tickets[0].occupied = false;
+        m.ticket_count = count_tickets(@m.tickets);
+        TicketLookup { found: true, age_ms: age, ticket: tkt }
+    }
+
+    machine take1(
+        m: @mutable PoolMeta,
+        now: u64
+    ) -> TicketLookup
+        requires m.tickets[1].occupied && m.tickets[1].ticket.valid && m.tickets[1].ticket.early_data_allowed && now >= m.tickets[1].saved_ms
+        reaches none
+        ensures result.found && result.ticket.valid && result.ticket.early_data_allowed && !m.tickets[1].occupied && m.ticket_count <= 3
+    {
+        let age: u32 = clamp_age(now, m.tickets[1].saved_ms);
+        let tkt: |client|::ResumptionTicket = m.tickets[1].ticket;
+        m.tickets[1].occupied = false;
+        m.ticket_count = count_tickets(@m.tickets);
+        TicketLookup { found: true, age_ms: age, ticket: tkt }
+    }
+
+    machine take2(
+        m: @mutable PoolMeta,
+        now: u64
+    ) -> TicketLookup
+        requires m.tickets[2].occupied && m.tickets[2].ticket.valid && m.tickets[2].ticket.early_data_allowed && now >= m.tickets[2].saved_ms
+        reaches none
+        ensures result.found && result.ticket.valid && result.ticket.early_data_allowed && !m.tickets[2].occupied && m.ticket_count <= 3
+    {
+        let age: u32 = clamp_age(now, m.tickets[2].saved_ms);
+        let tkt: |client|::ResumptionTicket = m.tickets[2].ticket;
+        m.tickets[2].occupied = false;
+        m.ticket_count = count_tickets(@m.tickets);
+        TicketLookup { found: true, age_ms: age, ticket: tkt }
+    }
+
+    machine take3(
+        m: @mutable PoolMeta,
+        now: u64
+    ) -> TicketLookup
+        requires m.tickets[3].occupied && m.tickets[3].ticket.valid && m.tickets[3].ticket.early_data_allowed && now >= m.tickets[3].saved_ms
+        reaches none
+        ensures result.found && result.ticket.valid && result.ticket.early_data_allowed && !m.tickets[3].occupied && m.ticket_count <= 3
+    {
+        let age: u32 = clamp_age(now, m.tickets[3].saved_ms);
+        let tkt: |client|::ResumptionTicket = m.tickets[3].ticket;
+        m.tickets[3].occupied = false;
+        m.ticket_count = count_tickets(@m.tickets);
+        TicketLookup { found: true, age_ms: age, ticket: tkt }
+    }
+}
