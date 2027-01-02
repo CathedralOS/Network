@@ -1,0 +1,415 @@
+// 100% static pure-Omega HTTP/3 client (`hosted/native_http3`) verifying
+// live UDP QUIC v1 + TLS 1.3 + RFC 9114 HTTP/3 directly against our
+// 100% static pure-Omega `hosted/native_http3_server` (ZERO C libraries on either side!).
+//
+// Usage:
+//   omega_h3_client_fixture <family:v4|v6> <port> <key_kind:p256|p384> <ca_pub_hex> <wrong_ca_hex> <utc_secs>
+use {network_native_http3}/client.omg as h3;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+
+machine read_arg(
+    index: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |io|::ProcessArguments
+{
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buf);
+    let out: u64 = match r {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= buf.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    out
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let count: u64 = src.length / 2;
+    let ok: bool8 = count > 0 && count * 2 == src.length && count <= dst.length && count <= 128;
+    transition !ok {
+        true -> 0,
+        false -> walk(src, dst, 0, 0)
+    }
+
+    machine walk(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si <= s.length && di <= d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        transition si >= s.length || s.length - si < 2 || di >= d.length {
+            true -> di,
+            false -> step(s, d, si, di)
+        }
+    }
+
+    machine step(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si < s.length && s.length - si >= 2 && di < d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        let hi: u8 = hex_nibble(s[si]);
+        let lo: u8 = hex_nibble(s[si + 1]);
+        match hi < 16u8 && lo < 16u8 {
+            true -> {
+                d[di] = (hi << 4u8) | lo;
+            },
+            false -> {}
+        };
+        transition hi >= 16u8 || lo >= 16u8 {
+            true -> 0,
+            false -> walk(s, d, si + 2, di + 1)
+        }
+    }
+}
+
+machine parse_u64(
+    s: @[u8]
+) -> u64
+    reaches none
+{
+    transition s.length == 0 || s.length > 12 {
+        true -> 0,
+        false -> scan(s, 0, 0)
+    }
+
+    machine scan(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= b.length && b.length <= 12
+        terminates by b.length - i
+    {
+        transition i >= b.length {
+            true -> acc,
+            false -> step(b, i, acc)
+        }
+    }
+
+    machine step(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i < b.length && b.length <= 12
+        terminates by b.length - i
+    {
+        let c: u8 = b[i];
+        transition c < 48u8 || c > 57u8 {
+            true -> 0,
+            false -> scan(b, i + 1, acc *| 10 +| ((c - 48u8) as u64))
+        }
+    }
+}
+
+machine build_url(
+    port_s: @[u8],
+    path: @[u8],
+    out: @mutable [u8; 128]
+) -> u64
+    ensures result <= 128
+    reaches none
+{
+    let pre: @[u8] = "https://h3.native.test:";
+    let fits: bool8 = pre.length <= 128 && port_s.length <= 128 - pre.length && path.length <= 128 - pre.length - port_s.length;
+    transition !fits {
+        true -> 0,
+        false -> copy_all(pre, port_s, path, out)
+    }
+
+    machine copy_all(
+        a: @[u8],
+        b: @[u8],
+        c: @[u8],
+        dst: @mutable [u8; 128]
+    ) -> u64
+        requires a.length <= 128 && b.length <= 128 - a.length && c.length <= 128 - a.length - b.length
+        ensures result <= 128
+    {
+        _ = |slice|::copy_range::<u8>(a, @mutable dst[..], 0, 0, a.length);
+        _ = |slice|::copy_range::<u8>(b, @mutable dst[..], 0, a.length, b.length);
+        _ = |slice|::copy_range::<u8>(c, @mutable dst[..], 0, a.length + b.length, c.length);
+        a.length + b.length + c.length
+    }
+}
+
+machine fill_echo(
+    dst: @mutable [u8],
+    idx: u64
+)
+    requires idx <= dst.length
+    terminates by dst.length - idx
+    reaches none
+{
+    match idx < dst.length {
+        true -> {
+            dst[idx] = ((idx % 251) + 1) as u8;
+        },
+        false -> {}
+    };
+    transition idx >= dst.length {
+        true -> {},
+        false -> fill_echo(dst, idx + 1)
+    }
+}
+
+machine check_pattern(
+    src: @[u8],
+    idx: u64
+) -> bool8
+    requires idx <= src.length
+    terminates by src.length - idx
+    reaches none
+{
+    transition {
+        idx >= src.length -> true,
+        src[idx] != (((idx % 251) + 1) as u8) -> false,
+        _ -> check_pattern(src, idx + 1)
+    }
+}
+
+public machine main()
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |proc|::ProcessExit + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    mutable a_fam: [u8; 16];
+    mutable a_port: [u8; 16];
+    mutable a_kind: [u8; 16];
+    mutable a_ca: [u8; 256];
+    mutable a_bad: [u8; 256];
+    mutable a_utc: [u8; 32];
+    let n1: u64 = read_arg(1, @mutable a_fam[..]);
+    let n2: u64 = read_arg(2, @mutable a_port[..]);
+    let n3: u64 = read_arg(3, @mutable a_kind[..]);
+    let n4: u64 = read_arg(4, @mutable a_ca[..]);
+    let n5: u64 = read_arg(5, @mutable a_bad[..]);
+    let n6: u64 = read_arg(6, @mutable a_utc[..]);
+    let ok: bool8 = n1 > 0 && n2 > 0 && n3 > 0 && n4 > 0 && n5 > 0 && n6 > 0;
+    let code: i32 = match ok {
+        true -> blocks? run_cli(@a_fam[0..n1], @a_port[0..n2], @a_kind[0..n3], @a_ca[0..n4], @a_bad[0..n5], @a_utc[0..n6]),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code);
+}
+
+machine run_cli(
+    s_fam: @[u8],
+    s_port: @[u8],
+    s_kind: @[u8],
+    s_ca: @[u8],
+    s_bad: @[u8],
+    s_utc: @[u8]
+) -> i32
+    reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    let is_v6: bool8 = |slice|::bytes_equal(s_fam, "v6");
+    let is_p384: bool8 = |slice|::bytes_equal(s_kind, "p384");
+    let port_u64: u64 = parse_u64(s_port);
+    let utc_u64: u64 = parse_u64(s_utc);
+    mutable policy: |h3|::SecurityPolicy;
+    policy.utc_unix_seconds = match utc_u64 <= 0x7fffffffffffffffu64 {
+        true -> utc_u64 as i64,
+        false -> 0i64
+    };
+    policy.entropy = |h3|::Entropy {
+        local_cid: [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8],
+        initial_dcid: [0xa1u8, 0xb2u8, 0xc3u8, 0xd4u8, 0xe5u8, 0xf6u8, 0x07u8, 0x18u8],
+        client_random: [
+            0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8, 0x29u8, 0x2au8, 0x2bu8, 0x2cu8, 0x2du8, 0x2eu8, 0x2fu8, 0x30u8, 0x31u8, 0x32u8,
+            0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3au8, 0x3bu8, 0x3cu8, 0x3du8, 0x3eu8, 0x3fu8, 0x40u8
+        ],
+        ephemeral_private: [
+            0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8, 0x4au8, 0x4bu8, 0x4cu8, 0x4du8, 0x4eu8, 0x4fu8, 0x50u8, 0x51u8, 0x52u8,
+            0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8, 0x5au8, 0x5bu8, 0x5cu8, 0x5du8, 0x5eu8, 0x5fu8, 0x60u8
+        ]
+    };
+    let ca_len: u64 = match is_p384 {
+        true -> {
+            policy.trust.key_kind = |h3|::KEY_KIND_P384;
+            decode_hex(s_ca, @mutable policy.trust.p384_key[..])
+        },
+        false -> {
+            policy.trust.key_kind = |h3|::KEY_KIND_P256;
+            decode_hex(s_ca, @mutable policy.trust.p256_key[..])
+        }
+    };
+    let exp_ca: u64 = match is_p384 {
+        true -> 97,
+        false -> 65
+    };
+    mutable bad_policy: |h3|::SecurityPolicy = policy;
+    bad_policy.entropy.local_cid[0] = 0x99u8;
+    let bad_len: u64 = match is_p384 {
+        true -> decode_hex(s_bad, @mutable bad_policy.trust.p384_key[..]),
+        false -> decode_hex(s_bad, @mutable bad_policy.trust.p256_key[..])
+    };
+    let ok_in: bool8 = port_u64 >= 1 && port_u64 <= 65535 && ca_len == exp_ca && bad_len == exp_ca && policy.utc_unix_seconds > 0;
+    transition !ok_in {
+        true -> 3,
+        false -> blocks? execute_suite(is_v6, port_u64 as u16, s_port, @policy, @bad_policy)
+    }
+
+    machine execute_suite(
+        v6: bool8,
+        port: u16,
+        port_s: @[u8],
+        pol: @|h3|::SecurityPolicy,
+        bad_pol: @|h3|::SecurityPolicy
+    ) -> i32
+        reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+        blocks?
+        terminates?
+    {
+        let srv_peer: |net|::EndpointAddress = match v6 {
+            true -> |net|::ipv6_loopback(port),
+            false -> |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port)
+        };
+        mutable u_health: [u8; 128];
+        let u_health_n: u64 = build_url(port_s, "/health", @mutable u_health);
+        mutable u_echo: [u8; 128];
+        let u_echo_n: u64 = build_url(port_s, "/echo", @mutable u_echo);
+        mutable u_big: [u8; 128];
+        let u_big_n: u64 = build_url(port_s, "/big", @mutable u_big);
+        mutable u_nf: [u8; 128];
+        let u_nf_n: u64 = build_url(port_s, "/notfound", @mutable u_nf);
+
+        // 1. Refusal check FIRST: untrusted CA pin MUST fail closed with TLS_FAILED!
+        mutable st: |h3|::SessionState;
+        mutable bad_body: [u8; 256];
+        let w_bad: |h3|::Window = |h3|::window(|h3|::Options { total_ms: 4000u32, quic_version: |h3|::QUIC_V1, request_key_update: false });
+        let r_bad: |h3|::Response = blocks? |h3|::request(
+            @mutable st,
+            @u_health[0..u_health_n],
+            srv_peer,
+            "h3.native.test",
+            port,
+            "GET",
+            "",
+            "",
+            bad_pol,
+            w_bad,
+            @mutable bad_body[..]
+        );
+        let bad_refused: bool8 = r_bad.outcome == |h3|::TLS_FAILED;
+
+        // 2. Open ONE persistent pure-Omega HTTP/3 connection and issue 4 sequential requests!
+        let win: |h3|::Window = |h3|::window(|h3|::Options { total_ms: 5000u32, quic_version: |h3|::QUIC_V1, request_key_update: false });
+        let opened: |h3|::Opened = blocks? |h3|::open(@mutable st, @u_health[0..u_health_n], srv_peer, "h3.native.test", port, pol, win);
+        let open_ok: bool8 = opened.outcome == |h3|::OK;
+        transition move opened.handle {
+            |h3|::DatagramHandle::Closed -> 10,
+            |h3|::DatagramHandle::Open { socket, peer } ->
+                blocks? run_requests(
+                    bad_refused,
+                    open_ok,
+                    |h3|::DatagramHandle::Open { socket: socket, peer: peer },
+                    @mutable st,
+                    @u_health[0..u_health_n],
+                    @u_echo[0..u_echo_n],
+                    @u_big[0..u_big_n],
+                    @u_nf[0..u_nf_n]
+                )
+        }
+    }
+
+    machine run_requests(
+        bad_refused: bool8,
+        open_ok: bool8,
+        handle: |h3|::DatagramHandle,
+        st: @mutable |h3|::SessionState,
+        u_health: @[u8],
+        u_echo: @[u8],
+        u_big: @[u8],
+        u_nf: @[u8]
+    ) -> i32
+        reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+        blocks?
+        terminates?
+    {
+        mutable body: [u8; 8192];
+        mutable echo_in: [u8; 2048];
+        fill_echo(@mutable echo_in[..], 0);
+        let opt: |h3|::Options = |h3|::Options {
+            total_ms: 5000u32,
+            quic_version: |h3|::QUIC_V1,
+            request_key_update: false
+        };
+        let w1: |h3|::Window = |h3|::window(opt);
+        let r1: |h3|::Response = blocks? |h3|::send(st, @handle, "GET", u_health, "", "", @mutable body[..], w1);
+        let ok1: bool8 = open_ok && r1.outcome == |h3|::OK && r1.status == 200u16 && r1.length == 12 && |slice|::bytes_equal(@body[0..12], "ok-h3-native");
+
+        let w2: |h3|::Window = |h3|::window(opt);
+        let r2: |h3|::Response = blocks? |h3|::send(st, @handle, "POST", u_echo, "", @echo_in[..], @mutable body[..], w2);
+        let ok2: bool8 = ok1 && r2.outcome == |h3|::OK && r2.status == 200u16 && r2.length == 2048 && check_pattern(@body[0..2048], 0);
+
+        let w3: |h3|::Window = |h3|::window(opt);
+        let r3: |h3|::Response = blocks? |h3|::send(st, @handle, "GET", u_big, "", "", @mutable body[..], w3);
+        let ok3: bool8 = ok2 && r3.outcome == |h3|::OK && r3.status == 200u16 && r3.length == 6144 && check_pattern(@body[0..6144], 0);
+
+        let w4: |h3|::Window = |h3|::window(opt);
+        let r4: |h3|::Response = blocks? |h3|::send(st, @handle, "GET", u_nf, "", "", @mutable body[..], w4);
+        let ok4: bool8 = ok3 && r4.outcome == |h3|::OK && r4.status == 404u16 && r4.length == 9 && |slice|::bytes_equal(@body[0..9], "not-found");
+
+        blocks? |h3|::close(st, move handle);
+
+        let ok5: bool8 = ok4 && bad_refused;
+        match ok5 {
+            true -> {
+                _ = blocks? |console|::Console::write_stdout_bytes("OMEGA_H3_CLIENT_OK\n");
+            },
+            false -> {
+                _ = blocks? |console|::Console::write_stdout_bytes("OMEGA_H3_CLIENT_FAIL\n");
+            }
+        };
+        transition {
+            !bad_refused -> 15,
+            !ok1 -> 11,
+            !ok2 -> 12,
+            !ok3 -> 13,
+            !ok4 -> 14,
+            _ -> 0
+        }
+    }
+}

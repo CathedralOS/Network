@@ -45,6 +45,15 @@ Choose the narrowest entry that fits the application.
   and `{system}` `NetworkServe`, verified as a 100% static ELF against `curl`,
   `openssl s_client`, Python `wsproto`, and pure-Omega `native_https`/`native_wss`
   clients in [tests/native_server](../tests/native_server/)).
+- **Pure-Omega static HTTP/3 over QUIC v1 server (zero `libquiche`, zero OpenSSL, zero `libc`):**
+  Use [native HTTP/3 server](native_http3_server/) (RFC 9000/9001 QUIC v1 +
+  RFC 9114 HTTP/3 + RFC 9204 QPACK + gRPC trailing `HEADERS` directly over
+  [clients/quic_native](../clients/quic_native/), [protocols/http3](../protocols/http3/),
+  and `{system}` UDP datagrams with zero `ForeignCodeExecution` and zero
+  `FilesystemContentRead`, verified as a 100% static ELF against live external
+  `aioquic` and our 100% static pure-Omega [native HTTP/3](native_http3/) client
+  across ECDSA P-256 IPv4/IPv6 and ECDSA P-384 in
+  [tests/native_http3_server](../tests/native_http3_server/)).
 - **Pure-Omega static encrypted DNS — DoT, DoH & DoQ (zero OpenSSL, zero `libsoup`, zero `libquiche`, zero `libc`):**
   Use [native DNS](native_dns/) (RFC 7858 DoT over
   [tls13_channel.omg](native_https/tls13_channel.omg), RFC 8484 DoH `POST` and
@@ -66,6 +75,7 @@ Choose the narrowest entry that fits the application.
 | --- | --- |
 | Full-method streaming HTTPS with zero OpenSSL and zero `libsoup` | [Native HTTPS](native_https/) over [clients/tls13](../clients/tls13/) and [racing](racing/) |
 | Pure-Omega HTTP/3 with zero `libquiche` and zero OpenSSL | [Native HTTP/3](native_http3/) over [clients/quic_native](../clients/quic_native/) and [protocols/http3](../protocols/http3/) |
+| Pure-Omega HTTP/3 over QUIC v1 server with zero `libquiche` and zero OpenSSL | [Native HTTP/3 server](native_http3_server/) over [clients/quic_native](../clients/quic_native/) and [protocols/http3](../protocols/http3/) |
 | Pure-Omega MQTT 3.1.1 & 5.0 over TLS 1.3 with zero OpenSSL | [Native MQTT](native_mqtt/) over [tls13_channel](native_https/tls13_channel.omg) and [clients/mqtt](../clients/mqtt/) |
 | Pure-Omega WebSocket over TLS 1.3 with zero `libsoup` and zero OpenSSL | [Native WSS](native_wss/) over [tls13_channel](native_https/tls13_channel.omg), [clients/websocket](../clients/websocket/), and [protocols/websocket](../protocols/websocket/) |
 | Pure-Omega EventSource (HTTP/1.1 & HTTP/2 SSE) over TLS 1.3 with zero `libsoup` and zero OpenSSL | [Native EventSource](native_eventsource/) over [tls13_channel](native_https/tls13_channel.omg), [clients/eventsource](../clients/eventsource/), and [protocols/sse](../protocols/sse/) |

@@ -1,0 +1,363 @@
+// 100% static pure-Omega HTTP/3 over QUIC v1 server fixture for live aioquic
+// and pure-Omega hosted/native_http3 client-server verification.
+//
+// Usage:
+//   native_http3_server_fixture <family:v4|v6> <port> <key_kind:ed25519|p256|p384> <cert_der_hex> <priv_hex> <max_conns>
+use {network_native_http3_server}/server.omg as srv;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+
+data AppState [copy] {
+    handled: u64;
+}
+
+machine read_arg(
+    index: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |io|::ProcessArguments
+{
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buf);
+    let out: u64 = match r {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= buf.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    out
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let count: u64 = src.length / 2;
+    let ok: bool8 = count > 0 && count * 2 == src.length && count <= dst.length && count <= 2048;
+    transition !ok {
+        true -> 0,
+        false -> walk(src, dst, 0, 0)
+    }
+
+    machine walk(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si <= s.length && di <= d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        transition si >= s.length || s.length - si < 2 || di >= d.length {
+            true -> di,
+            false -> step(s, d, si, di)
+        }
+    }
+
+    machine step(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si < s.length && s.length - si >= 2 && di < d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        let hi: u8 = hex_nibble(s[si]);
+        let lo: u8 = hex_nibble(s[si + 1]);
+        match hi < 16u8 && lo < 16u8 {
+            true -> {
+                d[di] = (hi << 4u8) | lo;
+            },
+            false -> {}
+        };
+        transition hi >= 16u8 || lo >= 16u8 {
+            true -> 0,
+            false -> walk(s, d, si + 2, di + 1)
+        }
+    }
+}
+
+machine parse_u64(
+    s: @[u8]
+) -> u64
+    reaches none
+{
+    transition s.length == 0 || s.length > 10 {
+        true -> 0,
+        false -> scan(s, 0, 0)
+    }
+
+    machine scan(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= b.length && b.length <= 10
+        terminates by b.length - i
+    {
+        transition i >= b.length {
+            true -> acc,
+            false -> step(b, i, acc)
+        }
+    }
+
+    machine step(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i < b.length && b.length <= 10
+        terminates by b.length - i
+    {
+        let c: u8 = b[i];
+        transition c < 48u8 || c > 57u8 {
+            true -> 0,
+            false -> scan(b, i + 1, acc *| 10 +| ((c - 48u8) as u64))
+        }
+    }
+}
+
+machine fill_big_body(
+    dst: @mutable [u8],
+    count: u64,
+    idx: u64
+)
+    requires count <= dst.length && idx <= count
+    terminates by count - idx
+    reaches none
+{
+    match idx < count {
+        true -> {
+            dst[idx] = ((idx % 251) + 1) as u8;
+        },
+        false -> {}
+    };
+    transition idx >= count {
+        true -> {},
+        false -> fill_big_body(dst, count, idx + 1)
+    }
+}
+
+machine set_ct(
+    resp: @mutable |srv|::H3Response,
+    ct: @[u8]
+)
+    reaches none
+{
+    match ct.length <= 128 {
+        true -> {
+            _ = |slice|::copy_range::<u8>(ct, @mutable resp.content_type[..], 0, 0, ct.length);
+            resp.content_type_len = ct.length;
+        },
+        false -> {}
+    };
+}
+
+machine set_body(
+    resp: @mutable |srv|::H3Response,
+    b: @[u8]
+)
+    reaches none
+{
+    match b.length <= |srv|::MAX_RESP_BODY {
+        true -> {
+            _ = |slice|::copy_range::<u8>(b, @mutable resp.body[..], 0, 0, b.length);
+            resp.body_len = b.length;
+        },
+        false -> {}
+    };
+}
+
+machine handle_h3(
+    st: @mutable AppState,
+    req: @|srv|::H3Request,
+    resp: @mutable |srv|::H3Response
+)
+    reaches none
+{
+    st.handled = st.handled +| 1;
+    let plen: u64 = match req.path_len <= 512 {
+        true -> req.path_len,
+        false -> 512
+    };
+    let mlen: u64 = match req.method_len <= 16 {
+        true -> req.method_len,
+        false -> 16
+    };
+    let blen: u64 = match req.body_len <= |srv|::MAX_REQ_BODY {
+        true -> req.body_len,
+        false -> |srv|::MAX_REQ_BODY
+    };
+    let path: @[u8] = @req.path[0..plen];
+    let meth: @[u8] = @req.method[0..mlen];
+    match {
+        |slice|::bytes_equal(meth, "GET") && |slice|::bytes_equal(path, "/health") -> {
+            resp.status = 200u16;
+            set_ct(resp, "text/plain");
+            _ = |slice|::copy_range::<u8>("x-server", @mutable resp.extra_name[..], 0, 0, 8);
+            resp.extra_name_len = 8;
+            _ = |slice|::copy_range::<u8>("omega-h3-native", @mutable resp.extra_value[..], 0, 0, 15);
+            resp.extra_value_len = 15;
+            set_body(resp, "ok-h3-native");
+        },
+        |slice|::bytes_equal(meth, "POST") && |slice|::bytes_equal(path, "/echo") -> {
+            resp.status = 200u16;
+            set_ct(resp, "application/octet-stream");
+            set_body(resp, @req.body[0..blen]);
+        },
+        |slice|::bytes_equal(meth, "GET") && |slice|::bytes_equal(path, "/big") -> {
+            resp.status = 200u16;
+            set_ct(resp, "application/octet-stream");
+            fill_big_body(@mutable resp.body[..], 6144, 0);
+            resp.body_len = 6144;
+        },
+        |slice|::bytes_equal(meth, "POST") && |slice|::bytes_equal(path, "/grpc.Test/Ping") -> {
+            resp.status = 200u16;
+            set_ct(resp, "application/grpc");
+            // 5-byte gRPC length-prefixed frame header + 2-byte payload "OK"
+            resp.body[0] = 0u8;
+            resp.body[1] = 0u8;
+            resp.body[2] = 0u8;
+            resp.body[3] = 0u8;
+            resp.body[4] = 2u8;
+            resp.body[5] = 0x4fu8;
+            resp.body[6] = 0x4bu8;
+            resp.body_len = 7;
+            resp.has_grpc_status = true;
+            resp.grpc_status = 0u8;
+        },
+        _ -> {
+            resp.status = 404u16;
+            set_ct(resp, "text/plain");
+            set_body(resp, "not-found");
+        }
+    };
+}
+
+public machine main()
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |proc|::ProcessExit + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    mutable a_fam: [u8; 16];
+    mutable a_port: [u8; 16];
+    mutable a_kind: [u8; 16];
+    mutable a_cert: [u8; 4096];
+    mutable a_priv: [u8; 128];
+    mutable a_max: [u8; 16];
+    let n1: u64 = read_arg(1, @mutable a_fam[..]);
+    let n2: u64 = read_arg(2, @mutable a_port[..]);
+    let n3: u64 = read_arg(3, @mutable a_kind[..]);
+    let n4: u64 = read_arg(4, @mutable a_cert[..]);
+    let n5: u64 = read_arg(5, @mutable a_priv[..]);
+    let n6: u64 = read_arg(6, @mutable a_max[..]);
+    let ok: bool8 = n1 > 0 && n2 > 0 && n3 > 0 && n4 > 0 && n5 > 0 && n6 > 0;
+    let code: i32 = match ok {
+        true -> blocks? run_srv(@a_fam[0..n1], @a_port[0..n2], @a_kind[0..n3], @a_cert[0..n4], @a_priv[0..n5], @a_max[0..n6]),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code);
+}
+
+machine run_srv(
+    s_fam: @[u8],
+    s_port: @[u8],
+    s_kind: @[u8],
+    s_cert: @[u8],
+    s_priv: @[u8],
+    s_max: @[u8]
+) -> i32
+    reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    let is_v6: bool8 = |slice|::bytes_equal(s_fam, "v6");
+    let is_v4: bool8 = |slice|::bytes_equal(s_fam, "v4");
+    let port_u64: u64 = parse_u64(s_port);
+    let max_conns: u64 = parse_u64(s_max);
+    let key_kind: u8 = match {
+        |slice|::bytes_equal(s_kind, "p256") -> |srv|::KEY_KIND_P256,
+        |slice|::bytes_equal(s_kind, "p384") -> |srv|::KEY_KIND_P384,
+        |slice|::bytes_equal(s_kind, "ed25519") -> |srv|::KEY_KIND_ED25519,
+        _ -> 255u8
+    };
+    mutable cfg: |srv|::ServerConfig;
+    cfg.key_kind = key_kind;
+    cfg.leaf_cert_len = decode_hex(s_cert, @mutable cfg.leaf_cert_der[..]);
+    let priv_len: u64 = decode_hex(s_priv, @mutable cfg.leaf_priv[..]);
+    let expect_priv: u64 = match key_kind == |srv|::KEY_KIND_P384 {
+        true -> 48,
+        false -> 32
+    };
+    // Deterministic non-zero fixture seed entropy (callers supply CSPRNG seed in production).
+    cfg.seed_entropy = [
+        0x31u8, 0x41u8, 0x59u8, 0x26u8, 0x53u8, 0x58u8, 0x97u8, 0x93u8, 0x23u8, 0x84u8, 0x62u8, 0x64u8, 0x33u8, 0x83u8, 0x27u8, 0x95u8, 0x02u8, 0x88u8, 0x41u8,
+        0x97u8, 0x16u8, 0x93u8, 0x99u8, 0x37u8, 0x51u8, 0x05u8, 0x82u8, 0x09u8, 0x74u8, 0x94u8, 0x45u8, 0x92u8
+    ];
+    cfg.max_connections = max_conns;
+    cfg.idle_timeout_ms = 2500;
+    cfg.overall_timeout_ms = 20000;
+    let valid: bool8 = (is_v4 || is_v6) && port_u64 >= 1 && port_u64 <= 65535 && key_kind != 255u8 && cfg.leaf_cert_len > 0 && priv_len == expect_priv;
+    transition !valid {
+        true -> 3,
+        false -> blocks? launch(is_v6, port_u64 as u16, @cfg)
+    }
+
+    machine launch(
+        v6: bool8,
+        port: u16,
+        c: @|srv|::ServerConfig
+    ) -> i32
+        reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+        blocks?
+        terminates?
+    {
+        let bind_addr: |net|::EndpointAddress = match v6 {
+            true -> |net|::ipv6_loopback(port),
+            false -> |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port)
+        };
+        _ = blocks? |console|::Console::write_stdout_bytes("READY\n");
+        mutable app_st: AppState;
+        let stats: |srv|::ServeStats = blocks? |srv|::serve_loop::<AppState>(bind_addr, c, @mutable app_st, handle_h3);
+        let ok: bool8 = stats.ok && stats.connections_served >= c.max_connections && stats.requests_served > 0;
+        match ok {
+            true -> {
+                _ = blocks? |console|::Console::write_stdout_bytes("SERVED_OK\n");
+            },
+            false -> {
+                _ = blocks? |console|::Console::write_stdout_bytes("SERVED_ERR\n");
+            }
+        };
+        transition ok {
+            true -> 0,
+            false -> 4
+        }
+    }
+}

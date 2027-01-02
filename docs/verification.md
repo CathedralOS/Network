@@ -195,6 +195,14 @@ Use trusted dependencies and keep the test peers isolated.
   Python `wsproto`, and pure-Omega `native_https`/`native_wss` clients with 3
   adversarial refusals and 18/18 listener+accepted sockets cleanly closed under
   `ulimit -s 3072`).
+- Run `make -f tests/native_http3_server/Makefile check` for 100% static pure-Omega
+  [native HTTP/3 over QUIC v1 server](../hosted/native_http3_server/) (zero `libquiche`,
+  zero OpenSSL, zero `libc`, `ldd` == `not a dynamic executable` on both server and
+  client fixtures, serving persistent multi-stream HTTP/3, 2 KiB POST, 6 KiB streaming,
+  and gRPC `grpc-status: 0` trailers across ECDSA P-256 IPv4/IPv6 and ECDSA P-384,
+  verified live under `ulimit -s 3072` against both external `aioquic` with adversarial
+  short Initial & garbage 1-RTT refusals and pure-Omega `hosted/native_http3` with
+  untrusted CA `TLS_FAILED` refusal).
 - [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
   independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
   [OpenSSL TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes, or
