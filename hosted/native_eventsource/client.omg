@@ -1,0 +1,1023 @@
+// 100% pure-Omega hosted EventSource (WHATWG Server-Sent Events) over HTTP/1.1 & HTTP/2 + TLS 1.3.
+// One connection attempt per `step` call; caller owns retry scheduling via `schedule.due`.
+// ZERO ForeignCodeExecution, ZERO libsoup-3.0, ZERO GLib, ZERO OpenSSL, ZERO libc,
+// ZERO ambient filesystem, clock, proxy, or entropy reads.
+use {network_eventsource}/schedule.omg as control;
+use {network_sse}/stream.omg as sse;
+use {network_http}/metadata.omg;
+use {network_http}/syntax.omg;
+use {network_http_client}/server.omg as http_wire;
+use {network_http_client}/streaming.omg as http_stream;
+use {network_http2_client}/session.omg as h2_session;
+use {network_url}/target.omg as url;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_native_https}/tls13_channel.omg as channel;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+use {omega}/language/core/collections/slice.omg;
+
+public const KEY_KIND_ED25519: u8 = 1;
+public const KEY_KIND_P256: u8 = 2;
+public const KEY_KIND_RSA: u8 = 3;
+public const KEY_KIND_P384: u8 = 4;
+
+public const PROTO_HTTP11: u8 = 1;
+public const PROTO_HTTP2: u8 = 2;
+
+public const WAITING: u8 = |control|::WAITING;
+public const CONNECTING: u8 = |control|::CONNECTING;
+public const OPEN: u8 = |control|::OPEN;
+public const CLOSED: u8 = |control|::CLOSED;
+public const CANCELLED: u8 = |control|::CANCELLED;
+public const FAILED: u8 = |control|::FAILED;
+
+public const REASON_NONE: u8 = 0;
+public const REASON_CLOCK: u8 = |control|::CLOCK;
+public const REASON_TIMEOUT: u8 = |control|::TIMEOUT;
+public const REASON_EXHAUSTED: u8 = |control|::EXHAUSTED;
+public const REASON_RESPONSE: u8 = |control|::RESPONSE;
+public const REASON_LIMIT: u8 = |control|::LIMIT;
+public const REASON_REFUSED: u8 = |control|::REFUSED;
+public const REASON_TRANSPORT: u8 = |control|::TRANSPORT;
+public const REASON_IDENTIFIER: u8 = |control|::IDENTIFIER;
+
+const RX_CAP: u64 = 32768;
+const MAX_H2_STREAM_BYTES: u64 = 4194304;
+const H2_BUF_CAP: u64 = 16384;
+
+data H2Kind = |h2_session|::Kind;
+
+public trait Listener<State> {
+    machine on_event(
+        state: @mutable State,
+        event: @|sse|::Event
+    ) -> bool8
+        reaches none;
+}
+
+data H1Wire {
+    rx: [u8; 32768];
+    rx_start: u64;
+    rx_end: u64;
+    head_done: bool8;
+    body_mode: u8;
+    content_length: u64;
+    body_read: u64;
+    status_code: u32;
+    stream_ended: bool8;
+}
+
+data H2Wire {
+    client: |h2_session|::Session;
+    bytes: [u8; 16384];
+    offset: u64;
+    size: u64;
+    status_code: u32;
+    stream_ended: bool8;
+}
+
+public data Subscription {
+    schedule: |control|::Session;
+    target: |url|::Target;
+    endpoint: |race|::Candidate;
+    protocol: u8;
+    delivered: u64;
+    opened: bool8;
+    h1: H1Wire;
+    h2: H2Wire;
+}
+
+public data Result [copy] {
+    # 1 phase: u8;
+    # 2 reason: u8;
+    # 3 attempted: bool8;
+    # 4 status: u32;
+    # 5 tls_error: u8;
+    # 6 cipher_suite: u16;
+    # 7 negotiated_group: u16;
+    # 8 delivered: u64;
+    # 9 due: u64;
+}
+
+public machine now(
+) -> u64
+    reaches |clock|::TimeHost
+{
+    |channel|::now()
+}
+
+// Authorize and initialize a pinned EventSource subscription over HTTP/1.1 or HTTP/2 + TLS 1.3.
+// Requires exact canonical origin grant (`https://<authority>`), DOMAIN host, and matching candidate port.
+public machine open(
+    sub: @mutable Subscription,
+    grant: @[u8],
+    address: @[u8],
+    endpoint: |race|::Candidate,
+    protocol: u8,
+    policy: |control|::Policy,
+    timeout_ms: u32
+) -> bool8
+    reaches |clock|::TimeHost
+{
+    let target: |url|::Target = |url|::prepare(address);
+    let orig_len: u64 = target.origin_length;
+    let cur: u64 = now();
+    let deadline: u64 = cur +| (timeout_ms as u64);
+    let valid: bool8 = !sub.opened && (protocol == PROTO_HTTP11 || protocol == PROTO_HTTP2) && timeout_ms > 0 && timeout_ms <= 300000 && cur < deadline
+        && target.status == |url|::OK && target.tls && target.host_kind == |url|::DOMAIN && endpoint.port == target.port && endpoint.scope == 0
+        && |race|::valid(@endpoint) && orig_len > 0 && orig_len <= 267 && grant.length == orig_len && |slice|::bytes_equal(grant, @target.origin[..orig_len]);
+    let started: bool8 = valid && |control|::start(@mutable sub.schedule, policy, cur, deadline);
+    match started {
+        true -> {
+            sub.target = target;
+            sub.endpoint = endpoint;
+            sub.protocol = protocol;
+            sub.delivered = 0;
+            sub.opened = true;
+        },
+        false -> {}
+    };
+    started
+}
+
+public machine cancel(
+    sub: @mutable Subscription
+)
+    reaches none
+{
+    |control|::cancel(@mutable sub.schedule);
+}
+
+// Drive at most one EventSource connection attempt. Returns immediately with `attempted == false`
+// when not opened, already terminal, or `now() < sub.schedule.due`.
+public machine step<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy
+) -> Result
+    blocks?
+    terminates?
+{
+    let cur: u64 = now();
+    let anchor_ok: bool8 = policy.anchor.kind == KEY_KIND_ED25519 || policy.anchor.kind == KEY_KIND_P256 || policy.anchor.kind == KEY_KIND_RSA
+        || policy.anchor.kind == KEY_KIND_P384;
+    let claimed: bool8 = sub.opened && anchor_ok && |control|::claim(@mutable sub.schedule, cur);
+    transition !claimed {
+        true -> build_result(sub, false, 0u32, 0u8, 0u16, 0u16),
+        false -> blocks? run_attempt::<State,
+        App>(sub, state, policy, cur)
+    }
+}
+
+machine build_result(
+    sub: @Subscription,
+    attempted: bool8,
+    status: u32,
+    tls_error: u8,
+    cipher_suite: u16,
+    negotiated_group: u16
+) -> Result
+    reaches none
+{
+    Result {
+        phase: sub.schedule.phase,
+        reason: sub.schedule.reason,
+        attempted: attempted,
+        status: status,
+        tls_error: tls_error,
+        cipher_suite: cipher_suite,
+        negotiated_group: negotiated_group,
+        delivered: sub.delivered,
+        due: sub.schedule.due
+    }
+}
+
+machine fail_refused(
+    sub: @mutable Subscription
+) -> Result
+    reaches none
+{
+    |control|::fail(@mutable sub.schedule, |control|::REFUSED);
+    build_result(sub, true, 0u32, 0u8, 0u16, 0u16)
+}
+
+machine retry_dial_failed(
+    sub: @mutable Subscription
+) -> Result
+    reaches |clock|::TimeHost
+{
+    let cur: u64 = now();
+    _ = |control|::retry(@mutable sub.schedule, cur);
+    build_result(sub, true, 0u32, 0u8, 0u16, 0u16)
+}
+
+machine run_attempt<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy,
+    start_ms: u64
+) -> Result
+    blocks?
+    terminates?
+{
+    let entries: [|race|::Candidate; 1] = [sub.endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], sub.endpoint.family, 50, start_ms, sub.schedule.deadline);
+    transition route.status != |race|::RUNNING {
+        true -> fail_refused(sub),
+        false -> blocks? dial_loop::<State,
+        App>(@mutable route, |dial|::Live::Idle { }, sub, state, policy)
+    }
+}
+
+machine dial_loop<State, const App: Listener<State>>(
+    route: @mutable |race|::Race,
+    pending: |dial|::Live,
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy
+) -> Result
+    blocks?
+    terminates?
+{
+    let pr: |dial|::Progress = blocks? |dial|::step(route, pending, 250);
+    transition pr {
+        |dial|::Progress::Failed -> retry_dial_failed(sub),
+        |dial|::Progress::More { sockets } -> blocks? dial_loop::<State,
+        App>(route, sockets, sub, state, policy), |dial|::Progress::Open { flow } -> blocks? run_connected::<State,
+        App>(flow, sub, state, policy)
+    }
+}
+
+machine run_connected<State, const App: Listener<State>>(
+    flow: |net|::ConnectedFlow,
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy
+) -> Result
+    blocks?
+    terminates?
+{
+    let host_len: u64 = sub.target.host_length;
+    mutable host_buf: [u8; 253];
+    let host_ok: bool8 = host_len > 0 && host_len <= 253 && |slice|::copy_bytes_range(@sub.target.host [..], @mutable host_buf[..], 0, 0, host_len);
+    let is_h2: bool8 = sub.protocol == PROTO_HTTP2;
+    let res: Result = match {
+        !host_ok -> fail_refused(sub),
+        is_h2 -> blocks? drive_h2::<State,
+        App>(@flow, @host_buf[..host_len], sub, state, policy), _ -> blocks? drive_h1::<State,
+        App>(@flow, @host_buf[..host_len], sub, state, policy)
+    };
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    res
+}
+
+// --- Shared SSE Chunk Feeder ---
+machine feed_sse_chunk<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    chunk: @[u8],
+    offset: u64
+) -> u8
+    requires offset <= chunk.length
+    terminates by chunk.length - offset
+    reaches none
+{
+    transition offset >= chunk.length {
+        true -> |channel|::MORE,
+        false -> step_one::<State,
+        App>(sub, state, chunk, offset)
+    }
+
+    machine step_one<State, const App: Listener<State>>(
+        sub: @mutable Subscription,
+        state: @mutable State,
+        chunk: @[u8],
+        offset: u64
+    ) -> u8
+        requires offset < chunk.length
+        terminates by chunk.length - offset
+        reaches none
+    {
+        let r: |sse|::Result = |control|::receive(@mutable sub.schedule, @chunk[offset..]);
+        let stop_status: u8 = match {
+            r.status == |sse|::LIMIT -> |channel|::LIMIT,
+            r.status == |sse|::END -> |channel|::OK,
+            r.status == |sse|::EVENT -> {
+                sub.delivered = sub.delivered +| 1;
+                let keep: bool8 = App::on_event(state, @sub.schedule.stream.event);
+                match keep {
+                    true -> |channel|::MORE,
+                    false -> {
+                        |control|::cancel(@mutable sub.schedule);
+                        |channel|::CANCELLED
+                    }
+                }
+            },
+            r.status == |sse|::MORE -> |channel|::MORE,
+            _ -> |channel|::INVALID
+        };
+        let can_step: bool8 = stop_status == |channel|::MORE && r.consumed > 0 && r.consumed <= chunk.length - offset;
+        transition {
+            stop_status != |channel|::MORE -> stop_status,
+            can_step -> feed_sse_chunk::<State,
+            App>(sub, state, chunk, offset + r.consumed), _ -> |channel|::MORE
+        }
+    }
+}
+
+// --- Extra Header Builder (Accept, Cache-Control, optional Last-Event-ID) ---
+machine build_sse_headers(
+    last_id: @|sse|::Identifier,
+    out: @mutable [u8; 1280],
+    lowercase: bool8
+) -> u64
+    ensures result <= 1280
+    reaches none
+{
+    let base: @[u8] = match lowercase {
+        true -> "accept: text/event-stream\r\ncache-control: no-cache\r\n",
+        false -> "Accept: text/event-stream\r\nCache-Control: no-cache\r\n"
+    };
+    let ok0: bool8 = base.length <= 1280 && |slice|::copy_bytes_range(base, @mutable out[..], 0, 0, base.length);
+    let pos0: u64 = match ok0 {
+        true -> base.length,
+        false -> 0
+    };
+    let id_len: u64 = last_id.length;
+    let id_prefix: @[u8] = match lowercase {
+        true -> "last-event-id: ",
+        false -> "Last-Event-ID: "
+    };
+    let need_id: bool8 = ok0 && id_len > 0 && id_len <= 1024;
+    let id_fits: bool8 = need_id && pos0 <= 1280 && id_prefix.length <= 1280 - pos0 && id_len <= 1280 - pos0 - id_prefix.length && 2 <= 1280 - pos0 - id_prefix.length - id_len;
+    let id_ok: bool8 = id_fits && |slice|::copy_bytes_range(id_prefix, @mutable out[..], 0, pos0, id_prefix.length) && |slice|::copy_bytes_range(
+        @last_id.bytes[..],
+        @mutable out[..],
+        0,
+        pos0 + id_prefix.length,
+        id_len
+    ) && |slice|::copy_bytes_range("\r\n", @mutable out[..], 0, pos0 + id_prefix.length + id_len, 2);
+    transition {
+        !ok0 -> 0,
+        !need_id -> pos0,
+        id_ok -> pos0 + id_prefix.length + id_len + 2,
+        _ -> 0
+    }
+}
+
+// --- HTTP/1.1 Streaming SSE Driver ---
+machine compact_rx(
+    arr: @mutable [u8; 32768],
+    start: u64,
+    retained: u64,
+    idx: u64
+)
+    terminates by retained -| idx
+    reaches none
+{
+    let source: u64 = start +| idx;
+    let copy: bool8 = start > 0 && idx < retained && source < RX_CAP && idx < RX_CAP;
+    match copy && source < RX_CAP && idx < RX_CAP {
+        true -> {
+            arr[idx] = arr[source];
+        },
+        false -> {}
+    };
+    transition {
+        copy && idx < retained -> compact_rx(arr, start, retained, idx + 1),
+        _ -> {}
+    }
+}
+
+machine count_h1_content_type(
+    bytes: @[u8],
+    head: @|http_stream|::ResponseHead,
+    idx: u64,
+    found: u64
+) -> u64
+    requires idx <= 32 && head.header_count <= 32
+    terminates by 32u64 - idx
+    reaches none
+{
+    let in_bounds: bool8 = idx < head.header_count && idx < 32;
+    let is_ct: bool8 = match in_bounds {
+        true -> {
+            let h: |http_wire|::HeaderSpan = head.headers[idx];
+            let noff: u64 = h.name.offset;
+            let nend: u64 = noff +| h.name.length;
+            noff < nend && nend <= bytes.length && |syntax|::same(bytes, noff, nend, "content-type", true)
+        },
+        false -> false
+    };
+    let next_found: u64 = match is_ct {
+        true -> found +| 1,
+        false -> found
+    };
+    transition {
+        idx >= head.header_count || idx >= 32 -> found,
+        _ -> count_h1_content_type(bytes, head, idx + 1, next_found)
+    }
+}
+
+machine reset_h1(
+    wire: @mutable H1Wire
+)
+    reaches none
+{
+    wire.rx_start = 0;
+    wire.rx_end = 0;
+    wire.head_done = false;
+    wire.body_mode = 0;
+    wire.content_length = 0;
+    wire.body_read = 0;
+    wire.status_code = 0;
+    wire.stream_ended = false;
+}
+
+machine drive_h1<State, const App: Listener<State>>(
+    flow: @|net|::ConnectedFlow,
+    host: @[u8],
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy
+) -> Result
+    blocks?
+    terminates?
+{
+    reset_h1(@mutable sub.h1);
+    mutable extra: [u8; 1280];
+    let extra_len: u64 = build_sse_headers(@sub.schedule.stream.last, @mutable extra, false);
+    let path_len: u64 = sub.target.path_length;
+    let auth_len: u64 = sub.target.authority_length;
+    mutable req_buf: [u8; 6144];
+    let req_len: u64 = match extra_len > 0 && path_len > 0 && path_len <= 4096 && auth_len > 0 && auth_len <= 259 {
+        true ->
+            |http_stream|::write_request_head(
+                @mutable req_buf[..],
+                "GET",
+                @sub.target.path[..path_len],
+                @sub.target.authority[..auth_len],
+                false,
+                false,
+                0,
+                false,
+                false,
+                @extra[..extra_len]
+            ),
+        false -> 0
+    };
+    transition req_len == 0 || req_len > 6144 {
+        true -> fail_refused(sub),
+        false -> blocks? run_h1_conv::<State,
+        App>(flow, host, @req_buf[..req_len], sub, state, policy)
+    }
+}
+
+machine run_h1_conv<State, const App: Listener<State>>(
+    flow: @|net|::ConnectedFlow,
+    host: @[u8],
+    req: @[u8],
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy
+) -> Result
+    blocks?
+    terminates?
+{
+    let sr: |channel|::SessionResult = blocks? |channel|::run_conversation::<Subscription, State, h1_step::<State, App>>(
+        flow,
+        host,
+        "http/1.1",
+        false,
+        policy,
+        req,
+        sub.schedule.deadline,
+        sub,
+        state
+    );
+    finalize_attempt(sub, sr, sub.h1.status_code, sub.h1.stream_ended)
+}
+
+machine h1_step<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    cipher_suite: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    let cur: u64 = now();
+    let retained: u64 = sub.h1.rx_end -| sub.h1.rx_start;
+    let step_res: |channel|::Step = match {
+        cur >= deadline -> |channel|::Step { status: |channel|::TIMEOUT, write: 0 },
+        eof -> h1_handle_eof(sub),
+        bytes.length == 0 -> |channel|::Step { status: |channel|::MORE, write: 0 },
+        sub.h1.rx_start > sub.h1.rx_end || sub.h1.rx_end > RX_CAP -> |channel|::Step { status: |channel|::INVALID, write: 0 },
+        retained > RX_CAP || bytes.length > RX_CAP - retained -> |channel|::Step { status: |channel|::LIMIT, write: 0 },
+        _ -> {
+            compact_rx(@mutable sub.h1.rx, sub.h1.rx_start, retained, 0);
+            sub.h1.rx_start = 0;
+            sub.h1.rx_end = retained + bytes.length;
+            match |slice|::copy_bytes_range(bytes, @mutable sub.h1.rx[..], 0, retained, bytes.length) {
+                true -> h1_process::<State,
+                App>(sub, state), false -> |channel|::Step { status: |channel|::LIMIT, write: 0 }
+            }
+        }
+    };
+    step_res
+}
+
+machine h1_handle_eof(
+    sub: @mutable Subscription
+) -> |channel|::Step
+    reaches none
+{
+    let ok_eof: bool8 = sub.h1.head_done && (sub.h1.body_mode == |http_wire|::BODY_NONE || (sub.h1.body_mode == |http_wire|::BODY_LENGTH && sub.h1.body_read == sub.h1.content_length));
+    match ok_eof {
+        true -> {
+            sub.h1.stream_ended = true;
+        },
+        false -> {}
+    };
+    transition ok_eof {
+        true -> |channel|::Step { status: |channel|::OK, write: 0 },
+        false -> |channel|::Step { status: |channel|::INVALID, write: 0 }
+    }
+}
+
+machine h1_process<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State
+) -> |channel|::Step
+    reaches none
+    terminates?
+{
+    let head_status: u8 = match sub.h1.head_done {
+        true -> |channel|::OK,
+        false -> h1_parse_head(sub, 8)
+    };
+    let res: u8 = match {
+        head_status != |channel|::OK -> head_status,
+        sub.schedule.phase == CLOSED -> |channel|::OK,
+        sub.schedule.phase != OPEN -> |channel|::INVALID,
+        sub.h1.body_mode == |http_wire|::BODY_CHUNKED -> h1_drain_chunks::<State,
+        App>(sub, state, 256), _ -> h1_drain_plain::<State,
+        App>(sub, state)
+    };
+    |channel|::Step { status: res, write: 0 }
+}
+
+machine h1_parse_head(
+    sub: @mutable Subscription,
+    budget: u64
+) -> u8
+    terminates by budget
+    reaches none
+{
+    let off: u64 = sub.h1.rx_start;
+    let end: u64 = sub.h1.rx_end;
+    let avail: u64 = end -| off;
+    let parsed: |http_stream|::ResponseHead = match off <= end && end <= RX_CAP {
+        true -> |http_stream|::parse_response_head(@sub.h1.rx[off..end], false),
+        false -> |http_stream|::ResponseHead { status: |http_stream|::INVALID, .. }
+    };
+    let step_rc: u8 = match {
+        parsed.status == |http_stream|::MORE && avail < 8192 -> |channel|::MORE,
+        parsed.status == |http_stream|::MORE || parsed.status == |http_stream|::LIMIT -> |channel|::LIMIT,
+        parsed.status == |http_stream|::INTERIM -> {
+            sub.h1.rx_start = off +| parsed.header_bytes;
+            |channel|::MORE
+        },
+        parsed.status == |http_stream|::OK && off <= end && end <= RX_CAP && parsed.header_bytes <= end - off -> {
+            sub.h1.head_done = true;
+            sub.h1.status_code = parsed.status_code as u32;
+            sub.h1.body_mode = parsed.body_mode;
+            sub.h1.content_length = parsed.content_length;
+            let ct_count: u64 = count_h1_content_type(@sub.h1.rx[off..end], @parsed, 0, 0);
+            let ct_off: u64 = parsed.content_type.offset;
+            let ct_len: u64 = parsed.content_type.length;
+            let ce_len: u64 = parsed.content_encoding.length;
+            mutable ct_copy: [u8; 256];
+            let ct_fits: bool8 = ct_off <= end - off && ct_len <= (end - off) - ct_off && ct_len <= 256;
+            let ct_copied: bool8 = ct_fits && (ct_len == 0 || |slice|::copy_bytes_range(@sub.h1.rx[..], @mutable ct_copy[..], off + ct_off, 0, ct_len));
+            let ct_used: u64 = match ct_copied {
+                true -> ct_len,
+                false -> 0
+            };
+            sub.h1.rx_start = off + parsed.header_bytes;
+            match ce_len > 0 || !ct_copied {
+                true -> {
+                    |control|::fail(@mutable sub.schedule, |control|::RESPONSE);
+                    |channel|::INVALID
+                },
+                false -> {
+                    let accepted: bool8 = |control|::headers(@mutable sub.schedule, parsed.status_code as u32, ct_count, @ct_copy[..ct_used]);
+                    match {
+                        sub.schedule.phase == CLOSED -> |channel|::OK,
+                        accepted -> |channel|::OK,
+                        _ -> |channel|::INVALID
+                    }
+                }
+            }
+        },
+        _ -> {
+            |control|::fail(@mutable sub.schedule, |control|::RESPONSE);
+            |channel|::INVALID
+        }
+    };
+    let again: bool8 = parsed.status == |http_stream|::INTERIM && budget > 0;
+    transition again {
+        true -> h1_parse_head(sub, budget - 1),
+        false -> step_rc
+    }
+}
+
+machine h1_drain_chunks<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    budget: u64
+) -> u8
+    terminates by budget
+    reaches none
+{
+    let off: u64 = sub.h1.rx_start;
+    let end: u64 = sub.h1.rx_end;
+    let step: |http_wire|::ChunkStep = match off <= end && end <= RX_CAP {
+        true -> |http_wire|::decode_chunk(@sub.h1.rx[off..end]),
+        false -> |http_wire|::ChunkStep { status: |http_wire|::INVALID, .. }
+    };
+    let rc: u8 = match {
+        step.status == |http_wire|::MORE -> |channel|::MORE,
+        step.status != |http_wire|::OK -> |channel|::INVALID,
+        step.done -> {
+            sub.h1.rx_start = off +| step.consumed;
+            sub.h1.stream_ended = true;
+            |channel|::OK
+        },
+        _ -> {
+            let d_start: u64 = off +| step.data_offset;
+            let d_len: u64 = step.data_length;
+            let fits: bool8 = d_start <= end && d_len <= end - d_start && step.consumed <= end - off;
+            match !fits {
+                true -> |channel|::INVALID,
+                false -> {
+                    sub.h1.rx_start = off + step.consumed;
+                    mutable chunk_copy: [u8; 16384];
+                    match d_len <= 16384 && (d_len == 0 || |slice|::copy_bytes_range(@sub.h1.rx[..], @mutable chunk_copy[..], d_start, 0, d_len)) {
+                        true -> feed_sse_chunk::<State,
+                        App>(sub, state, @chunk_copy[..d_len], 0), false -> |channel|::LIMIT
+                    }
+                }
+            }
+        }
+    };
+    let keep: bool8 = rc == |channel|::MORE && step.status == |http_wire|::OK && !step.done && budget > 0;
+    transition keep {
+        true -> h1_drain_chunks::<State,
+        App>(sub, state, budget - 1), false -> rc
+    }
+}
+
+machine h1_drain_plain<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State
+) -> u8
+    reaches none
+{
+    let off: u64 = sub.h1.rx_start;
+    let end: u64 = sub.h1.rx_end;
+    let avail: u64 = end -| off;
+    let take: u64 = match {
+        sub.h1.body_mode == |http_wire|::BODY_LENGTH -> {
+            let rem: u64 = sub.h1.content_length -| sub.h1.body_read;
+            match avail < rem {
+                true -> avail,
+                false -> rem
+            }
+        },
+        _ -> avail
+    };
+    let rc: u8 = match {
+        off > end || end > RX_CAP -> |channel|::INVALID,
+        take == 0 -> {
+            match sub.h1.body_mode == |http_wire|::BODY_LENGTH && sub.h1.body_read == sub.h1.content_length {
+                true -> {
+                    sub.h1.stream_ended = true;
+                    |channel|::OK
+                },
+                false -> |channel|::MORE
+            }
+        },
+        take > 16384 -> |channel|::LIMIT,
+        _ -> {
+            mutable copy_buf: [u8; 16384];
+            let copied: bool8 = |slice|::copy_bytes_range(@sub.h1.rx[..], @mutable copy_buf[..], off, 0, take);
+            sub.h1.rx_start = off + take;
+            sub.h1.body_read = sub.h1.body_read +| take;
+            match !copied {
+                true -> |channel|::LIMIT,
+                false -> {
+                    let f: u8 = feed_sse_chunk::<State, App>(sub, state, @copy_buf[..take], 0);
+                    match f == |channel|::MORE && sub.h1.body_mode == |http_wire|::BODY_LENGTH && sub.h1.body_read == sub.h1.content_length {
+                        true -> {
+                            sub.h1.stream_ended = true;
+                            |channel|::OK
+                        },
+                        false -> f
+                    }
+                }
+            }
+        }
+    };
+    rc
+}
+
+// --- HTTP/2 Streaming SSE Driver ---
+machine compact_h2(
+    arr: @mutable [u8; 16384],
+    start: u64,
+    retained: u64,
+    idx: u64
+)
+    terminates by retained -| idx
+    reaches none
+{
+    let source: u64 = start +| idx;
+    let copy: bool8 = start > 0 && idx < retained && source < H2_BUF_CAP && idx < H2_BUF_CAP;
+    match copy && source < H2_BUF_CAP && idx < H2_BUF_CAP {
+        true -> {
+            arr[idx] = arr[source];
+        },
+        false -> {}
+    };
+    transition {
+        copy && idx < retained -> compact_h2(arr, start, retained, idx + 1),
+        _ -> {}
+    }
+}
+
+data CtScan [copy] {
+    count: u64;
+    val_start: u64;
+    val_end: u64;
+}
+
+machine scan_h2_content_type(
+    block: @|metadata|::Block,
+    idx: u64,
+    acc: CtScan
+) -> CtScan
+    requires idx <= 64 && block.count <= 64
+    terminates by 64u64 - idx
+    reaches none
+{
+    let in_b: bool8 = idx < block.count && idx < 64;
+    let next_acc: CtScan = match in_b {
+        true -> {
+            let f: |metadata|::Field = block.fields[idx];
+            let ok_f: bool8 = f.start < f.name_end && f.name_end <= f.value_start && f.value_start <= f.end && f.end <= 16384;
+            let is_ct: bool8 = ok_f && |slice|::bytes_equal(@block.bytes[f.start..f.name_end], "content-type");
+            match is_ct {
+                true -> CtScan {
+                        count: acc.count +| 1,
+                        val_start: f.value_start,
+                        val_end: f.end
+                    },
+                false -> acc
+            }
+        },
+        false -> acc
+    };
+    transition {
+        idx >= block.count || idx >= 64 -> acc,
+        _ -> scan_h2_content_type(block, idx + 1, next_acc)
+    }
+}
+
+machine drive_h2<State, const App: Listener<State>>(
+    flow: @|net|::ConnectedFlow,
+    host: @[u8],
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable fresh_h2: H2Wire;
+    sub.h2 = move fresh_h2;
+    mutable extra: [u8; 1280];
+    let extra_len: u64 = build_sse_headers(@sub.schedule.stream.last, @mutable extra, true);
+    mutable preface: [u8; 64];
+    let p_len: u64 = match extra_len > 0 {
+        true ->
+            |h2_session|::begin_request(@mutable sub.h2.client, @sub.target, "GET", @extra[..extra_len], false, 0, MAX_H2_STREAM_BYTES, @mutable preface[..]),
+        false -> 0
+    };
+    transition p_len == 0 || p_len > 64 {
+        true -> fail_refused(sub),
+        false -> blocks? run_h2_conv::<State,
+        App>(flow, host, @preface[..p_len], sub, state, policy)
+    }
+}
+
+machine run_h2_conv<State, const App: Listener<State>>(
+    flow: @|net|::ConnectedFlow,
+    host: @[u8],
+    preface: @[u8],
+    sub: @mutable Subscription,
+    state: @mutable State,
+    policy: @|channel|::SecurityPolicy
+) -> Result
+    blocks?
+    terminates?
+{
+    let sr: |channel|::SessionResult = blocks? |channel|::run_conversation::<Subscription, State, h2_step::<State, App>>(
+        flow,
+        host,
+        "h2",
+        true,
+        policy,
+        preface,
+        sub.schedule.deadline,
+        sub,
+        state
+    );
+    finalize_attempt(sub, sr, sub.h2.status_code, sub.h2.stream_ended)
+}
+
+machine h2_step<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    cipher_suite: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    let cur: u64 = now();
+    let off: u64 = sub.h2.offset;
+    let sz: u64 = sub.h2.size;
+    let retained: u64 = sz -| off;
+    let step_res: |channel|::Step = match {
+        cur >= deadline -> |channel|::Step { status: |channel|::TIMEOUT, write: 0 },
+        eof -> |channel|::Step { status: |channel|::INVALID, write: 0 },
+        bytes.length == 0 -> h2_drain::<State,
+        App>(sub, state, deadline, output), off > sz || sz > H2_BUF_CAP -> |channel|::Step { status: |channel|::INVALID, write: 0 },
+        bytes.length > H2_BUF_CAP - retained -> |channel|::Step { status: |channel|::LIMIT, write: 0 },
+        _ -> {
+            compact_h2(@mutable sub.h2.bytes, off, retained, 0);
+            sub.h2.offset = 0;
+            sub.h2.size = retained + bytes.length;
+            match |slice|::copy_bytes_range(bytes, @mutable sub.h2.bytes[..], 0, retained, bytes.length) {
+                true -> h2_drain::<State,
+                App>(sub, state, deadline, output), false -> |channel|::Step { status: |channel|::LIMIT, write: 0 }
+            }
+        }
+    };
+    step_res
+}
+
+machine h2_drain<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    deadline: u64,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    let start: u64 = sub.h2.offset;
+    let end: u64 = sub.h2.size;
+    let step_res: |channel|::Step = match {
+        now() >= deadline -> |channel|::Step { status: |channel|::TIMEOUT, write: 0 },
+        start == end -> |channel|::Step { status: |channel|::MORE, write: 0 },
+        start > end || end > H2_BUF_CAP -> |channel|::Step { status: |channel|::INVALID, write: 0 },
+        _ -> {
+            let ev: |h2_session|::Event = |h2_session|::receive(@mutable sub.h2.client, @sub.h2.bytes[start..end], output);
+            sub.h2.offset = start +| ev.consumed;
+            let res: u8 = match ev.consumed == 0 || ev.consumed > end - start {
+                true -> |channel|::INVALID,
+                false -> h2_publish::<State,
+                App>(sub, state, ev)
+            };
+            let w: u64 = match res == |channel|::MORE {
+                true -> ev.write,
+                false -> 0
+            };
+            |channel|::Step { status: res, write: w }
+        }
+    };
+    let done: bool8 = step_res.status != |channel|::MORE || step_res.write > 0 || start == end;
+    transition done {
+        true -> step_res,
+        false -> h2_drain::<State,
+        App>(sub, state, deadline, output)
+    }
+}
+
+machine h2_publish<State, const App: Listener<State>>(
+    sub: @mutable Subscription,
+    state: @mutable State,
+    ev: |h2_session|::Event
+) -> u8
+    reaches none
+{
+    let start: u64 = sub.h2.client.input.position;
+    let stop: u64 = sub.h2.client.input.stop;
+    let rc: u8 = match {
+        ev.kind == H2Kind::Limit -> |channel|::LIMIT,
+        ev.kind == H2Kind::Invalid || ev.kind == H2Kind::Reset || ev.kind == H2Kind::Refused -> {
+            match sub.schedule.phase == CONNECTING {
+                true -> |control|::fail(@mutable sub.schedule, |control|::RESPONSE),
+                false -> {}
+            };
+            |channel|::INVALID
+        },
+        ev.kind == H2Kind::Head -> {
+            let code: u32 = sub.h2.client.response.fields.status;
+            sub.h2.status_code = code;
+            let scan: CtScan = match sub.h2.client.response.headers.count <= 64 {
+                true -> scan_h2_content_type(@sub.h2.client.response.headers, 0, CtScan { .. }),
+                false -> CtScan { .. }
+            };
+            mutable ct_copy: [u8; 256];
+            let ct_len: u64 = scan.val_end -| scan.val_start;
+            let ct_fits: bool8 = scan.val_start <= scan.val_end && scan.val_end <= 16384 && ct_len <= 256;
+            let ct_copied: bool8 = ct_fits && (ct_len == 0 || |slice|::copy_bytes_range(
+                @sub.h2.client.response.headers.bytes[..],
+                @mutable ct_copy[..],
+                scan.val_start,
+                0,
+                ct_len
+            ));
+            let ct_used: u64 = match ct_copied {
+                true -> ct_len,
+                false -> 0
+            };
+            let accepted: bool8 = ct_copied && |control|::headers(@mutable sub.schedule, code, scan.count, @ct_copy[..ct_used]);
+            match {
+                sub.schedule.phase == CLOSED -> |channel|::OK,
+                accepted -> |channel|::MORE,
+                _ -> |channel|::INVALID
+            }
+        },
+        ev.kind == H2Kind::Body -> {
+            let d_len: u64 = stop -| start;
+            match start < stop && stop <= 16393 && d_len <= 16384 {
+                false -> |channel|::INVALID,
+                true -> {
+                    mutable chunk_copy: [u8; 16384];
+                    match |slice|::copy_bytes_range(@sub.h2.client.input.bytes[..], @mutable chunk_copy[..], start, 0, d_len) {
+                        true -> feed_sse_chunk::<State,
+                        App>(sub, state, @chunk_copy[..d_len], 0), false -> |channel|::LIMIT
+                    }
+                }
+            }
+        },
+        _ -> |channel|::MORE
+    };
+    let final_rc: u8 = match rc == |channel|::MORE && ev.complete {
+        true -> {
+            sub.h2.stream_ended = true;
+            |channel|::OK
+        },
+        false -> rc
+    };
+    final_rc
+}
+
+// --- Post-Attempt Scheduler Finalization ---
+machine finalize_attempt(
+    sub: @mutable Subscription,
+    sr: |channel|::SessionResult,
+    status_code: u32,
+    stream_ended: bool8
+) -> Result
+    reaches |clock|::TimeHost
+{
+    let cur: u64 = now();
+    let phase: u8 = sub.schedule.phase;
+    match {
+        phase == CLOSED || phase == CANCELLED || phase == FAILED -> {},
+        sr.status == |channel|::TLS_FAILED -> |control|::fail(@mutable sub.schedule, |control|::TRANSPORT),
+        sr.status == |channel|::TIMEOUT -> |control|::fail(@mutable sub.schedule, |control|::TIMEOUT),
+        sr.status == |channel|::CANCELLED -> |control|::cancel(@mutable sub.schedule),
+        sr.status == |channel|::LIMIT -> |control|::fail(@mutable sub.schedule, |control|::LIMIT),
+        sr.status == |channel|::REFUSED -> |control|::fail(@mutable sub.schedule, |control|::REFUSED),
+        sr.status == |channel|::OK && stream_ended && phase == OPEN -> {
+            _ = |control|::retry(@mutable sub.schedule, cur);
+        },
+        phase == OPEN -> {
+            _ = |control|::retry(@mutable sub.schedule, cur);
+        },
+        _ -> |control|::fail(@mutable sub.schedule, |control|::TRANSPORT)
+    };
+    build_result(sub, true, status_code, sr.tls_error, sr.cipher_suite, sr.negotiated_group)
+}
