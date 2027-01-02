@@ -12,6 +12,26 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import QuicEvent
 from aioquic.quic.packet import QuicProtocolVersion
+from aioquic import tls as _aioquic_tls
+from cryptography.hazmat.primitives.asymmetric import ec as _ec
+
+# Debian's aioquic 0.9.x already implements ECDSA_SECP384R1_SHA384 in SIGNATURE_ALGORITHMS
+# and signature_algorithm_params() but omitted ec.SECP384R1 from _signature_algorithms_for_private_key().
+_orig_sig_algs = _aioquic_tls.Context._signature_algorithms_for_private_key
+
+
+def _sig_algs_with_p384(self):
+    algs = _orig_sig_algs(self)
+    if (
+        not algs
+        and isinstance(self.certificate_private_key, _ec.EllipticCurvePrivateKey)
+        and isinstance(self.certificate_private_key.curve, _ec.SECP384R1)
+    ):
+        return [_aioquic_tls.SignatureAlgorithm.ECDSA_SECP384R1_SHA384]
+    return algs
+
+
+_aioquic_tls.Context._signature_algorithms_for_private_key = _sig_algs_with_p384
 
 HELLO_BODY = b"hello-pure-omega-http3"
 
