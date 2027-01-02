@@ -33,8 +33,8 @@ public const QUIC_V2: u32 = |qwire|::VERSION2;
 public const QUIC_ERR_CERT_MISMATCH: u8 = |qsess|::ERR_CERT_MISMATCH;
 public const QUIC_ERR_CERT_EXPIRED: u8 = |qsess|::ERR_CERT_EXPIRED;
 
-public const MAX_REQUEST_BODY: u64 = 1200;
-public const MAX_RESPONSE_BYTES: u64 = 2048;
+public const MAX_REQUEST_BODY: u64 = 65536;
+public const MAX_RESPONSE_BYTES: u64 = 65536;
 
 public data Options [copy] {
     total_ms: u32;
@@ -119,6 +119,7 @@ public data SessionState {
     last_ts: u64;
     quic: |qsess|::QuicSession;
     target: |url|::Target;
+    dec: |h3c|::StreamDecoder;
     wire_buf: [u8; 2048];
     tx_buf: [u8; 2048];
     rx_buf: [u8; 2048];
@@ -530,25 +531,88 @@ machine send_h3_control_stream(
     ok_ku
 }
 
-// Transmit an encoded HTTP/3 request stream across 1..2 QUIC 1-RTT STREAM frames (<= 1000B/chunk).
-machine transmit_stream_1rtt(
+// Non-blocking drain of any pending peer ACK / flow-control datagrams during large uploads.
+machine drain_incoming_nb(
+    sock: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    state: @mutable SessionState,
+    fuel: u64
+) -> bool8
+    requires fuel <= 16
+    terminates by fuel
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    transition fuel == 0 {
+        true -> true,
+        false -> blocks? try_one(sock, peer, state, fuel)
+    }
+
+    machine try_one(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        st: @mutable SessionState,
+        rem: u64
+    ) -> bool8
+        requires rem > 0 && rem <= 16
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let r: |net|::DatagramReceiveOutcome = blocks? |net|::NetworkService::receive_datagram(s, @mutable st.rx_buf[..], 2048);
+        let got_len: u64 = match r {
+            |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+                match count > 0 && count <= 2048 && peer.port == p.port {
+                    true -> count,
+                    false -> 0
+                },
+            _ -> 0
+        };
+        let would_block: bool8 = match r {
+            |net|::DatagramReceiveOutcome::Error { kind } -> kind in |net|::NetworkErrorKind::WouldBlock || kind in |net|::NetworkErrorKind::Interrupted,
+            _ -> false
+        };
+        let ts: u64 = next_ts(st.last_ts);
+        st.last_ts = ts;
+        let feed: |qsess|::StepOutcome = match got_len > 0 && got_len <= 2048 {
+            true -> |qsess|::client_feed_datagram(@mutable st.quic, @st.rx_buf[0..got_len], ts, @mutable st.tx_buf[..]),
+            false -> |qsess|::StepOutcome { ok: true, .. }
+        };
+        let flt_ok: bool8 = match got_len > 0 && feed.ok && feed.flight_len > 0 && feed.flight_len <= 2048 {
+            true -> blocks? send_dgram(s, p, @st.tx_buf[0..feed.flight_len]),
+            false -> feed.ok
+        };
+        transition {
+            would_block -> true,
+            got_len == 0 -> true,
+            !flt_ok -> false,
+            _ -> blocks? drain_incoming_nb(s, p, st, rem - 1)
+        }
+    }
+}
+
+// Transmit an arbitrary slice over QUIC 1-RTT STREAM frames (<= 900B/chunk), draining
+// peer ACKs and flow-control updates whenever in-flight or credit limits pause emission.
+machine transmit_slice_1rtt(
     sock: @|net|::DatagramSocket,
     peer: |net|::EndpointAddress,
     state: @mutable SessionState,
     stream_id: u64,
-    total_len: u64,
+    data: @[u8],
     sent: u64,
+    send_fin_at_end: bool8,
+    deadline: u64,
     fuel: u64
 ) -> bool8
-    requires sent <= total_len && total_len <= 2048 && fuel <= 4
+    requires sent <= data.length && fuel <= 256
     terminates by fuel
     blocks?
-    reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
 {
     transition {
-        sent == total_len && total_len > 0 -> true,
+        sent == data.length && (data.length > 0 || !send_fin_at_end) -> true,
         fuel == 0 -> false,
-        _ -> blocks? send_chunk(sock, peer, state, stream_id, total_len, sent, fuel)
+        _ -> blocks? send_chunk(sock, peer, state, stream_id, data, sent, send_fin_at_end, deadline, fuel)
     }
 
     machine send_chunk(
@@ -556,37 +620,79 @@ machine transmit_stream_1rtt(
         p: |net|::EndpointAddress,
         st: @mutable SessionState,
         sid: u64,
-        tot: u64,
+        src: @[u8],
         off: u64,
+        fin_end: bool8,
+        dl: u64,
         rem: u64
     ) -> bool8
-        requires off <= tot && tot <= 2048 && rem > 0 && rem <= 4
+        requires off <= src.length && rem > 0 && rem <= 256
         terminates by rem
         blocks?
-        reaches |clock|::TimeHost + |auth|::NetworkInitiateContact + |auth|::NetworkSend
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
     {
-        let left: u64 = tot - off;
-        let take: u64 = match left > 960 {
-            true -> 960,
+        let drained_ok: bool8 = blocks? drain_incoming_nb(s, p, st, 8);
+        let left: u64 = src.length - off;
+        let take: u64 = match left > 900 {
+            true -> 900,
             false -> left
         };
-        let is_fin: bool8 = (off + take) == tot;
+        let is_fin: bool8 = fin_end && (off + take) == src.length;
         let ts: u64 = next_ts(st.last_ts);
         st.last_ts = ts;
-        let n_pkt: u64 = |qsess|::send_stream_packet(@mutable st.quic, sid, @st.wire_buf[off..(off + take)], is_fin, ts, @mutable st.tx_buf[..]);
-        let ok: bool8 = match n_pkt > 0 && n_pkt <= 2048 {
+        let n_pkt: u64 = match drained_ok {
+            true -> |qsess|::send_stream_packet(@mutable st.quic, sid, @src[off..(off + take)], is_fin, ts, @mutable st.tx_buf[..]),
+            false -> 0
+        };
+        let sent_ok: bool8 = match n_pkt > 0 && n_pkt <= 2048 {
             true -> blocks? send_dgram(s, p, @st.tx_buf[0..n_pkt]),
             false -> false
         };
-        transition !ok {
+        transition {
+            !drained_ok -> false,
+            n_pkt > 0 && sent_ok -> blocks? transmit_slice_1rtt(s, p, st, sid, src, off + take, fin_end, dl, rem - 1),
+            n_pkt > 0 -> false,
+            _ -> blocks? wait_credit(s, p, st, sid, src, off, fin_end, dl, rem)
+        }
+    }
+
+    machine wait_credit(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
+        st: @mutable SessionState,
+        sid: u64,
+        src: @[u8],
+        off: u64,
+        fin_end: bool8,
+        dl: u64,
+        rem: u64
+    ) -> bool8
+        requires off <= src.length && rem > 0 && rem <= 256
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let rec: RecvDatagram = blocks? recv_dgram_bounded(s, p, dl, @mutable st.rx_buf, 64);
+        let ts: u64 = next_ts(st.last_ts);
+        st.last_ts = ts;
+        let feed: |qsess|::StepOutcome = match rec.outcome == OK && rec.length > 0 && rec.length <= 2048 {
+            true -> |qsess|::client_feed_datagram(@mutable st.quic, @st.rx_buf[0..rec.length], ts, @mutable st.tx_buf[..]),
+            false -> |qsess|::StepOutcome { .. }
+        };
+        let flt_ok: bool8 = match rec.outcome == OK && feed.ok && feed.flight_len > 0 && feed.flight_len <= 2048 {
+            true -> blocks? send_dgram(s, p, @st.tx_buf[0..feed.flight_len]),
+            false -> rec.outcome == OK && feed.ok
+        };
+        transition !flt_ok {
             true -> false,
-            false -> blocks? transmit_stream_1rtt(s, p, st, sid, tot, off + take, rem - 1)
+            false -> blocks? transmit_slice_1rtt(s, p, st, sid, src, off, fin_end, dl, rem - 1)
         }
     }
 }
 
-// Poll UDP datagrams until `stream_id` has received its complete FIN-terminated HTTP/3 response stream,
-// then decode the response into `response_body` and retire the completed stream slot.
+// Stream HTTP/3 response bytes from `stream_id` directly through the 2 KiB QUIC sliding-window
+// ring into `response_body`, emitting RFC 9000 MAX_DATA + MAX_STREAM_DATA window updates as
+// chunks are consumed, then verify framing/Content-Length on FIN and retire the completed stream.
 machine await_stream_response(
     sock: @|net|::DatagramSocket,
     peer: |net|::EndpointAddress,
@@ -597,44 +703,79 @@ machine await_stream_response(
     deadline: u64,
     fuel: u64
 ) -> Response
-    requires fuel <= 64
+    requires fuel <= 512
     ensures result.length <= response_body.length
     terminates by fuel
     blocks?
     reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
 {
-    // First check if the stream response already arrived (e.g. coalesced with handshake/0-RTT flight).
-    let rd0: |qtr|::ReadResult = |qsess|::read_stream_data(@state.quic, stream_id, 0, @mutable state.wire_buf[..]);
-    let done0: bool8 = rd0.ok && rd0.fin && rd0.bytes_read > 0 && rd0.bytes_read <= 2048;
-    transition {
-        done0 -> finalize_stream(state, stream_id, rd0.bytes_read, is_head, response_body),
-        state.quic.state == |qsess|::STATE_FAILED || state.quic.state == |qsess|::STATE_CLOSED -> build_response(TLS_FAILED, 0u16, 0, stream_id, @state.quic),
-        fuel == 0 -> build_response(TIMEOUT, 0u16, 0, stream_id, @state.quic),
-        _ -> blocks? step_recv(sock, peer, state, stream_id, is_head, response_body, deadline, fuel)
-    }
+    state.dec = |h3c|::stream_decoder_init(is_head);
+    blocks? poll_stream(sock, peer, state, stream_id, response_body, deadline, fuel)
 
-    machine finalize_stream(
+    machine poll_stream(
+        s: @|net|::DatagramSocket,
+        p: |net|::EndpointAddress,
         st: @mutable SessionState,
         sid: u64,
-        rlen: u64,
-        head_req: bool8,
-        out_body: @mutable [u8]
+        out_body: @mutable [u8],
+        dl: u64,
+        rem: u64
     ) -> Response
-        requires rlen <= 2048
+        requires rem <= 512
         ensures result.length <= out_body.length
+        terminates by rem
+        blocks?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
     {
-        let dec: |h3c|::DecodedResponse = |h3c|::decode_response(@st.wire_buf[0..rlen], head_req, out_body);
-        _ = |qsess|::retire_stream(@mutable st.quic, sid);
-        let outcome: u8 = match {
-            dec.status == |h3c|::OK -> OK,
-            dec.status == |h3c|::LIMIT -> LIMIT,
-            _ -> HTTP_FAILED
-        };
-        let out_len: u64 = match outcome == OK && dec.body_length <= out_body.length {
-            true -> dec.body_length,
+        let cr: |qtr|::ConsumeResult = |qsess|::consume_stream_data(@mutable st.quic, sid, @mutable st.wire_buf[..]);
+        let cr_len: u64 = match cr.ok && cr.bytes_read > 0 && cr.bytes_read <= 2048 {
+            true -> cr.bytes_read,
             false -> 0
         };
-        build_response(outcome, dec.status_code, out_len, sid, @st.quic)
+        let within_cap: bool8 = st.dec.body_length <= out_body.length;
+        let feed_st: u8 = match within_cap {
+            true -> |h3c|::stream_decoder_feed(@mutable st.dec, @st.wire_buf[0..cr_len], out_body),
+            false -> |h3c|::LIMIT
+        };
+        let ts_win: u64 = next_ts(st.last_ts);
+        st.last_ts = ts_win;
+        let n_win: u64 = match feed_st == |h3c|::MORE && cr.ok && cr.window_updated && !cr.fin {
+            true -> |qsess|::send_window_update_packet(@mutable st.quic, sid, cr.conn_max_data, cr.stream_max_data, ts_win, @mutable st.tx_buf[..]),
+            false -> 0
+        };
+        let win_ok: bool8 = match n_win > 0 && n_win <= 2048 {
+            true -> blocks? send_dgram(s, p, @st.tx_buf[0..n_win]),
+            false -> true
+        };
+        let fin_ready: bool8 = feed_st == |h3c|::MORE && win_ok && cr.ok && cr.fin;
+        let dec_res: |h3c|::DecodedResponse = match fin_ready {
+            true -> |h3c|::stream_decoder_finish(@mutable st.dec),
+            false -> |h3c|::DecodedResponse { .. }
+        };
+        match fin_ready {
+            true -> {
+                _ = |qsess|::retire_stream(@mutable st.quic, sid);
+            },
+            false -> {}
+        };
+        let fin_outcome: u8 = match {
+            dec_res.status == |h3c|::OK -> OK,
+            dec_res.status == |h3c|::LIMIT -> LIMIT,
+            _ -> HTTP_FAILED
+        };
+        let fin_len: u64 = match fin_outcome == OK && dec_res.body_length <= out_body.length {
+            true -> dec_res.body_length,
+            false -> 0
+        };
+        transition {
+            feed_st == |h3c|::LIMIT -> build_response(LIMIT, 0u16, 0, sid, @st.quic),
+            feed_st != |h3c|::MORE -> build_response(HTTP_FAILED, 0u16, 0, sid, @st.quic),
+            !win_ok -> build_response(IO_FAILED, 0u16, 0, sid, @st.quic),
+            fin_ready -> build_response(fin_outcome, dec_res.status_code, fin_len, sid, @st.quic),
+            st.quic.state == |qsess|::STATE_FAILED || st.quic.state == |qsess|::STATE_CLOSED -> build_response(TLS_FAILED, 0u16, 0, sid, @st.quic),
+            rem == 0 -> build_response(TIMEOUT, 0u16, 0, sid, @st.quic),
+            _ -> blocks? step_recv(s, p, st, sid, out_body, dl, rem)
+        }
     }
 
     machine step_recv(
@@ -642,12 +783,11 @@ machine await_stream_response(
         p: |net|::EndpointAddress,
         st: @mutable SessionState,
         sid: u64,
-        head_req: bool8,
         out_body: @mutable [u8],
         dl: u64,
         rem: u64
     ) -> Response
-        requires rem > 0 && rem <= 64
+        requires rem > 0 && rem <= 512
         ensures result.length <= out_body.length
         terminates by rem
         blocks?
@@ -672,7 +812,7 @@ machine await_stream_response(
             rec.outcome != OK -> build_response(rec.outcome, 0u16, 0, sid, @st.quic),
             !feed.ok -> build_response(TLS_FAILED, 0u16, 0, sid, @st.quic),
             !flt_ok || !ack_ok -> build_response(IO_FAILED, 0u16, 0, sid, @st.quic),
-            _ -> blocks? await_stream_response(s, p, st, sid, head_req, out_body, dl, rem - 1)
+            _ -> blocks? poll_stream(s, p, st, sid, out_body, dl, rem - 1)
         }
     }
 }
@@ -1018,7 +1158,7 @@ public machine open_0rtt(
             _ -> blocks? drive_handshake(@s_mut, p, st, w.deadline, 64)
         };
         let resp: Response = match hs_out == OK {
-            true -> blocks? await_stream_response(@s_mut, p, st, 0, is_head, out_body, w.deadline, 64),
+            true -> blocks? await_stream_response(@s_mut, p, st, 0, is_head, out_body, w.deadline, 512),
             false -> build_response(hs_out, 0u16, 0, 0, @st.quic)
         };
         transition resp.outcome == OK {
@@ -1059,8 +1199,9 @@ public machine open_0rtt(
 
 // Send one HTTP/3 request over an already-open persistent pure-Omega QUIC session.
 // Enforces origin/port binding, RFC 9114 §4.2 forbidden header refusal, CWE-113 CRLF refusal,
-// and caller response buffer limits, then retires the completed stream slot so the connection
-// can execute sequential streams `0, 4, 8, 12, 16, 20, ...` without hitting `MAX_STREAMS`.
+// and caller response buffer limits, streams arbitrarily large uploads/downloads (up to 64 KiB)
+// with live RFC 9000 MAX_DATA/MAX_STREAM_DATA window sliding, then retires the completed stream
+// slot so the connection can execute sequential streams `0, 4, 8, 12, ...` without hitting `MAX_STREAMS`.
 public machine send(
     state: @mutable SessionState,
     handle: @DatagramHandle,
@@ -1124,19 +1265,20 @@ public machine send(
         blocks?
         reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
     {
-        let req_len: u64 = |h3c|::encode_request(
-            @mutable st.wire_buf[..],
+        mutable pref_buf: [u8; 2048];
+        let pref_len: u64 = |h3c|::encode_request_prefix(
+            @mutable pref_buf[..],
             meth,
             @st.target.authority[0..st.target.authority_length],
             @st.target.path[0..st.target.path_length],
             xhdr,
-            req_body
+            req_body.length
         );
         let sid: u64 = st.next_stream_id;
         let is_head: bool8 = |slice|::bytes_equal(meth, "HEAD");
-        transition req_len == 0 || req_len > 2048 {
+        transition pref_len == 0 || pref_len > 2048 {
             true -> build_response(REFUSED, 0u16, 0, sid, @st.quic),
-            false -> blocks? run_stream(st, sock, p, sid, req_len, is_head, out_body, w)
+            false -> blocks? run_stream(st, sock, p, sid, @pref_buf[0..pref_len], req_body, is_head, out_body, w)
         }
     }
 
@@ -1145,19 +1287,24 @@ public machine send(
         sock: @|net|::DatagramSocket,
         p: |net|::EndpointAddress,
         sid: u64,
-        req_len: u64,
+        prefix: @[u8],
+        req_body: @[u8],
         is_head: bool8,
         out_body: @mutable [u8],
         w: Window
     ) -> Response
-        requires req_len > 0 && req_len <= 2048
+        requires prefix.length > 0 && prefix.length <= 2048
         ensures result.length <= out_body.length
         blocks?
         reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
     {
-        let sent_ok: bool8 = blocks? transmit_stream_1rtt(sock, p, st, sid, req_len, 0, 4);
+        let sent_pref: bool8 = blocks? transmit_slice_1rtt(sock, p, st, sid, prefix, 0, req_body.length == 0, w.deadline, 16);
+        let sent_ok: bool8 = match sent_pref && req_body.length > 0 {
+            true -> blocks? transmit_slice_1rtt(sock, p, st, sid, req_body, 0, true, w.deadline, 256),
+            false -> sent_pref
+        };
         let resp: Response = match sent_ok {
-            true -> blocks? await_stream_response(sock, p, st, sid, is_head, out_body, w.deadline, 64),
+            true -> blocks? await_stream_response(sock, p, st, sid, is_head, out_body, w.deadline, 512),
             false -> build_response(IO_FAILED, 0u16, 0, sid, @st.quic)
         };
         match resp.outcome == OK {

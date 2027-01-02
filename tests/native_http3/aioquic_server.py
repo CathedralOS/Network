@@ -93,6 +93,28 @@ class H3TestProtocol(QuicConnectionProtocol):
                 ],
             )
             self._http.send_data(stream_id=stream_id, data=reply, end_stream=True)
+        elif method == b"GET" and path == b"/large":
+            large_body = bytes(((i * 37) + 11) & 0xFF for i in range(24576))
+            self._http.send_headers(
+                stream_id=stream_id,
+                headers=[
+                    (b":status", b"200"),
+                    (b"content-type", b"application/octet-stream"),
+                    (b"content-length", str(len(large_body)).encode()),
+                ],
+            )
+            self._http.send_data(stream_id=stream_id, data=large_body, end_stream=True)
+        elif method == b"POST" and path == b"/echo":
+            echo_bytes = bytes(body)
+            self._http.send_headers(
+                stream_id=stream_id,
+                headers=[
+                    (b":status", b"200"),
+                    (b"content-type", b"application/octet-stream"),
+                    (b"content-length", str(len(echo_bytes)).encode()),
+                ],
+            )
+            self._http.send_data(stream_id=stream_id, data=echo_bytes, end_stream=True)
         else:
             self._http.send_headers(
                 stream_id=stream_id,

@@ -10,6 +10,7 @@
 use frame.omg as h3f;
 use write.omg as h3w;
 use qpack.omg;
+use {network_quic}/wire.omg as quic;
 use {omega}/language/core/collections/slice.omg;
 
 public const OK: u8 = 0;
@@ -437,35 +438,37 @@ machine encode_extra_headers(
 
 // Encode a complete RFC 9114 HTTP/3 request stream (`HEADERS` frame + optional `DATA` frame)
 // using static QPACK (RIC=0, DeltaBase=0) into `output`.
-// Returns total encoded byte length, or 0 on refusal (invalid method, forbidden header,
-// CRLF/CTL injection, HEAD with body, or insufficient output capacity).
-public machine encode_request(
+// Encode the RFC 9114 HEADERS frame plus (when `body_length > 0`) the DATA frame header
+// prefix (`0x00` + QUIC varint `body_length`) so callers can stream arbitrarily large
+// request bodies directly from their own buffer without copying the body.
+public machine encode_request_prefix(
     output: @mutable [u8],
     method: @[u8],
     authority: @[u8],
     path: @[u8],
     extra_headers: @[u8],
-    body: @[u8]
+    body_length: u64
 ) -> u64
     ensures result <= output.length
     ensures result == 0 || (method.length > 0 && authority.length > 0 && path.length > 0)
     reaches none
 {
     let is_head: bool8 = |slice|::bytes_equal(method, "HEAD");
-    let valid: bool8 = valid_method_token(method) && !(is_head && body.length > 0) && authority.length <= 259 && !has_ctl_or_space(authority, false)
+    let len_ok: bool8 = body_length < 4611686018427387904;
+    let valid: bool8 = valid_method_token(method) && !(is_head && body_length > 0) && len_ok && authority.length <= 259 && !has_ctl_or_space(authority, false)
         && path.length <= 4096 && !has_ctl_or_space(path, false) && extra_headers.length <= 2048;
     transition method.length == 0 || authority.length == 0 || path.length == 0 || !valid {
         true -> 0,
-        false -> build_frames(output, method, authority, path, extra_headers, body)
+        false -> build_prefix(output, method, authority, path, extra_headers, body_length)
     }
 
-    machine build_frames(
+    machine build_prefix(
         dst: @mutable [u8],
         meth: @[u8],
         auth: @[u8],
         p: @[u8],
         xhdr: @[u8],
-        b: @[u8]
+        blen: u64
     ) -> u64
         requires meth.length > 0 && auth.length > 0 && p.length > 0
         ensures result <= dst.length
@@ -522,10 +525,10 @@ public machine encode_request(
         // content-length (static index 4) when request has a body
         let p_cl: u64 = match {
             p_path == 0 -> 0,
-            b.length == 0 -> p_path,
+            blen == 0 -> p_path,
             _ -> {
                 mutable dec_buf: [u8; 20];
-                let dstart: u64 = write_dec_ascii(@mutable dec_buf, b.length);
+                let dstart: u64 = write_dec_ascii(@mutable dec_buf, blen);
                 write_static_name_literal(@mutable hdr_payload[..], p_path, 4, @dec_buf[dstart..20])
             }
         };
@@ -539,17 +542,52 @@ public machine encode_request(
         };
         let total: u64 = match {
             hframe_len == 0 || hframe_len > dst.length -> 0,
-            b.length == 0 -> hframe_len,
+            blen == 0 -> hframe_len,
             _ -> {
-                let dlen: u64 = |h3w|::frame(@mutable dst[hframe_len..], |h3f|::DATA, b);
-                match dlen > 0 && dlen <= dst.length - hframe_len {
-                    true -> hframe_len + dlen,
+                let dkind_len: u64 = |h3w|::number(@mutable dst[hframe_len..], |h3f|::DATA);
+                let after_kind: u64 = hframe_len +| dkind_len;
+                let dsize_len: u64 = match dkind_len > 0 && after_kind <= dst.length {
+                    true -> |h3w|::number(@mutable dst[after_kind..], blen),
+                    false -> 0
+                };
+                match dsize_len > 0 && dsize_len <= dst.length - after_kind {
+                    true -> after_kind + dsize_len,
                     false -> 0
                 }
             }
         };
         total
     }
+}
+
+// Encode a complete RFC 9114 HTTP/3 request (`HEADERS` + optional `DATA` frame) using static QPACK.
+// Returns total encoded byte length, or 0 on refusal (invalid method, forbidden header,
+// CRLF/CTL injection, HEAD with body, or insufficient output capacity).
+public machine encode_request(
+    output: @mutable [u8],
+    method: @[u8],
+    authority: @[u8],
+    path: @[u8],
+    extra_headers: @[u8],
+    body: @[u8]
+) -> u64
+    ensures result <= output.length
+    ensures result == 0 || (method.length > 0 && authority.length > 0 && path.length > 0)
+    reaches none
+{
+    let prefix_len: u64 = encode_request_prefix(output, method, authority, path, extra_headers, body.length);
+    let ok_copy: bool8 = prefix_len > 0 && body.length <= output.length - prefix_len && (body.length == 0 || |slice|::copy_bytes_range(
+        body,
+        output,
+        0,
+        prefix_len,
+        body.length
+    ));
+    let total: u64 = match ok_copy {
+        true -> prefix_len + body.length,
+        false -> 0
+    };
+    total
 }
 
 machine parse_decimal_u64(
@@ -906,4 +944,409 @@ public machine decode_response(
             _ -> walk(src, next_pos, is_head, out, true, false, next_acc, steps - 1)
         }
     }
+}
+
+// =========================================================================
+// Incremental Streaming RFC 9114 HTTP/3 Response Decoder (`reaches none`)
+// =========================================================================
+// Streams arbitrary-size (>2 KiB) DATA frames directly into caller `body_out`
+// using only bounded 2 KiB header storage, enforcing the exact same RFC 9114
+// framing, 1xx interim, HEAD/204/205/304 bodyless, forbidden-frame, grease,
+// trailer, and Content-Length invariants as `decode_response`.
+
+const STREAM_PHASE_HEADER: u8 = 0;
+const STREAM_PHASE_HEADERS_PAYLOAD: u8 = 1;
+const STREAM_PHASE_DATA_PAYLOAD: u8 = 2;
+const STREAM_PHASE_SKIP_PAYLOAD: u8 = 3;
+
+public const MAX_STREAM_HEADERS_BYTES: u64 = 2048;
+
+public data StreamDecoder [copy] {
+    phase: u8;
+    status: u8;
+    is_head: bool8;
+    got_final_head: bool8;
+    got_trailers: bool8;
+    status_code: u16;
+    declared_length: bool8;
+    content_length: u64;
+    body_length: u64;
+    interim_count: u64;
+    header_count: u64;
+    frame_count: u64;
+    frame_kind: u64;
+    frame_remaining: u64;
+    varint_buf: [u8; 16];
+    varint_len: u64;
+    hdr_buf: [u8; 2048];
+    hdr_len: u64;
+}
+
+public machine stream_decoder_init(
+    is_head_request: bool8
+) -> StreamDecoder
+    ensures result.status == MORE && result.body_length == 0 && result.is_head == is_head_request
+    reaches none
+{
+    StreamDecoder {
+        phase: STREAM_PHASE_HEADER,
+        status: MORE,
+        is_head: is_head_request,
+        ..
+    }
+}
+
+public machine stream_decoder_feed(
+    dec: @mutable StreamDecoder,
+    chunk: @[u8],
+    body_out: @mutable [u8]
+) -> u8
+    requires dec.body_length <= body_out.length
+    ensures dec.body_length <= body_out.length
+    ensures result == MORE || result == INVALID || result == LIMIT
+    reaches none
+{
+    let already_done: bool8 = dec.status != MORE;
+    let err_st: u8 = match dec.status == LIMIT {
+        true -> LIMIT,
+        false -> INVALID
+    };
+    transition already_done {
+        true -> err_st,
+        false -> loop_chunk(dec, chunk, 0, body_out)
+    }
+
+    machine fail_dec(
+        d: @mutable StreamDecoder,
+        code: u8,
+        out: @mutable [u8]
+    ) -> u8
+        requires (code == INVALID || code == LIMIT) && d.body_length <= out.length
+        ensures d.body_length <= out.length && result == code
+    {
+        let bl: u64 = d.body_length;
+        d.status = code;
+        d.body_length = bl;
+        code
+    }
+
+    machine loop_chunk(
+        d: @mutable StreamDecoder,
+        src: @[u8],
+        pos: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires pos <= src.length && d.body_length <= out.length
+        ensures d.body_length <= out.length
+        ensures result == MORE || result == INVALID || result == LIMIT
+        terminates by src.length - pos
+    {
+        transition {
+            d.status == LIMIT -> LIMIT,
+            d.status != MORE -> INVALID,
+            pos == src.length -> MORE,
+            d.phase == STREAM_PHASE_HEADER -> step_header_byte(d, src, pos, out),
+            d.phase == STREAM_PHASE_HEADERS_PAYLOAD -> step_headers_payload(d, src, pos, out),
+            d.phase == STREAM_PHASE_DATA_PAYLOAD -> step_data_payload(d, src, pos, out),
+            d.phase == STREAM_PHASE_SKIP_PAYLOAD -> step_skip_payload(d, src, pos, out),
+            _ -> fail_dec(d, INVALID, out)
+        }
+    }
+
+    machine step_header_byte(
+        d: @mutable StreamDecoder,
+        src: @[u8],
+        pos: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires pos < src.length && d.body_length <= out.length
+        ensures d.body_length <= out.length
+        ensures result == MORE || result == INVALID || result == LIMIT
+        terminates by src.length - pos
+    {
+        let saved_blen: u64 = d.body_length;
+        let cur_vlen: u64 = d.varint_len;
+        let can_push: bool8 = cur_vlen < 16;
+        match can_push {
+            true -> {
+                d.varint_buf[cur_vlen] = src[pos];
+                d.varint_len = cur_vlen + 1;
+            },
+            false -> {}
+        };
+        let next_vlen: u64 = d.varint_len;
+        let kind: |quic|::Integer = match can_push && next_vlen <= 16 {
+            true -> |quic|::number(@d.varint_buf[0..next_vlen], 0),
+            false -> |quic|::Integer { .. }
+        };
+        let size: |quic|::Integer = match kind.width > 0 && kind.width <= next_vlen && next_vlen <= 16 {
+            true -> |quic|::number(@d.varint_buf[0..next_vlen], kind.width),
+            false -> |quic|::Integer { .. }
+        };
+        d.body_length = saved_blen;
+        let hdr_ready: bool8 = can_push && kind.width > 0 && size.width > 0 && kind.width + size.width == next_vlen;
+        let hdr_stuck: bool8 = !can_push || (next_vlen == 16 && !hdr_ready);
+        transition {
+            hdr_stuck -> fail_dec(d, INVALID, out),
+            !hdr_ready -> loop_chunk(d, src, pos + 1, out),
+            _ -> open_frame(d, kind.value, size.value, src, pos + 1, out)
+        }
+    }
+
+    machine open_frame(
+        d: @mutable StreamDecoder,
+        k: u64,
+        flen: u64,
+        src: @[u8],
+        next_pos: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires next_pos <= src.length && d.body_length <= out.length
+        ensures d.body_length <= out.length
+        ensures result == MORE || result == INVALID || result == LIMIT
+        terminates by src.length - next_pos
+    {
+        let saved_blen: u64 = d.body_length;
+        d.varint_len = 0;
+        let too_many_frames: bool8 = d.frame_count >= MAX_RESPONSE_FRAMES;
+        d.frame_count = d.frame_count +| 1;
+        d.frame_kind = k;
+        d.frame_remaining = flen;
+        let forbidden: bool8 = k == 2 || k == 6 || k == 8 || k == 9 || k == |h3f|::SETTINGS || k == |h3f|::GOAWAY || k == |h3f|::MAX_PUSH_ID || k == |h3f|::CANCEL_PUSH;
+        let bodyless: bool8 = d.is_head || d.status_code == 204u16 || d.status_code == 205u16 || d.status_code == 304u16;
+        let bad_data_state: bool8 = k == |h3f|::DATA && (!d.got_final_head || d.got_trailers || (bodyless && flen > 0));
+        let data_over: bool8 = k == |h3f|::DATA && !bad_data_state && flen > out.length - saved_blen;
+        let hdr_over: bool8 = k == |h3f|::HEADERS && flen > MAX_STREAM_HEADERS_BYTES;
+        let hdr_empty: bool8 = k == |h3f|::HEADERS && flen == 0;
+        let next_phase: u8 = match {
+            flen == 0 -> STREAM_PHASE_HEADER,
+            k == |h3f|::HEADERS -> STREAM_PHASE_HEADERS_PAYLOAD,
+            k == |h3f|::DATA -> STREAM_PHASE_DATA_PAYLOAD,
+            _ -> STREAM_PHASE_SKIP_PAYLOAD
+        };
+        d.phase = next_phase;
+        d.hdr_len = 0;
+        d.body_length = saved_blen;
+        transition {
+            too_many_frames || hdr_over || data_over -> fail_dec(d, LIMIT, out),
+            forbidden || bad_data_state || hdr_empty -> fail_dec(d, INVALID, out),
+            _ -> loop_chunk(d, src, next_pos, out)
+        }
+    }
+
+    machine step_headers_payload(
+        d: @mutable StreamDecoder,
+        src: @[u8],
+        pos: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires pos < src.length && d.body_length <= out.length
+        ensures d.body_length <= out.length
+        ensures result == MORE || result == INVALID || result == LIMIT
+        terminates by src.length - pos
+    {
+        let saved_blen: u64 = d.body_length;
+        let avail: u64 = src.length - pos;
+        let rem: u64 = d.frame_remaining;
+        let take: u64 = match avail <= rem {
+            true -> avail,
+            false -> rem
+        };
+        let cur_hlen: u64 = d.hdr_len;
+        let fits: bool8 = take > 0 && cur_hlen <= MAX_STREAM_HEADERS_BYTES && take <= MAX_STREAM_HEADERS_BYTES - cur_hlen;
+        let copied: bool8 = fits && |slice|::copy_bytes_range(@src[pos..(pos + take)], @mutable d.hdr_buf[..], 0, cur_hlen, take);
+        d.body_length = saved_blen;
+        match copied {
+            true -> {
+                d.hdr_len = cur_hlen + take;
+                d.frame_remaining = rem - take;
+            },
+            false -> {}
+        };
+        let done_hdr: bool8 = copied && d.frame_remaining == 0;
+        transition {
+            !copied -> fail_dec(d, INVALID, out),
+            done_hdr -> commit_headers(d, src, pos + take, out),
+            _ -> loop_chunk(d, src, pos + take, out)
+        }
+    }
+
+    machine commit_headers(
+        d: @mutable StreamDecoder,
+        src: @[u8],
+        next_pos: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires next_pos <= src.length && d.body_length <= out.length
+        ensures d.body_length <= out.length
+        ensures result == MORE || result == INVALID || result == LIMIT
+        terminates by src.length - next_pos
+    {
+        let saved_blen: u64 = d.body_length;
+        let hlen: u64 = match d.hdr_len <= MAX_STREAM_HEADERS_BYTES {
+            true -> d.hdr_len,
+            false -> 0
+        };
+        d.phase = STREAM_PHASE_HEADER;
+        d.hdr_len = 0;
+        mutable blk: |qpack|::Block;
+        let qst: |qpack|::Status = |qpack|::decode(@mutable blk, @d.hdr_buf[0..hlen]);
+        let q_ok: bool8 = qst in |qpack|::Status::Complete;
+        let q_lim: bool8 = qst in |qpack|::Status::Limit;
+        let was_final: bool8 = d.got_final_head;
+        let was_trailers: bool8 = d.got_trailers;
+        let hs: HeaderScan = match q_ok && !was_final {
+            true -> scan_response_headers(@blk),
+            false -> HeaderScan { .. }
+        };
+        let is_interim: bool8 = q_ok && !was_final && hs.ok && hs.status_code < 200u16;
+        let is_final: bool8 = q_ok && !was_final && hs.ok && hs.status_code >= 200u16 && hs.status_code <= 599u16;
+        let interim_limit: bool8 = is_interim && d.interim_count >= 8;
+        let is_trailer_ok: bool8 = q_ok && was_final && !was_trailers;
+        match {
+            is_trailer_ok -> {
+                d.got_trailers = true;
+            },
+            is_interim && !interim_limit -> {
+                d.interim_count = d.interim_count +| 1;
+            },
+            is_final -> {
+                d.got_final_head = true;
+                d.status_code = hs.status_code;
+                d.declared_length = hs.declared_length;
+                d.content_length = hs.content_length;
+                d.header_count = hs.header_count;
+            },
+            _ -> {}
+        };
+        d.body_length = saved_blen;
+        let good: bool8 = is_trailer_ok || (is_interim && !interim_limit) || is_final;
+        transition {
+            q_lim || interim_limit -> fail_dec(d, LIMIT, out),
+            !good -> fail_dec(d, INVALID, out),
+            _ -> loop_chunk(d, src, next_pos, out)
+        }
+    }
+
+    machine step_data_payload(
+        d: @mutable StreamDecoder,
+        src: @[u8],
+        pos: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires pos < src.length && d.body_length <= out.length
+        ensures d.body_length <= out.length
+        ensures result == MORE || result == INVALID || result == LIMIT
+        terminates by src.length - pos
+    {
+        let avail: u64 = src.length - pos;
+        let rem: u64 = d.frame_remaining;
+        let take: u64 = match avail <= rem {
+            true -> avail,
+            false -> rem
+        };
+        let cur_blen: u64 = d.body_length;
+        let fits: bool8 = take > 0 && take <= out.length - cur_blen;
+        let copied: bool8 = fits && |slice|::copy_bytes_range(@src[pos..(pos + take)], out, 0, cur_blen, take);
+        let next_blen: u64 = match copied {
+            true -> cur_blen + take,
+            false -> cur_blen
+        };
+        d.body_length = next_blen;
+        match copied {
+            true -> {
+                d.frame_remaining = rem - take;
+                match d.frame_remaining == 0 {
+                    true -> {
+                        d.phase = STREAM_PHASE_HEADER;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            !fits -> fail_dec(d, LIMIT, out),
+            !copied -> fail_dec(d, INVALID, out),
+            _ -> loop_chunk(d, src, pos + take, out)
+        }
+    }
+
+    machine step_skip_payload(
+        d: @mutable StreamDecoder,
+        src: @[u8],
+        pos: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires pos < src.length && d.body_length <= out.length
+        ensures d.body_length <= out.length
+        ensures result == MORE || result == INVALID || result == LIMIT
+        terminates by src.length - pos
+    {
+        let saved_blen: u64 = d.body_length;
+        let avail: u64 = src.length - pos;
+        let rem: u64 = d.frame_remaining;
+        let take: u64 = match avail <= rem {
+            true -> avail,
+            false -> rem
+        };
+        let ok: bool8 = take > 0;
+        match ok {
+            true -> {
+                d.frame_remaining = rem - take;
+                match d.frame_remaining == 0 {
+                    true -> {
+                        d.phase = STREAM_PHASE_HEADER;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        d.body_length = saved_blen;
+        transition !ok {
+            true -> fail_dec(d, INVALID, out),
+            false -> loop_chunk(d, src, pos + take, out)
+        }
+    }
+}
+
+public machine stream_decoder_finish(
+    dec: @mutable StreamDecoder
+) -> DecodedResponse
+    ensures result.status != OK || (result.status_code >= 200u16 && result.status_code <= 599u16)
+    ensures result.status != OK || !dec.is_head || result.body_length == 0
+    reaches none
+{
+    let is_head_req: bool8 = dec.is_head;
+    let blen: u64 = dec.body_length;
+    let bodyless: bool8 = is_head_req || dec.status_code == 204u16 || dec.status_code == 205u16 || dec.status_code == 304u16;
+    let cl_ok: bool8 = bodyless || !dec.declared_length || blen == dec.content_length;
+    let st_ok: bool8 = dec.status_code >= 200u16 && dec.status_code <= 599u16;
+    let head_ok: bool8 = !is_head_req || blen == 0;
+    let clean_eof: bool8 = dec.status == MORE && dec.phase == STREAM_PHASE_HEADER && dec.varint_len == 0 && dec.got_final_head && st_ok && cl_ok
+        && head_ok && !(bodyless && blen > 0);
+    let final_status: u8 = match {
+        clean_eof -> OK,
+        dec.status == LIMIT -> LIMIT,
+        _ -> INVALID
+    };
+    dec.status = final_status;
+    let out: DecodedResponse = match clean_eof {
+        true ->
+            DecodedResponse {
+                status: OK,
+                status_code: dec.status_code,
+                declared_length: dec.declared_length,
+                content_length: dec.content_length,
+                body_length: match is_head_req {
+                    true -> 0,
+                    false -> blen
+                },
+                interim_count: dec.interim_count,
+                header_count: dec.header_count
+            },
+        false -> DecodedResponse { status: final_status, .. }
+    };
+    out
 }

@@ -91,6 +91,7 @@ public data StreamState [copy] {
     # 12 reset_error: u64;
     # 13 recv_buf: [u8; 2048];
     # 14 recv_mask: [u8; 256];
+    # 15 recv_consumed: u64;
 }
 
 public data PathState [copy] {
@@ -174,6 +175,15 @@ public data ReadResult [copy] {
     # 1 ok: bool8;
     # 2 bytes_read: u64;
     # 3 fin: bool8;
+}
+
+public data ConsumeResult [copy] {
+    # 1 ok: bool8;
+    # 2 bytes_read: u64;
+    # 3 fin: bool8;
+    # 4 stream_max_data: u64;
+    # 5 conn_max_data: u64;
+    # 6 window_updated: bool8;
 }
 
 // =========================================================================
@@ -2224,12 +2234,18 @@ machine deliver_stream_frame(
         let prev_high: u64 = connection.streams[stream_slot].recv_highest;
         let has_fin: bool8 = connection.streams[stream_slot].recv_has_fin;
         let final_sz: u64 = connection.streams[stream_slot].recv_final_size;
-        let fits_buf: bool8 = stream_offset <= STREAM_BUF_CAP && payload.length <= STREAM_BUF_CAP - stream_offset;
+        let consumed: u64 = connection.streams[stream_slot].recv_consumed;
+        let cap_ok: bool8 = consumed <= 0x3fffffffffffffffu64 - STREAM_BUF_CAP;
+        let win_limit: u64 = match cap_ok {
+            true -> consumed + STREAM_BUF_CAP,
+            false -> 0
+        };
+        let fits_buf: bool8 = cap_ok && stream_offset <= win_limit && payload.length <= win_limit - stream_offset;
         let end_off: u64 = match fits_buf {
             true -> stream_offset + payload.length,
-            false -> STREAM_BUF_CAP + 1
+            false -> 0
         };
-        let delta: u64 = match end_off > prev_high {
+        let delta: u64 = match fits_buf && end_off > prev_high {
             true -> end_off - prev_high,
             false -> 0
         };
@@ -2243,13 +2259,15 @@ machine deliver_stream_frame(
             prev_high > st_max -> ERR_FLOW_CONTROL,
             end_off > st_max -> ERR_FLOW_CONTROL,
             !conn_ok -> ERR_FLOW_CONTROL,
-            _ -> write_and_advance(connection, stream_slot, stream_offset, end_off, delta, is_fin, payload)
+            _ -> write_and_advance(connection, stream_slot, consumed, win_limit, stream_offset, end_off, delta, is_fin, payload)
         }
     }
 
     machine write_and_advance(
         connection: @mutable Connection,
         stream_slot: u64,
+        recv_base: u64,
+        win_limit: u64,
         stream_offset: u64,
         end_off: u64,
         delta: u64,
@@ -2257,8 +2275,11 @@ machine deliver_stream_frame(
         payload: @[u8]
     ) -> u64
         requires stream_slot < MAX_STREAMS
-            && stream_offset <= STREAM_BUF_CAP
-            && payload.length <= STREAM_BUF_CAP - stream_offset
+            && recv_base == connection.streams[stream_slot].recv_consumed
+            && recv_base <= 0x3fffffffffffffffu64 - STREAM_BUF_CAP
+            && win_limit == recv_base + STREAM_BUF_CAP
+            && stream_offset <= win_limit
+            && payload.length <= win_limit - stream_offset
             && end_off == stream_offset + payload.length
         requires connection.streams[stream_slot].recv_highest <= connection.streams[stream_slot].recv_max_data
             && end_off <= connection.streams[stream_slot].recv_max_data
@@ -2284,19 +2305,25 @@ machine deliver_stream_frame(
         connection.streams[stream_slot].recv_highest = new_highest;
         connection.local_data_recv = connection.local_data_recv + delta;
         transition is_fin {
-            true -> finish_with_fin(connection, stream_slot, stream_offset, end_off, payload),
-            false -> finish_without_fin(connection, stream_slot, stream_offset, payload)
+            true -> finish_with_fin(connection, stream_slot, recv_base, win_limit, stream_offset, end_off, payload),
+            false -> finish_without_fin(connection, stream_slot, recv_base, win_limit, stream_offset, payload)
         }
     }
 
     machine finish_with_fin(
         connection: @mutable Connection,
         stream_slot: u64,
+        recv_base: u64,
+        win_limit: u64,
         stream_offset: u64,
         end_off: u64,
         payload: @[u8]
     ) -> u64
-        requires stream_slot < MAX_STREAMS && stream_offset <= STREAM_BUF_CAP && payload.length <= STREAM_BUF_CAP - stream_offset
+        requires stream_slot < MAX_STREAMS
+            && recv_base <= 0x3fffffffffffffffu64 - STREAM_BUF_CAP
+            && win_limit == recv_base + STREAM_BUF_CAP
+            && stream_offset <= win_limit
+            && payload.length <= win_limit - stream_offset
         requires connection.streams[stream_slot].recv_highest <= end_off
         ensures result == ERR_NONE
         ensures connection.last_now_ms == old(connection.last_now_ms)
@@ -2320,6 +2347,8 @@ machine deliver_stream_frame(
         copy_with_bitmap(
             connection,
             stream_slot,
+            recv_base,
+            win_limit,
             stream_offset,
             payload,
             0,
@@ -2333,17 +2362,23 @@ machine deliver_stream_frame(
             1u8,
             end_off
         );
-        advance_contiguous(connection, stream_slot, 1u8);
+        advance_contiguous(connection, stream_slot, recv_base, win_limit, 1u8);
         ERR_NONE
     }
 
     machine finish_without_fin(
         connection: @mutable Connection,
         stream_slot: u64,
+        recv_base: u64,
+        win_limit: u64,
         stream_offset: u64,
         payload: @[u8]
     ) -> u64
-        requires stream_slot < MAX_STREAMS && stream_offset <= STREAM_BUF_CAP && payload.length <= STREAM_BUF_CAP - stream_offset
+        requires stream_slot < MAX_STREAMS
+            && recv_base <= 0x3fffffffffffffffu64 - STREAM_BUF_CAP
+            && win_limit == recv_base + STREAM_BUF_CAP
+            && stream_offset <= win_limit
+            && payload.length <= win_limit - stream_offset
         requires !connection.streams[stream_slot].recv_has_fin
             || connection.streams[stream_slot].recv_highest <= connection.streams[stream_slot].recv_final_size
         ensures result == ERR_NONE
@@ -2371,6 +2406,8 @@ machine deliver_stream_frame(
         copy_with_bitmap(
             connection,
             stream_slot,
+            recv_base,
+            win_limit,
             stream_offset,
             payload,
             0,
@@ -2384,13 +2421,15 @@ machine deliver_stream_frame(
             saved_has_fin,
             saved_final_sz
         );
-        advance_contiguous(connection, stream_slot, saved_has_fin);
+        advance_contiguous(connection, stream_slot, recv_base, win_limit, saved_has_fin);
         ERR_NONE
     }
 
     machine copy_with_bitmap(
         connection: @mutable Connection,
         stream_slot: u64,
+        recv_base: u64,
+        win_limit: u64,
         stream_offset: u64,
         payload: @[u8],
         byte_index: u64,
@@ -2406,8 +2445,10 @@ machine deliver_stream_frame(
     )
         requires stream_slot < MAX_STREAMS
             && byte_index <= payload.length
-            && stream_offset <= STREAM_BUF_CAP
-            && payload.length <= STREAM_BUF_CAP - stream_offset
+            && recv_base <= 0x3fffffffffffffffu64 - STREAM_BUF_CAP
+            && win_limit == recv_base + STREAM_BUF_CAP
+            && stream_offset <= win_limit
+            && payload.length <= win_limit - stream_offset
         requires connection.last_now_ms == e_now && connection.bytes_in_flight == e_inflight && connection.peer_max_data == e_peer_max
         requires connection.local_max_data == e_local_max && connection.local_data_recv == e_local_recv
         requires connection.streams[stream_slot].recv_max_data == e_recv_max && connection.streams[stream_slot].recv_highest == e_recv_high
@@ -2426,6 +2467,8 @@ machine deliver_stream_frame(
                 copy_one_byte(
                     connection,
                     stream_slot,
+                    recv_base,
+                    win_limit,
                     stream_offset,
                     payload,
                     byte_index,
@@ -2445,6 +2488,8 @@ machine deliver_stream_frame(
     machine copy_one_byte(
         connection: @mutable Connection,
         stream_slot: u64,
+        recv_base: u64,
+        win_limit: u64,
         stream_offset: u64,
         payload: @[u8],
         byte_index: u64,
@@ -2458,7 +2503,12 @@ machine deliver_stream_frame(
         e_has_fin [erased]: u8,
         e_final_sz [erased]: u64
     )
-        requires stream_slot < MAX_STREAMS && byte_index < payload.length && stream_offset <= STREAM_BUF_CAP && payload.length <= STREAM_BUF_CAP - stream_offset
+        requires stream_slot < MAX_STREAMS
+            && byte_index < payload.length
+            && recv_base <= 0x3fffffffffffffffu64 - STREAM_BUF_CAP
+            && win_limit == recv_base + STREAM_BUF_CAP
+            && stream_offset <= win_limit
+            && payload.length <= win_limit - stream_offset
         requires connection.last_now_ms == e_now && connection.bytes_in_flight == e_inflight && connection.peer_max_data == e_peer_max
         requires connection.local_max_data == e_local_max && connection.local_data_recv == e_local_recv
         requires connection.streams[stream_slot].recv_max_data == e_recv_max && connection.streams[stream_slot].recv_highest == e_recv_high
@@ -2471,19 +2521,27 @@ machine deliver_stream_frame(
         ensures connection.streams[stream_slot].recv_final_size == e_final_sz
         terminates by payload.length - byte_index
     {
-        let dst_pos: u64 = stream_offset + byte_index;
-        connection.streams[stream_slot].recv_buf[dst_pos] = payload[byte_index];
-        let mask_byte: u64 = dst_pos / 8;
-        let bit: u8 = 1u8 << ((dst_pos % 8) as u8);
-        match mask_byte < STREAM_BITMAP_BYTES {
+        let abs_pos: u64 = stream_offset + byte_index;
+        match abs_pos >= recv_base {
             true -> {
-                connection.streams[stream_slot].recv_mask[mask_byte] = connection.streams[stream_slot].recv_mask[mask_byte] | bit;
+                let ring_pos: u64 = abs_pos % STREAM_BUF_CAP;
+                connection.streams[stream_slot].recv_buf[ring_pos] = payload[byte_index];
+                let mask_byte: u64 = ring_pos / 8;
+                let bit: u8 = 1u8 << ((ring_pos % 8) as u8);
+                match mask_byte < STREAM_BITMAP_BYTES {
+                    true -> {
+                        connection.streams[stream_slot].recv_mask[mask_byte] = connection.streams[stream_slot].recv_mask[mask_byte] | bit;
+                    },
+                    false -> {}
+                };
             },
             false -> {}
         };
         copy_with_bitmap(
             connection,
             stream_slot,
+            recv_base,
+            win_limit,
             stream_offset,
             payload,
             byte_index + 1,
@@ -2502,9 +2560,11 @@ machine deliver_stream_frame(
     machine advance_contiguous(
         connection: @mutable Connection,
         stream_slot: u64,
+        recv_base: u64,
+        win_limit: u64,
         e_has_fin [erased]: u8
     )
-        requires stream_slot < MAX_STREAMS
+        requires stream_slot < MAX_STREAMS && recv_base <= 0x3fffffffffffffffu64 - STREAM_BUF_CAP && win_limit == recv_base + STREAM_BUF_CAP
         requires (!connection.streams[stream_slot].recv_has_fin || e_has_fin == 1u8) && (connection.streams[stream_slot].recv_has_fin || e_has_fin == 0u8)
         ensures connection.last_now_ms == old(connection.last_now_ms)
         ensures connection.bytes_in_flight == old(connection.bytes_in_flight)
@@ -2515,39 +2575,44 @@ machine deliver_stream_frame(
         ensures connection.streams[stream_slot].recv_highest == old(connection.streams[stream_slot].recv_highest)
         ensures (!connection.streams[stream_slot].recv_has_fin || e_has_fin == 1u8) && (connection.streams[stream_slot].recv_has_fin || e_has_fin == 0u8)
         ensures connection.streams[stream_slot].recv_final_size == old(connection.streams[stream_slot].recv_final_size)
-        ensures connection.streams[stream_slot].recv_delivered <= STREAM_BUF_CAP
+        ensures connection.streams[stream_slot].recv_delivered <= win_limit
     {
-        let start_pos: u64 = match connection.streams[stream_slot].recv_delivered <= STREAM_BUF_CAP {
-            true -> connection.streams[stream_slot].recv_delivered,
-            false -> STREAM_BUF_CAP
+        let cur_del: u64 = connection.streams[stream_slot].recv_delivered;
+        let start_pos: u64 = match {
+            cur_del < recv_base -> recv_base,
+            cur_del > win_limit -> win_limit,
+            _ -> cur_del
         };
-        let next_pos: u64 = scan_bits(connection, stream_slot, start_pos);
+        let next_pos: u64 = scan_bits(connection, stream_slot, start_pos, win_limit);
         connection.streams[stream_slot].recv_delivered = next_pos;
     }
 
     machine scan_bits(
         connection: @Connection,
         stream_slot: u64,
-        pos: u64
+        pos: u64,
+        win_limit: u64
     ) -> u64
-        requires stream_slot < MAX_STREAMS && pos <= STREAM_BUF_CAP
-        ensures result <= STREAM_BUF_CAP
-        terminates by STREAM_BUF_CAP - pos
+        requires stream_slot < MAX_STREAMS && pos <= win_limit
+        ensures result <= win_limit
+        terminates by win_limit - pos
     {
-        let mask_byte: u64 = pos / 8;
-        let present: bool8 = match pos < STREAM_BUF_CAP && mask_byte < STREAM_BITMAP_BYTES {
-            true -> (connection.streams[stream_slot].recv_mask[mask_byte] & (1u8 << ((pos % 8) as u8))) != 0,
+        let ring_pos: u64 = pos % STREAM_BUF_CAP;
+        let mask_byte: u64 = ring_pos / 8;
+        let present: bool8 = match pos < win_limit && mask_byte < STREAM_BITMAP_BYTES {
+            true -> (connection.streams[stream_slot].recv_mask[mask_byte] & (1u8 << ((ring_pos % 8) as u8))) != 0,
             false -> false
         };
         transition {
-            pos >= STREAM_BUF_CAP -> STREAM_BUF_CAP,
+            pos >= win_limit -> win_limit,
             !present -> pos,
-            _ -> scan_bits(connection, stream_slot, pos + 1)
+            _ -> scan_bits(connection, stream_slot, pos + 1, win_limit)
         }
     }
 }
 
-// Read contiguous, ordered received bytes from `stream_id` starting at `from_offset`.
+// Read contiguous, ordered received bytes from `stream_id` starting at `from_offset`
+// without advancing `recv_consumed` (non-destructive peek within the active 2 KiB window).
 public machine read_stream(
     conn: @Connection,
     stream_id: u64,
@@ -2563,6 +2628,30 @@ public machine read_stream(
         false -> copy_ready(conn, slot, from_offset, dst)
     }
 
+    machine copy_ring_out(
+        connection: @Connection,
+        stream_slot: u64,
+        from_off: u64,
+        take: u64,
+        out: @mutable [u8],
+        idx: u64
+    )
+        requires stream_slot < MAX_STREAMS && take <= out.length && idx <= take
+        terminates by take - idx
+    {
+        match idx < take {
+            true -> {
+                let ring_pos: u64 = (from_off +| idx) % STREAM_BUF_CAP;
+                out[idx] = connection.streams[stream_slot].recv_buf[ring_pos];
+            },
+            false -> {}
+        };
+        transition idx >= take {
+            true -> {},
+            false -> copy_ring_out(connection, stream_slot, from_off, take, out, idx + 1)
+        }
+    }
+
     machine copy_ready(
         connection: @Connection,
         stream_slot: u64,
@@ -2572,11 +2661,10 @@ public machine read_stream(
         requires stream_slot < MAX_STREAMS
         ensures result.bytes_read <= out.length
     {
-        let delivered: u64 = match connection.streams[stream_slot].recv_delivered <= STREAM_BUF_CAP {
-            true -> connection.streams[stream_slot].recv_delivered,
-            false -> STREAM_BUF_CAP
-        };
-        let avail: u64 = match from_off <= delivered {
+        let base: u64 = connection.streams[stream_slot].recv_consumed;
+        let delivered: u64 = connection.streams[stream_slot].recv_delivered;
+        let valid_win: bool8 = from_off >= base && delivered >= from_off && delivered - base <= STREAM_BUF_CAP;
+        let avail: u64 = match valid_win {
             true -> delivered - from_off,
             false -> 0
         };
@@ -2584,15 +2672,135 @@ public machine read_stream(
             true -> avail,
             false -> out.length
         };
-        let copied: bool8 = take == 0 || |slice|::copy_range::<u8>(@connection.streams[stream_slot].recv_buf[..], out, from_off, 0, take);
+        copy_ring_out(connection, stream_slot, from_off, take, out, 0);
         let fin_reached: bool8 = connection.streams[stream_slot].recv_has_fin && (from_off +| take) >= connection.streams[stream_slot].recv_final_size;
-        ReadResult {
-            ok: copied,
-            bytes_read: match copied {
-                true -> take,
-                false -> 0
+        ReadResult { ok: true, bytes_read: take, fin: fin_reached }
+    }
+}
+
+// Drain contiguous, ordered received bytes from `stream_id` starting at `recv_consumed`,
+// clearing consumed ring slots and advancing both `recv_max_data` and `local_max_data`
+// so callers can emit RFC 9000 MAX_STREAM_DATA / MAX_DATA flow-control updates and stream
+// arbitrarily large (>2 KiB) payloads through bounded 2 KiB ring storage.
+public machine consume_stream(
+    conn: @mutable Connection,
+    stream_id: u64,
+    dst: @mutable [u8]
+) -> ConsumeResult
+    ensures result.bytes_read <= dst.length
+    ensures conn.local_max_data >= old(conn.local_max_data)
+    ensures conn.local_data_recv == old(conn.local_data_recv)
+    ensures conn.peer_max_data == old(conn.peer_max_data)
+    ensures conn.bytes_in_flight == old(conn.bytes_in_flight)
+    reaches none
+{
+    let slot: u64 = find_stream_slot(conn, stream_id, 0);
+    transition slot >= MAX_STREAMS {
+        true -> ConsumeResult { .. },
+        false -> drain_slot(conn, slot, dst)
+    }
+
+    machine drain_ring(
+        c: @mutable Connection,
+        sidx: u64,
+        base: u64,
+        take: u64,
+        out: @mutable [u8],
+        idx: u64,
+        e_local_max [erased]: u64,
+        e_local_recv [erased]: u64,
+        e_peer_max [erased]: u64,
+        e_inflight [erased]: u64
+    )
+        requires sidx < MAX_STREAMS && take <= out.length && idx <= take
+        requires c.local_max_data == e_local_max && c.local_data_recv == e_local_recv && c.peer_max_data == e_peer_max && c.bytes_in_flight == e_inflight
+        ensures c.local_max_data == e_local_max && c.local_data_recv == e_local_recv && c.peer_max_data == e_peer_max && c.bytes_in_flight == e_inflight
+        terminates by take - idx
+    {
+        match idx < take {
+            true -> {
+                let ring_pos: u64 = (base +| idx) % STREAM_BUF_CAP;
+                out[idx] = c.streams[sidx].recv_buf[ring_pos];
+                let mask_byte: u64 = ring_pos / 8;
+                let clear_mask: u8 = 0xffu8 ^ (1u8 << ((ring_pos % 8) as u8));
+                match mask_byte < STREAM_BITMAP_BYTES {
+                    true -> {
+                        c.streams[sidx].recv_mask[mask_byte] = c.streams[sidx].recv_mask[mask_byte] & clear_mask;
+                    },
+                    false -> {}
+                };
             },
-            fin: fin_reached
+            false -> {}
+        };
+        transition idx >= take {
+            true -> {},
+            false -> drain_ring(c, sidx, base, take, out, idx + 1, e_local_max, e_local_recv, e_peer_max, e_inflight)
+        }
+    }
+
+    machine drain_slot(
+        c: @mutable Connection,
+        sidx: u64,
+        out: @mutable [u8]
+    ) -> ConsumeResult
+        requires sidx < MAX_STREAMS
+        ensures result.bytes_read <= out.length
+        ensures c.local_max_data >= old(c.local_max_data)
+        ensures c.local_data_recv == old(c.local_data_recv)
+        ensures c.peer_max_data == old(c.peer_max_data)
+        ensures c.bytes_in_flight == old(c.bytes_in_flight)
+    {
+        let base: u64 = c.streams[sidx].recv_consumed;
+        let delivered: u64 = c.streams[sidx].recv_delivered;
+        let avail: u64 = match delivered >= base && delivered - base <= STREAM_BUF_CAP {
+            true -> delivered - base,
+            false -> 0
+        };
+        let take: u64 = match avail <= out.length {
+            true -> avail,
+            false -> out.length
+        };
+        let e_local_max: u64 = c.local_max_data;
+        let e_local_recv: u64 = c.local_data_recv;
+        let e_peer_max: u64 = c.peer_max_data;
+        let e_inflight: u64 = c.bytes_in_flight;
+        drain_ring(c, sidx, base, take, out, 0, e_local_max, e_local_recv, e_peer_max, e_inflight);
+        let new_base: u64 = base +| take;
+        c.streams[sidx].recv_consumed = new_base;
+        let max_varint: u64 = 0x3fffffffffffffffu64;
+        let win_sz: u64 = match c.default_stream_window > 0 && c.default_stream_window <= STREAM_BUF_CAP {
+            true -> c.default_stream_window,
+            false -> STREAM_BUF_CAP
+        };
+        let want_st_max: u64 = match new_base <= max_varint - win_sz {
+            true -> new_base + win_sz,
+            false -> max_varint
+        };
+        let old_st_max: u64 = c.streams[sidx].recv_max_data;
+        let can_slide: bool8 = take > 0 && !c.streams[sidx].recv_has_fin && want_st_max > old_st_max;
+        let bump: u64 = match can_slide {
+            true -> want_st_max - old_st_max,
+            false -> 0
+        };
+        match bump > 0 {
+            true -> {
+                c.streams[sidx].recv_max_data = want_st_max;
+            },
+            false -> {}
+        };
+        let bumped_conn_max: u64 = match bump > 0 && e_local_max <= max_varint - bump {
+            true -> e_local_max + bump,
+            false -> e_local_max
+        };
+        c.local_max_data = bumped_conn_max;
+        let fin_reached: bool8 = c.streams[sidx].recv_has_fin && new_base >= c.streams[sidx].recv_final_size;
+        ConsumeResult {
+            ok: true,
+            bytes_read: take,
+            fin: fin_reached,
+            stream_max_data: c.streams[sidx].recv_max_data,
+            conn_max_data: c.local_max_data,
+            window_updated: bump > 0
         }
     }
 }

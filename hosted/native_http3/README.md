@@ -26,9 +26,14 @@
    and UTC time; drives pure-Omega QUIC + TLS 1.3 handshake (`clients/quic_native`)
    with Retry and Version Negotiation; sends HTTP/3 control stream (Stream 2).
 3. **`send(state, handle, method, url, extra_headers, body, response_body, win)`**
-   — encodes RFC 9114 + static QPACK requests (`protocols/http3/client.omg`),
-   transmits 1-RTT STREAM frames, decodes responses (skipping 1xx and grease
-   frames, enforcing `HEAD`/204/205/304 and `Content-Length`), and retires each
+   — encodes RFC 9114 + static QPACK request prefixes (`protocols/http3/client.omg::encode_request_prefix`),
+   streams arbitrary uploads (up to 64 KiB) across 900B 1-RTT QUIC `STREAM`
+   frames with non-blocking ACK draining while honoring peer-negotiated RFC 9000
+   transport parameters (`0x04`/`0x06`/`0x07`), streams arbitrary responses
+   (up to 64 KiB) directly through `stack/quic`'s sliding-window 2 KiB ring into
+   `response_body` via `protocols/http3/client.omg::StreamDecoder` while emitting
+   live RFC 9000 `MAX_DATA` + `MAX_STREAM_DATA` window updates, skips 1xx/grease
+   frames, enforces `HEAD`/204/205/304 and `Content-Length`, and retires each
    completed stream slot via `clients/quic_native::retire_stream` so one
    connection runs sequential streams `0, 4, 8, 12, 16, 20, ...`.
 4. **`open_0rtt(...)`** — resumes with a server-issued `ResumptionTicket`
@@ -44,4 +49,5 @@
 - Static verification: `omega --check --verify hosted/native_http3/build.omg`
 - Live independent peer verification: `make -f tests/native_http3/Makefile check`
   (static ELF verified against local `aioquic` HTTP/3 servers over 2-cert
-  ECDSA P-256 and RSA-2048 chains under `ulimit -s 3072`).
+  ECDSA P-256 and RSA-2048 chains including 24 KiB streaming downloads and
+  16 KiB streaming uploads/echoes under `ulimit -s 3072`).

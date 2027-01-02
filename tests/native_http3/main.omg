@@ -946,6 +946,111 @@ machine run_rsa_suite(
     }
 }
 
+machine fill_stream_bytes(
+    buf: @mutable [u8],
+    mul: u64,
+    add: u64,
+    idx: u64
+)
+    requires idx <= buf.length
+    terminates by buf.length - idx
+{
+    match idx < buf.length {
+        true -> {
+            buf[idx] = (((idx *| mul) +| add) & 255) as u8;
+        },
+        false -> {}
+    };
+    transition idx >= buf.length {
+        true -> {},
+        false -> fill_stream_bytes(buf, mul, add, idx + 1)
+    }
+}
+
+machine verify_stream_bytes(
+    buf: @[u8],
+    mul: u64,
+    add: u64,
+    idx: u64
+) -> bool8
+    requires idx <= buf.length
+    terminates by buf.length - idx
+{
+    let mismatch: bool8 = idx < buf.length && buf[idx] != ((((idx *| mul) +| add) & 255) as u8);
+    transition {
+        idx >= buf.length -> true,
+        mismatch -> false,
+        _ -> verify_stream_bytes(buf, mul, add, idx + 1)
+    }
+}
+
+machine run_streaming_suite(
+    port_main: u16,
+    ca_pub: @[u8; 65],
+    utc_now: i64
+) -> i32
+    blocks?
+{
+    let peer: |net|::EndpointAddress = |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_main);
+    let win: |h3|::Window = |h3|::window(|h3|::Options { total_ms: 15000u32, quic_version: |h3|::QUIC_V1, request_key_update: false });
+    let pol: |h3|::SecurityPolicy = make_policy(ca_pub, 0x91u8, utc_now);
+    let empty: [u8; 0] = [];
+    mutable state: |h3|::SessionState;
+    mutable u_large_buf: [u8; 160];
+    let u_large: u64 = format_url("https://", "app.native.test", port_main, "/large", @mutable u_large_buf);
+    mutable u_echo_buf: [u8; 160];
+    let u_echo: u64 = format_url("https://", "app.native.test", port_main, "/echo", @mutable u_echo_buf);
+
+    let opened: |h3|::Opened = blocks? |h3|::open(@mutable state, @u_large_buf[0..u_large], peer, "app.native.test", port_main, @pol, win);
+    let open_ok: bool8 = opened.outcome == |h3|::OK;
+
+    // 1. Stream 0: Download 24,576 bytes (12x 2 KiB QUIC ring + crossing 16,383B initial_max_data!)
+    mutable dl_buf: [u8; 24576];
+    let r_dl: |h3|::Response = match open_ok {
+        true -> blocks? |h3|::send(@mutable state, @opened.handle, "GET", @u_large_buf[0..u_large], "", @empty[..], @mutable dl_buf[..], win),
+        false -> |h3|::Response { outcome: |h3|::CONNECT_FAILED, .. }
+    };
+    let ok_dl: bool8 = r_dl.outcome == |h3|::OK && r_dl.status == 200u16 && r_dl.stream_id == 0 && r_dl.length == 24576 && verify_stream_bytes(
+        @dl_buf[..],
+        37,
+        11,
+        0
+    );
+
+    // 2. Stream 4 (same persistent connection!): Upload 16,384 bytes and receive 16,384 echoed bytes!
+    mutable up_buf: [u8; 16384];
+    fill_stream_bytes(@mutable up_buf[..], 53, 19, 0);
+    mutable echo_out: [u8; 16384];
+    let r_up: |h3|::Response = match ok_dl {
+        true -> blocks? |h3|::send(@mutable state, @opened.handle, "POST", @u_echo_buf[0..u_echo], "", @up_buf[..], @mutable echo_out[..], win),
+        false -> |h3|::Response { outcome: |h3|::CONNECT_FAILED, .. }
+    };
+    let ok_up: bool8 = r_up.outcome == |h3|::OK && r_up.status == 200u16 && r_up.stream_id == 4 && r_up.length == 16384 && verify_stream_bytes(
+        @echo_out[..],
+        53,
+        19,
+        0
+    );
+
+    // 3. Stream 8: Caller response buffer too small (4,096 < 24,576) -> fail-closed LIMIT!
+    mutable small_buf: [u8; 4096];
+    let r_lim: |h3|::Response = match ok_up {
+        true -> blocks? |h3|::send(@mutable state, @opened.handle, "GET", @u_large_buf[0..u_large], "", @empty[..], @mutable small_buf[..], win),
+        false -> |h3|::Response { outcome: |h3|::CONNECT_FAILED, .. }
+    };
+    let ok_lim: bool8 = r_lim.outcome == |h3|::LIMIT && r_lim.length == 0;
+
+    blocks? |h3|::close(@mutable state, opened.handle);
+
+    transition {
+        !open_ok -> 70,
+        !ok_dl -> 71,
+        !ok_up -> 72,
+        !ok_lim -> 73,
+        _ -> 0
+    }
+}
+
 public machine main()
     blocks?
     terminates?
@@ -988,5 +1093,9 @@ public machine main()
         true -> blocks? run_rsa_suite(p_rsa as u16, @rsa_ca, @rsa_wrong, utc_u as i64),
         false -> c1
     };
-    |proc|::ProcessExit::exit_process(c2);
+    let c3: i32 = match c2 == 0 && args_ok && utc_u <= 4000000000 {
+        true -> blocks? run_streaming_suite(p_main as u16, @ca_pub, utc_u as i64),
+        false -> c2
+    };
+    |proc|::ProcessExit::exit_process(c3);
 }
