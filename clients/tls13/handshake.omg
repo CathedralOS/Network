@@ -94,6 +94,12 @@ public const ERR_BAD_CERT_VERIFY: u8 = 8;
 public const ERR_CERT_EXPIRED: u8 = 9;
 public const ERR_PQ_DOWNGRADE: u8 = 10;
 
+// Server ALPN negotiation policy
+public const SERVER_ALPN_NONE: u8 = 0;
+public const SERVER_ALPN_H1: u8 = 1;
+public const SERVER_ALPN_H2: u8 = 2;
+public const SERVER_ALPN_H2_OR_H1: u8 = 3;
+
 public data Connection
     requires self.require_cert == 0u8 || self.has_trusted_ca == 1u8 || self.state < STATE_WAIT_CV || self.state > STATE_ESTABLISHED
     requires self.has_trusted_ca == 0u8
@@ -121,6 +127,7 @@ public data Connection
     has_x25519_share: u8;
     has_p256_share: u8;
     has_p384_share: u8;
+    server_alpn_mode: u8;
     negotiated_group: u16;
     offered_cipher: u16;
     cipher_suite: u16;
@@ -3735,10 +3742,56 @@ data ClientHelloExtScan {
     has_p256: bool8;
     has_p384: bool8;
     has_pq: bool8;
+    alpn_has_h2: bool8;
+    alpn_has_h1: bool8;
     peer_pub: [u8; 32];
     peer_p256_pub: [u8; 65];
     peer_p384_pub: [u8; 97];
     pq_client_share: [u8; 1216];
+}
+
+machine scan_alpn_protocols(
+    bytes: @[u8],
+    pos: u64,
+    end: u64,
+    out: @mutable ClientHelloExtScan,
+    fuel: u64
+) -> bool8
+    requires pos <= end && end <= bytes.length
+    terminates by fuel
+    reaches none
+{
+    let have1: bool8 = pos < end;
+    let plen: u64 = match have1 {
+        true -> bytes[pos] as u64,
+        false -> 0
+    };
+    let valid_entry: bool8 = have1 && plen > 0 && plen <= end - (pos + 1);
+    let pstart: u64 = match have1 {
+        true -> pos + 1,
+        false -> end
+    };
+    let next_pos: u64 = match valid_entry {
+        true -> pstart + plen,
+        false -> end
+    };
+    match valid_entry && plen == 2 && bytes[pstart] == 104u8 && bytes[pstart + 1] == 50u8 {
+        true -> {
+            out.alpn_has_h2 = true;
+        },
+        false -> {}
+    };
+    match valid_entry && plen == 8 && |slice|::bytes_equal(@bytes[pstart..next_pos], "http/1.1") {
+        true -> {
+            out.alpn_has_h1 = true;
+        },
+        false -> {}
+    };
+    transition {
+        pos == end -> true,
+        !valid_entry || fuel == 0 -> false,
+        _ -> scan_alpn_protocols(bytes, next_pos, end, out, fuel - 1)
+    }
 }
 
 machine scan_supported_versions_list(
@@ -3879,7 +3932,11 @@ machine scan_client_hello_exts(
             true -> 2 + (get_u16(b, bstart) as u64) == elen_v && scan_client_key_shares(b, bstart + 2, next_pos, dst, 16),
             false -> true
         };
-        transition ks_valid {
+        let alpn_valid: bool8 = match etype_v == 0x0010u16 && elen_v >= 2 {
+            true -> 2 + (get_u16(b, bstart) as u64) == elen_v && scan_alpn_protocols(b, bstart + 2, next_pos, dst, 16),
+            false -> true
+        };
+        transition ks_valid && alpn_valid {
             false -> set_ok(dst, false),
             true -> scan_client_hello_exts(b, next_pos, end_v, dst, rem_fuel - 1)
         }
@@ -4033,6 +4090,22 @@ machine server_accept_ch_core(
     match ok4 {
         true -> scan_client_hello_exts(hs, ext_start, hs.length, @mutable scan, 32),
         false -> {}
+    };
+    let pick_h2: bool8 = ok4 && scan.ok && scan.alpn_has_h2 && (c.server_alpn_mode == SERVER_ALPN_H2 || c.server_alpn_mode == SERVER_ALPN_H2_OR_H1);
+    let pick_h1: bool8 = ok4 && scan.ok && !pick_h2 && scan.alpn_has_h1 && (c.server_alpn_mode == SERVER_ALPN_H1 || c.server_alpn_mode == SERVER_ALPN_H2_OR_H1);
+    match {
+        pick_h2 -> {
+            c.negotiated_alpn[0] = 104u8;
+            c.negotiated_alpn[1] = 50u8;
+            c.negotiated_alpn_len = 2;
+        },
+        pick_h1 -> {
+            _ = |slice|::copy_range::<u8>("http/1.1", @mutable c.negotiated_alpn[..], 0, 0, 8);
+            c.negotiated_alpn_len = 8;
+        },
+        _ -> {
+            c.negotiated_alpn_len = 0;
+        }
     };
     let use_pq: bool8 = ok4 && pq_err == ERR_NONE && has_pq_encap && scan.ok && scan.has_tls13 && scan.has_pq;
     let pq_missing: bool8 = ok4 && pq_err == ERR_NONE && require_pq && scan.ok && scan.has_tls13 && !use_pq;
@@ -4373,6 +4446,46 @@ machine server_accept_ch_core(
     }
 }
 
+// Shared helper: write RFC 8446 §4.3.1 EncryptedExtensions with optional RFC 7301 ALPN.
+machine write_server_encrypted_extensions(
+    flight2: @mutable [u8],
+    c: @Connection
+) -> u64
+    requires flight2.length >= 45
+    ensures result >= 6 && result <= 45
+    reaches none
+{
+    let n: u64 = c.negotiated_alpn_len;
+    let use_alpn: bool8 = n > 0 && n <= 32;
+    let ee_len: u64 = match use_alpn {
+        false -> {
+            flight2[0] = HS_ENCRYPTED_EXTENSIONS;
+            flight2[1] = 0u8;
+            flight2[2] = 0u8;
+            flight2[3] = 2u8;
+            flight2[4] = 0u8;
+            flight2[5] = 0u8;
+            6
+        },
+        true -> {
+            let plist_len: u64 = 1 + n;
+            let ext_data_len: u64 = 2 + plist_len;
+            let exts_len: u64 = 4 + ext_data_len;
+            let body_len: u64 = 2 + exts_len;
+            flight2[0] = HS_ENCRYPTED_EXTENSIONS;
+            put_u24(flight2, 1, body_len);
+            put_u16(flight2, 4, exts_len as u16);
+            put_u16(flight2, 6, 0x0010u16);
+            put_u16(flight2, 8, ext_data_len as u16);
+            put_u16(flight2, 10, plist_len as u16);
+            flight2[12] = n as u8;
+            _ = |slice|::copy_range::<u8>(@c.negotiated_alpn[0..n], flight2, 0, 13, n);
+            13 + n
+        }
+    };
+    ee_len
+}
+
 // Shared helper: encrypt Server EncryptedExtensions + Finished after ServerHello.
 machine server_finish_unauth_flight(
     c: @mutable Connection,
@@ -4389,32 +4502,31 @@ machine server_finish_unauth_flight(
         || ((c.state == STATE_WAIT_FINISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
     reaches none
 {
-    let ee: [u8; 6] = [HS_ENCRYPTED_EXTENSIONS, 0u8, 0u8, 2u8, 0u8, 0u8];
-    update_transcripts(c, @ee[..]);
+    mutable flight2: [u8; 128];
+    let ee_len: u64 = write_server_encrypted_extensions(@mutable flight2[..], c);
+    update_transcripts(c, @flight2[0..ee_len]);
 
-    mutable flight2: [u8; 64];
-    _ = |slice|::copy_range::<u8>(@ee[..], @mutable flight2[..], 0, 0, 6);
-    flight2[6] = HS_FINISHED;
-    flight2[7] = 0u8;
-    flight2[8] = 0u8;
+    flight2[ee_len] = HS_FINISHED;
+    flight2[ee_len + 1] = 0u8;
+    flight2[ee_len + 2] = 0u8;
     let total_f2: u64 = match c.cipher_suite == CIPHER_AES_256_GCM_SHA384 {
         true -> {
             let th_sf48: [u8; 48] = |kdf384|::hasher_digest(@c.transcript384);
             let sf_mac48: [u8; 48] = compute_finished_mac384(@c.server_hs_secret384, @th_sf48);
-            flight2[9] = 48u8;
-            _ = |slice|::copy_range::<u8>(@sf_mac48[..], @mutable flight2[..], 0, 10, 48);
-            58
+            flight2[ee_len + 3] = 48u8;
+            _ = |slice|::copy_range::<u8>(@sf_mac48[..], @mutable flight2[..], 0, ee_len + 4, 48);
+            ee_len + 52
         },
         false -> {
             let th_sf: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
             let sf_mac: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_sf);
-            flight2[9] = 32u8;
-            _ = |slice|::copy_range::<u8>(@sf_mac[..], @mutable flight2[..], 0, 10, 32);
-            42
+            flight2[ee_len + 3] = 32u8;
+            _ = |slice|::copy_range::<u8>(@sf_mac[..], @mutable flight2[..], 0, ee_len + 4, 32);
+            ee_len + 36
         }
     };
 
-    update_transcripts(c, @flight2[6..total_f2]);
+    update_transcripts(c, @flight2[ee_len..total_f2]);
     derive_app_secrets(c);
 
     let enc_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @flight2[0..total_f2], @mutable dst[sh_rec_len..]);
@@ -4455,26 +4567,21 @@ machine server_finish_ed25519_flight(
     mutable flight2: [u8; 2560];
     let is_384: bool8 = c.cipher_suite == CIPHER_AES_256_GCM_SHA384;
 
-    flight2[0] = HS_ENCRYPTED_EXTENSIONS;
-    flight2[1] = 0u8;
-    flight2[2] = 0u8;
-    flight2[3] = 2u8;
-    flight2[4] = 0u8;
-    flight2[5] = 0u8;
-    update_transcripts(c, @flight2[0..6]);
+    let ee_len: u64 = write_server_encrypted_extensions(@mutable flight2[..], c);
+    update_transcripts(c, @flight2[0..ee_len]);
 
     let cert_entry_len: u64 = 3 + cert_der.length + 2;
     let cert_body_len: u64 = 1 + 3 + cert_entry_len;
     let cert_msg_len: u64 = 4 + cert_body_len;
-    flight2[6] = HS_CERTIFICATE;
-    put_u24(@mutable flight2[..], 7, cert_body_len);
-    flight2[10] = 0u8;
-    put_u24(@mutable flight2[..], 11, cert_entry_len);
-    put_u24(@mutable flight2[..], 14, cert_der.length);
-    _ = |slice|::copy_range::<u8>(cert_der, @mutable flight2[..], 0, 17, cert_der.length);
-    put_u16(@mutable flight2[..], 17 + cert_der.length, 0u16);
-    let cv_off: u64 = 6 + cert_msg_len;
-    update_transcripts(c, @flight2[6..cv_off]);
+    flight2[ee_len] = HS_CERTIFICATE;
+    put_u24(@mutable flight2[..], ee_len + 1, cert_body_len);
+    flight2[ee_len + 4] = 0u8;
+    put_u24(@mutable flight2[..], ee_len + 5, cert_entry_len);
+    put_u24(@mutable flight2[..], ee_len + 8, cert_der.length);
+    _ = |slice|::copy_range::<u8>(cert_der, @mutable flight2[..], 0, ee_len + 11, cert_der.length);
+    put_u16(@mutable flight2[..], ee_len + 11 + cert_der.length, 0u16);
+    let cv_off: u64 = ee_len + cert_msg_len;
+    update_transcripts(c, @flight2[ee_len..cv_off]);
 
     let cv_sig: [u8; 64] = match is_384 {
         true -> {
@@ -4536,6 +4643,7 @@ machine server_finish_ed25519_flight(
 }
 
 // Shared helper: encrypt Server EncryptedExtensions + Certificate + ECDSA P-256 (0x0403) CertificateVerify + Finished.
+
 machine server_finish_p256_flight(
     c: @mutable Connection,
     leaf_scalar: @[u8; 32],
@@ -4557,26 +4665,21 @@ machine server_finish_p256_flight(
     mutable flight2: [u8; 2560];
     let is_384: bool8 = c.cipher_suite == CIPHER_AES_256_GCM_SHA384;
 
-    flight2[0] = HS_ENCRYPTED_EXTENSIONS;
-    flight2[1] = 0u8;
-    flight2[2] = 0u8;
-    flight2[3] = 2u8;
-    flight2[4] = 0u8;
-    flight2[5] = 0u8;
-    update_transcripts(c, @flight2[0..6]);
+    let ee_len: u64 = write_server_encrypted_extensions(@mutable flight2[..], c);
+    update_transcripts(c, @flight2[0..ee_len]);
 
     let cert_entry_len: u64 = 3 + cert_der.length + 2;
     let cert_body_len: u64 = 1 + 3 + cert_entry_len;
     let cert_msg_len: u64 = 4 + cert_body_len;
-    flight2[6] = HS_CERTIFICATE;
-    put_u24(@mutable flight2[..], 7, cert_body_len);
-    flight2[10] = 0u8;
-    put_u24(@mutable flight2[..], 11, cert_entry_len);
-    put_u24(@mutable flight2[..], 14, cert_der.length);
-    _ = |slice|::copy_range::<u8>(cert_der, @mutable flight2[..], 0, 17, cert_der.length);
-    put_u16(@mutable flight2[..], 17 + cert_der.length, 0u16);
-    let cv_off: u64 = 6 + cert_msg_len;
-    update_transcripts(c, @flight2[6..cv_off]);
+    flight2[ee_len] = HS_CERTIFICATE;
+    put_u24(@mutable flight2[..], ee_len + 1, cert_body_len);
+    flight2[ee_len + 4] = 0u8;
+    put_u24(@mutable flight2[..], ee_len + 5, cert_entry_len);
+    put_u24(@mutable flight2[..], ee_len + 8, cert_der.length);
+    _ = |slice|::copy_range::<u8>(cert_der, @mutable flight2[..], 0, ee_len + 11, cert_der.length);
+    put_u16(@mutable flight2[..], ee_len + 11 + cert_der.length, 0u16);
+    let cv_off: u64 = ee_len + cert_msg_len;
+    update_transcripts(c, @flight2[ee_len..cv_off]);
 
     let cv_digest: [u8; 32] = match is_384 {
         true -> {
@@ -4670,26 +4773,21 @@ machine server_finish_p384_flight(
     mutable flight2: [u8; 2560];
     let is_384: bool8 = c.cipher_suite == CIPHER_AES_256_GCM_SHA384;
 
-    flight2[0] = HS_ENCRYPTED_EXTENSIONS;
-    flight2[1] = 0u8;
-    flight2[2] = 0u8;
-    flight2[3] = 2u8;
-    flight2[4] = 0u8;
-    flight2[5] = 0u8;
-    update_transcripts(c, @flight2[0..6]);
+    let ee_len: u64 = write_server_encrypted_extensions(@mutable flight2[..], c);
+    update_transcripts(c, @flight2[0..ee_len]);
 
     let cert_entry_len: u64 = 3 + cert_der.length + 2;
     let cert_body_len: u64 = 1 + 3 + cert_entry_len;
     let cert_msg_len: u64 = 4 + cert_body_len;
-    flight2[6] = HS_CERTIFICATE;
-    put_u24(@mutable flight2[..], 7, cert_body_len);
-    flight2[10] = 0u8;
-    put_u24(@mutable flight2[..], 11, cert_entry_len);
-    put_u24(@mutable flight2[..], 14, cert_der.length);
-    _ = |slice|::copy_range::<u8>(cert_der, @mutable flight2[..], 0, 17, cert_der.length);
-    put_u16(@mutable flight2[..], 17 + cert_der.length, 0u16);
-    let cv_off: u64 = 6 + cert_msg_len;
-    update_transcripts(c, @flight2[6..cv_off]);
+    flight2[ee_len] = HS_CERTIFICATE;
+    put_u24(@mutable flight2[..], ee_len + 1, cert_body_len);
+    flight2[ee_len + 4] = 0u8;
+    put_u24(@mutable flight2[..], ee_len + 5, cert_entry_len);
+    put_u24(@mutable flight2[..], ee_len + 8, cert_der.length);
+    _ = |slice|::copy_range::<u8>(cert_der, @mutable flight2[..], 0, ee_len + 11, cert_der.length);
+    put_u16(@mutable flight2[..], ee_len + 11 + cert_der.length, 0u16);
+    let cv_off: u64 = ee_len + cert_msg_len;
+    update_transcripts(c, @flight2[ee_len..cv_off]);
 
     let cv_digest: [u8; 48] = match is_384 {
         true -> {
@@ -4776,10 +4874,30 @@ public machine server_accept_client_hello(
         || ((conn.state == STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
     reaches none
 {
+    server_accept_client_hello_alpn(conn, random, eph_scalar, SERVER_ALPN_NONE, ch_record, flight_out)
+}
+
+// Pure-Omega TLS 1.3 Server (classical X25519) with RFC 7301 ALPN negotiation (SERVER_ALPN_*).
+public machine server_accept_client_hello_alpn(
+    conn: @mutable Connection,
+    random: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    alpn_mode: u8,
+    ch_record: @[u8],
+    flight_out: @mutable [u8]
+) -> u64
+    ensures result <= flight_out.length
+    ensures conn.is_server == 1u8
+    ensures !(result == 0) || (conn.state == STATE_FAILED)
+    ensures !(result > 0)
+        || ((conn.state == STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
+    reaches none
+{
     mutable fresh: Connection;
     fresh.is_server = 1u8;
     fresh.state = STATE_INIT;
     fresh.has_x25519_share = 1u8;
+    fresh.server_alpn_mode = alpn_mode;
     fresh.local_random = $random;
     fresh.local_scalar = $eph_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
@@ -4795,7 +4913,7 @@ public machine server_accept_client_hello(
     let hs_ok: bool8 = have5 && ch_record.length == 5 + rlen && rlen >= 46 && ch_record[5] == HS_CLIENT_HELLO;
     mutable dummy_share: [u8; 1120];
     mutable dummy_ss64: [u8; 64];
-    let written: u64 = match !hs_ok || flight_out.length < 256 {
+    let written: u64 = match !hs_ok || flight_out.length < 320 {
         true -> {
             conn.state = STATE_FAILED;
             conn.error = ERR_PROTOCOL;
@@ -4999,6 +5117,38 @@ public machine server_accept_client_hello_p256(
         || ((conn.state == STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
     reaches none
 {
+    server_accept_client_hello_p256_alpn(
+        conn,
+        random,
+        eph_x25519_scalar,
+        eph_p256_scalar,
+        leaf_p256_scalar,
+        leaf_cert_der,
+        SERVER_ALPN_NONE,
+        ch_record,
+        flight_out
+    )
+}
+
+// Pure-Omega ECDSA P-256 authenticated TLS 1.3 Server with RFC 7301 ALPN negotiation (SERVER_ALPN_*).
+public machine server_accept_client_hello_p256_alpn(
+    conn: @mutable Connection,
+    random: @[u8; 32],
+    eph_x25519_scalar: @[u8; 32],
+    eph_p256_scalar: @[u8; 32],
+    leaf_p256_scalar: @[u8; 32],
+    leaf_cert_der: @[u8],
+    alpn_mode: u8,
+    ch_record: @[u8],
+    flight_out: @mutable [u8]
+) -> u64
+    ensures result <= flight_out.length
+    ensures conn.is_server == 1u8
+    ensures !(result == 0) || (conn.state == STATE_FAILED)
+    ensures !(result > 0)
+        || ((conn.state == STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
+    reaches none
+{
     let p256_pk: |p256_pt|::UncompressedEncode = |p256_dh|::public_key_from_secret(eph_p256_scalar);
     mutable fresh: Connection;
     fresh.is_server = 1u8;
@@ -5008,6 +5158,7 @@ public machine server_accept_client_hello_p256(
         true -> 1u8,
         false -> 0u8
     };
+    fresh.server_alpn_mode = alpn_mode;
     fresh.local_random = $random;
     fresh.local_scalar = $eph_x25519_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_x25519_scalar);
@@ -5024,7 +5175,7 @@ public machine server_accept_client_hello_p256(
     };
     let hs_ok: bool8 = have5 && ch_record.length == 5 + rlen && rlen >= 46 && ch_record[5] == HS_CLIENT_HELLO;
     let cert_ok: bool8 = leaf_cert_der.length > 0 && leaf_cert_der.length <= 2048;
-    let room_ok: bool8 = cert_ok && flight_out.length >= 256 && flight_out.length >= leaf_cert_der.length + 384;
+    let room_ok: bool8 = cert_ok && flight_out.length >= 256 && flight_out.length >= leaf_cert_der.length + 448;
     mutable dummy_share: [u8; 1120];
     mutable dummy_ss64: [u8; 64];
     let written: u64 = match !p256_pk.valid || !hs_ok || !cert_ok || !room_ok {
@@ -5065,6 +5216,38 @@ public machine server_accept_client_hello_p384(
         || ((conn.state == STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
     reaches none
 {
+    server_accept_client_hello_p384_alpn(
+        conn,
+        random,
+        eph_x25519_scalar,
+        eph_p384_scalar,
+        leaf_p384_scalar,
+        leaf_cert_der,
+        SERVER_ALPN_NONE,
+        ch_record,
+        flight_out
+    )
+}
+
+// Pure-Omega ECDSA P-384 authenticated TLS 1.3 Server with RFC 7301 ALPN negotiation (SERVER_ALPN_*).
+public machine server_accept_client_hello_p384_alpn(
+    conn: @mutable Connection,
+    random: @[u8; 32],
+    eph_x25519_scalar: @[u8; 32],
+    eph_p384_scalar: @[u8; 48],
+    leaf_p384_scalar: @[u8; 48],
+    leaf_cert_der: @[u8],
+    alpn_mode: u8,
+    ch_record: @[u8],
+    flight_out: @mutable [u8]
+) -> u64
+    ensures result <= flight_out.length
+    ensures conn.is_server == 1u8
+    ensures !(result == 0) || (conn.state == STATE_FAILED)
+    ensures !(result > 0)
+        || ((conn.state == STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
+    reaches none
+{
     let p384_pk: |p384_pt|::UncompressedEncode = |p384_dh|::public_key_from_secret(eph_p384_scalar);
     mutable fresh: Connection;
     fresh.is_server = 1u8;
@@ -5074,6 +5257,7 @@ public machine server_accept_client_hello_p384(
         true -> 1u8,
         false -> 0u8
     };
+    fresh.server_alpn_mode = alpn_mode;
     fresh.local_random = $random;
     fresh.local_scalar = $eph_x25519_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_x25519_scalar);
@@ -5090,7 +5274,7 @@ public machine server_accept_client_hello_p384(
     };
     let hs_ok: bool8 = have5 && ch_record.length == 5 + rlen && rlen >= 46 && ch_record[5] == HS_CLIENT_HELLO;
     let cert_ok: bool8 = leaf_cert_der.length > 0 && leaf_cert_der.length <= 2048;
-    let room_ok: bool8 = cert_ok && flight_out.length >= 256 && flight_out.length >= leaf_cert_der.length + 448;
+    let room_ok: bool8 = cert_ok && flight_out.length >= 256 && flight_out.length >= leaf_cert_der.length + 512;
     mutable dummy_share: [u8; 1120];
     mutable dummy_ss64: [u8; 64];
     let written: u64 = match !p384_pk.valid || !hs_ok || !cert_ok || !room_ok {

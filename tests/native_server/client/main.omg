@@ -1,0 +1,374 @@
+// 100% Pure-Omega Client <-> 100% Pure-Omega Server live loopback TLS 1.3 verification!
+// Exercises hosted/native_https (HTTPS/1.1 + HTTPS/2) and hosted/native_wss (RFC 6455 WSS)
+// directly against our live hosted/native_server — ZERO OpenSSL, ZERO libsoup, ZERO libc on EITHER side!
+// Args: <port> <ca_p256_pub_hex_130> <now_utc_unix>
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/time/time_host.omg as clock;
+use {network_racing}/race.omg;
+use {network_native_https}/client.omg as https;
+use {network_native_wss}/client.omg as wss;
+
+data WsAppState [copy] {
+    step: u8;
+    got_text: bool8;
+    got_bin: bool8;
+    got_pong: bool8;
+}
+
+WsApp satisfies |wss|::Application<WsAppState> {
+    machine handle(
+        state: @mutable WsAppState,
+        event: u8,
+        data: @[u8],
+        reply: @mutable [u8]
+    ) -> |wss|::Command
+        reaches none
+    {
+        let cmd: |wss|::Command = match {
+            event == |wss|::EVENT_OPEN -> {
+                let msg: @[u8] = "omega-p2p-ws";
+                let ok: bool8 = reply.length >= msg.length && |slice|::copy_range::<u8>(msg, reply, 0, 0, msg.length);
+                state.step = 1u8;
+                match ok {
+                    true -> |wss|::Command::Text { length: msg.length },
+                    false -> |wss|::Command::Cancel {}
+                }
+            },
+            event == |wss|::EVENT_TEXT && state.step == 1u8 -> {
+                state.got_text = |slice|::bytes_equal(data, "ws-echo:omega-p2p-ws");
+                let ping: @[u8] = "p2p-ping";
+                let ok: bool8 = reply.length >= ping.length && |slice|::copy_range::<u8>(ping, reply, 0, 0, ping.length);
+                state.step = 2u8;
+                match ok {
+                    true -> |wss|::Command::Ping { length: ping.length },
+                    false -> |wss|::Command::Cancel {}
+                }
+            },
+            event == |wss|::EVENT_PONG && state.step == 2u8 -> {
+                state.got_pong = |slice|::bytes_equal(data, "p2p-ping");
+                let bin: [u8; 4] = [0x00u8, 0x7fu8, 0x80u8, 0xffu8];
+                let ok: bool8 = reply.length >= 4 && |slice|::copy_range::<u8>(@bin[..], reply, 0, 0, 4);
+                state.step = 3u8;
+                match ok {
+                    true -> |wss|::Command::Binary { length: 4 },
+                    false -> |wss|::Command::Cancel {}
+                }
+            },
+            event == |wss|::EVENT_BINARY && state.step == 3u8 -> {
+                state.got_bin = data.length == 4 && data[0] == 0x00u8 && data[1] == 0x7fu8 && data[2] == 0x80u8 && data[3] == 0xffu8;
+                state.step = 4u8;
+                |wss|::Command::Close { code: 1000u16 }
+            },
+            _ -> |wss|::Command::Cancel {}
+        };
+        cmd
+    }
+}
+
+machine hex_nibble(
+    b: u8
+) -> u8
+    reaches none
+{
+    transition {
+        b >= 48u8 && b <= 57u8 -> b - 48u8,
+        b >= 97u8 && b <= 102u8 -> b - 87u8,
+        b >= 65u8 && b <= 70u8 -> b - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    hex: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let n: u64 = hex.length / 2;
+    let valid_len: bool8 = (hex.length & 1) == 0 && n <= 4096 && n * 2 == hex.length && n <= out.length;
+    transition !valid_len {
+        true -> 0,
+        false -> walk(hex, out, n, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        dst: @mutable [u8],
+        count: u64,
+        idx: u64
+    ) -> u64
+        requires count <= 4096 && count <= dst.length && count * 2 <= src.length && idx <= count
+        ensures result <= dst.length
+        terminates by count - idx
+    {
+        let pos: u64 = idx * 2;
+        let in_r: bool8 = idx < count && pos + 1 < src.length;
+        let hi: u8 = match in_r {
+            true -> hex_nibble(src[pos]),
+            false -> 255u8
+        };
+        let lo: u8 = match in_r {
+            true -> hex_nibble(src[pos + 1]),
+            false -> 255u8
+        };
+        let bad: bool8 = idx < count && (!in_r || hi > 15u8 || lo > 15u8);
+        match idx < count && !bad {
+            true -> {
+                dst[idx] = (hi * 16u8) | lo;
+            },
+            false -> {}
+        };
+        transition {
+            idx == count -> count,
+            bad -> 0,
+            _ -> walk(src, dst, count, idx + 1)
+        }
+    }
+}
+
+machine parse_u64(
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    transition bytes.length == 0 || bytes.length > 15 {
+        true -> 0,
+        false -> walk(bytes, 0, 0)
+    }
+
+    machine walk(
+        src: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires idx <= src.length
+        terminates by src.length - idx
+    {
+        let ok: bool8 = idx < src.length && src[idx] >= 48u8 && src[idx] <= 57u8;
+        let next: u64 = match ok {
+            true -> acc *| 10 +| ((src[idx] -| 48u8) as u64),
+            false -> acc
+        };
+        transition {
+            idx == src.length -> acc,
+            !ok -> 0,
+            _ -> walk(src, idx + 1, next)
+        }
+    }
+}
+
+machine fill_seq32(
+    seed: u8
+) -> [u8; 32]
+    reaches none
+{
+    mutable b: [u8; 32];
+    step(@mutable b, seed, 0);
+    b
+
+    machine step(
+        dst: @mutable [u8; 32],
+        s: u8,
+        i: u64
+    )
+        requires i <= 32
+        terminates by 32 - i
+    {
+        match i < 32 {
+            true -> {
+                dst[i] = (((s as u64) + i * 29 + 7) & 0xffu64) as u8;
+            },
+            false -> {}
+        };
+        transition i >= 32 {
+            true -> {},
+            false -> step(dst, s, i + 1)
+        }
+    }
+}
+
+machine put_bytes(
+    out: @mutable [u8],
+    pos: u64,
+    src: @[u8]
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    let fits: bool8 = src.length <= out.length - pos;
+    let ok: bool8 = fits && |slice|::copy_range::<u8>(src, out, 0, pos, src.length);
+    transition ok {
+        true -> pos + src.length,
+        false -> pos
+    }
+}
+
+machine read_arg_buf(
+    index: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches |io|::ProcessArguments
+{
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, out);
+    let n: u64 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= out.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    n
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |io|::ProcessArguments + |proc|::ProcessExit + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable port_buf: [u8; 16];
+    mutable ca_hex: [u8; 160];
+    mutable utc_buf: [u8; 32];
+    let port_len: u64 = read_arg_buf(1, @mutable port_buf[..]);
+    let ca_len: u64 = read_arg_buf(2, @mutable ca_hex[..]);
+    let utc_len: u64 = read_arg_buf(3, @mutable utc_buf[..]);
+    let port_v: u64 = parse_u64(@port_buf[0..port_len]);
+    let utc_v: u64 = parse_u64(@utc_buf[0..utc_len]);
+
+    mutable pol: |https|::SecurityPolicy;
+    pol.anchor.kind = |https|::KEY_KIND_P256;
+    let ca_ok: bool8 = decode_hex(@ca_hex[0..ca_len], @mutable pol.anchor.p256[..]) == 65;
+    pol.has_utc_time = true;
+    pol.utc_now_unix = match utc_v <= 0x7fffffffffffffffu64 {
+        true -> utc_v as i64,
+        false -> 0i64
+    };
+    pol.preferred_cipher = 0u16;
+    pol.entropy.client_random = fill_seq32(0x11u8);
+    pol.entropy.x25519_scalar = fill_seq32(0x22u8);
+    pol.entropy.p256_scalar = fill_seq32(0x33u8);
+    pol.entropy.p256_scalar[0] = pol.entropy.p256_scalar[0] & 0x3fu8;
+    pol.entropy.p256_scalar[31] = pol.entropy.p256_scalar[31] | 0x01u8;
+
+    let port_u16: u16 = match port_v > 0 && port_v <= 65535 {
+        true -> port_v as u16,
+        false -> 0u16
+    };
+    mutable ep: |race|::Candidate;
+    ep.family = 4u8;
+    ep.octets[0] = 127u8;
+    ep.octets[3] = 1u8;
+    ep.port = port_u16;
+    ep.grant = 1u64;
+    let eps: [|race|::Candidate; 1] = [ep];
+
+    // Build URLs and origin grants with dynamic port string: https://server.fixture.test:<port>/...
+    mutable g_https: [u8; 64];
+    mutable g_wss: [u8; 64];
+    mutable u_health: [u8; 128];
+    mutable u_echo: [u8; 128];
+    mutable u_ws: [u8; 128];
+
+    let gh1: u64 = put_bytes(@mutable g_https[..], 0, "https://server.fixture.test:");
+    let gh2: u64 = put_bytes(@mutable g_https[..], gh1, @port_buf[0..port_len]);
+
+    let gw1: u64 = put_bytes(@mutable g_wss[..], 0, "wss://server.fixture.test:");
+    let gw2: u64 = put_bytes(@mutable g_wss[..], gw1, @port_buf[0..port_len]);
+
+    let uh1: u64 = put_bytes(@mutable u_health[..], 0, @g_https[0..gh2]);
+    let uh2: u64 = put_bytes(@mutable u_health[..], uh1, "/health");
+
+    let ue1: u64 = put_bytes(@mutable u_echo[..], 0, @g_https[0..gh2]);
+    let ue2: u64 = put_bytes(@mutable u_echo[..], ue1, "/echo");
+
+    let uw1: u64 = put_bytes(@mutable u_ws[..], 0, @g_wss[0..gw2]);
+    let uw2: u64 = put_bytes(@mutable u_ws[..], uw1, "/ws");
+
+    mutable resp_body: [u8; 4096];
+    let opts: |https|::Options = |https|::Options { preferred: 4u8, delay_ms: 250u32, total_ms: 8000u32 };
+
+    // 1. Pure-Omega HTTPS/1.1 GET /health -> Pure-Omega TLS 1.3 Server
+    let w1: |https|::Window = |https|::window(opts);
+    let r1: |https|::Response = blocks? |https|::request_http11(@g_https[0..gh2], "GET", @u_health[0..uh2], @pol, "", "", @eps[..], w1, @mutable resp_body[..]);
+    let ok1: bool8 = ca_ok && port_v > 0 && r1.outcome == |https|::OK && r1.status == 200 && r1.length == 21 && |slice|::bytes_equal(
+        @resp_body[0..21],
+        "omega-native-tls13-ok"
+    );
+
+    // 2. Pure-Omega HTTPS/1.1 POST /echo -> Pure-Omega TLS 1.3 Server
+    pol.entropy.client_random = fill_seq32(0x41u8);
+    let w2: |https|::Window = |https|::window(opts);
+    let r2: |https|::Response = blocks? |https|::request_http11(
+        @g_https[0..gh2],
+        "POST",
+        @u_echo[0..ue2],
+        @pol,
+        "",
+        "omega-h1-body",
+        @eps[..],
+        w2,
+        @mutable resp_body[..]
+    );
+    let ok2: bool8 = ok1 && r2.outcome == |https|::OK && r2.status == 200 && r2.length == 18 && |slice|::bytes_equal(@resp_body[0..18], "echo:omega-h1-body");
+
+    // 3. Pure-Omega HTTPS/2 (ALPN h2) GET /health -> Pure-Omega TLS 1.3 Server
+    pol.entropy.client_random = fill_seq32(0x51u8);
+    let w3: |https|::Window = |https|::window(opts);
+    let r3: |https|::Response = blocks? |https|::request_http2(@g_https[0..gh2], "GET", @u_health[0..uh2], @pol, "", "", @eps[..], w3, @mutable resp_body[..]);
+    let ok3: bool8 = ok2 && r3.outcome == |https|::OK && r3.status == 200 && r3.length == 21 && |slice|::bytes_equal(@resp_body[0..21], "omega-native-tls13-ok");
+
+    // 4. Pure-Omega HTTPS/2 (ALPN h2) POST /echo -> Pure-Omega TLS 1.3 Server
+    pol.entropy.client_random = fill_seq32(0x61u8);
+    let w4: |https|::Window = |https|::window(opts);
+    let r4: |https|::Response = blocks? |https|::request_http2(
+        @g_https[0..gh2],
+        "POST",
+        @u_echo[0..ue2],
+        @pol,
+        "",
+        "omega-h2-body",
+        @eps[..],
+        w4,
+        @mutable resp_body[..]
+    );
+    let ok4: bool8 = ok3 && r4.outcome == |https|::OK && r4.status == 200 && r4.length == 18 && |slice|::bytes_equal(@resp_body[0..18], "echo:omega-h2-body");
+
+    // 5. Pure-Omega RFC 6455 WSS (TEXT + PING/PONG + BINARY + CLOSE 1000) -> Pure-Omega TLS 1.3 Server!
+    pol.entropy.client_random = fill_seq32(0x71u8);
+    let nonce: [u8; 16] = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8, 0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8
+    ];
+    mutable ws_state: WsAppState;
+    let r5: |wss|::Result = blocks? |wss|::run_to::<WsAppState, WsApp>(
+        @mutable ws_state,
+        @g_wss[0..gw2],
+        @u_ws[0..uw2],
+        ep,
+        @pol,
+        @nonce,
+        0x123456789abcdef0u64,
+        8000u32
+    );
+    let ws_completed: bool8 = match r5.outcome {
+        |wss|::Outcome::Completed -> true,
+        _ -> false
+    };
+    let ok5: bool8 = ok4 && ws_completed && ws_state.got_text && ws_state.got_pong && ws_state.got_bin;
+
+    let exit_code: i32 = match {
+        !ok1 -> 11i32,
+        !ok2 -> 12i32,
+        !ok3 -> 13i32,
+        !ok4 -> 14i32,
+        !ok5 -> 15i32,
+        _ -> 0i32
+    };
+    |proc|::ProcessExit::exit_process(exit_code)
+}
