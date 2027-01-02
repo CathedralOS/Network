@@ -271,3 +271,140 @@ machine test_pluggable_congestion_cubic_bbr_newreno()
     |cc|::on_timeout(@mutable reno, 7300);
     check(reno.cwnd == 1460);
 }
+
+machine test_fin_lifecycle_and_sack_coalescing()
+    satisfies HighBdpTests::run
+{
+    let client_ip: |addr|::IP = |addr|::ipv4(0x0a000001u32);
+    let server_ip: |addr|::IP = |addr|::ipv4(0x0a000002u32);
+    let c_path: |base_conn|::Path = |base_conn|::Path {
+        local: client_ip,
+        remote: server_ip,
+        local_port: 44100,
+        remote_port: 8444
+    };
+    let s_path: |base_conn|::Path = |base_conn|::Path {
+        local: server_ip,
+        remote: client_ip,
+        local_port: 8444,
+        remote_port: 44100
+    };
+    mutable c_tx: [u8; 16384];
+    mutable c_rx: [u8; 16384];
+    mutable c_rxp: [bool8; 16384];
+    mutable s_tx: [u8; 16384];
+    mutable s_rx: [u8; 16384];
+    mutable s_rxp: [bool8; 16384];
+    mutable client: |sc|::ScalableEndpoint;
+    mutable server: |sc|::ScalableEndpoint;
+
+    check(|sc|::open(@mutable client, c_path, 1000u32, false, 16384, 16384, 1500, |cc|::ALGO_CUBIC, true, true, true));
+    check(|sc|::open(@mutable server, s_path, 5000u32, true, 16384, 16384, 1500, |cc|::ALGO_CUBIC, true, true, true));
+
+    // Complete 3-way handshake.
+    let syn: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 10);
+    _ = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @syn.bytes[0..syn.size], false, 11);
+    let synack: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 11);
+    _ = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @synack.bytes[0..synack.size], false, 12);
+    let ack3: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 12);
+    _ = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @ack3.bytes[0..ack3.size], false, 13);
+    check((client.phase in |base_conn|::Phase::Open) && (server.phase in |base_conn|::Phase::Open));
+
+    // Send 6 MSS segments; drop segment 0 and deliver segments 1..5 out of order.
+    // Coalescing must merge all 5 adjacent OOO segments into 1 single SACK range!
+    mutable data: [u8; 8760];
+    fill_pattern(@mutable data[..], 0);
+    check(|sc|::write(@mutable client, @mutable c_tx[..], @data[..]) == 8760);
+    let batch: |sc|::SegmentBatch = |sc|::poll_batch(@mutable client, @c_tx[..], 20, 6);
+    check(batch.count == 6);
+    let s0_sz: u64 = batch.segments[0].size;
+    check(s0_sz >= 20 && s0_sz <= |sc|::MAX_SEGMENT_BYTES);
+    let drop0_seq: u32 = match s0_sz <= |sc|::MAX_SEGMENT_BYTES {
+        true -> |tcp|::decode(@batch.segments[0].bytes[0..s0_sz]).sequence,
+        false -> 0u32
+    };
+    match batch.count == 6 {
+        true -> deliver_from(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @batch, 1, 21),
+        false -> {}
+    };
+    check(server.rx.sack_count == 1);
+    check(server.rx.sack_ranges[0].left == drop0_seq +% 1460u32);
+    check(server.rx.sack_ranges[0].right == drop0_seq +% 8760u32);
+
+    // Deliver lost segment 0 -> SACK list empties and all 8760 bytes become readable!
+    match s0_sz <= |sc|::MAX_SEGMENT_BYTES {
+        true -> {
+            _ = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @batch.segments[0].bytes[0..s0_sz], false, 22);
+        },
+        false -> {}
+    };
+    check(server.rx.sack_count == 0);
+    mutable got_buf: [u8; 8760];
+    check(|sc|::read(@mutable server, @s_rx[..], @mutable s_rxp[..], @mutable got_buf[..]) == 8760);
+    let data_ack: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 22);
+    _ = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @data_ack.bytes[0..data_ack.size], false, 23);
+
+    // Active close: client requests shutdown_write -> FIN|ACK -> drop first FIN -> RTO retransmits FIN!
+    check(|sc|::shutdown_write(@mutable client));
+    check(|sc|::write(@mutable client, @mutable c_tx[..], @data[0..16]) == 0);
+    let fin1: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 30);
+    check(fin1.size == 20 && !fin1.retransmit);
+    check((|tcp|::decode(@fin1.bytes[0..fin1.size]).flags & |tcp|::FIN) != 0);
+    check(client.phase in |base_conn|::Phase::FinWait1);
+
+    // Drop fin1 and advance past RTO -> client must retransmit FIN with same sequence.
+    let fin_rto: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], client.tx.deadline +| 1);
+    check(fin_rto.size == 20 && fin_rto.retransmit);
+    check(|tcp|::decode(@fin_rto.bytes[0..fin_rto.size]).sequence == |tcp|::decode(@fin1.bytes[0..fin1.size]).sequence);
+
+    // Server receives FIN -> transitions Open -> CloseWait, emits ACK -> client moves FinWait1 -> FinWait2.
+    _ = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @fin_rto.bytes[0..fin_rto.size], false, 500);
+    check((server.phase in |base_conn|::Phase::CloseWait) && server.rx.closed);
+    let fin1_ack: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 500);
+    check(fin1_ack.size == 20);
+    _ = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @fin1_ack.bytes[0..fin1_ack.size], false, 501);
+    check(client.phase in |base_conn|::Phase::FinWait2);
+
+    // Passive close: server calls shutdown_write -> CloseWait -> LastAck -> emits FIN|ACK.
+    check(|sc|::shutdown_write(@mutable server));
+    let fin2: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 502);
+    check(fin2.size == 20 && (|tcp|::decode(@fin2.bytes[0..fin2.size]).flags & |tcp|::FIN) != 0);
+    check(server.phase in |base_conn|::Phase::LastAck);
+
+    // Client receives server's FIN -> FinWait2 -> TimeWait, emits final ACK -> server moves LastAck -> Closed!
+    _ = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @fin2.bytes[0..fin2.size], false, 503);
+    check((client.phase in |base_conn|::Phase::TimeWait) && client.rx.closed);
+    let final_ack: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 503);
+    check(final_ack.size == 20);
+    _ = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @final_ack.bytes[0..final_ack.size], false, 504);
+    check(server.phase in |base_conn|::Phase::Closed);
+
+    machine deliver_from(
+        server: @mutable |sc|::ScalableEndpoint,
+        s_rx: @mutable [u8],
+        s_rxp: @mutable [bool8],
+        batch: @|sc|::SegmentBatch,
+        idx: u64,
+        now_ms: u64
+    )
+        requires idx <= batch.count && batch.count <= |sc|::MAX_BATCH_SEGMENTS
+        terminates by batch.count - idx
+    {
+        match idx < batch.count {
+            true -> {
+                let sz: u64 = batch.segments[idx].size;
+                match sz > 0 && sz <= |sc|::MAX_SEGMENT_BYTES {
+                    true -> {
+                        _ = |sc|::input_with_ecn(server, s_rx, s_rxp, @batch.segments[idx].bytes[0..sz], false, now_ms);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx >= batch.count {
+            true -> {},
+            false -> deliver_from(server, s_rx, s_rxp, batch, idx + 1, now_ms)
+        }
+    }
+}
