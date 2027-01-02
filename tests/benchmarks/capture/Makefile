@@ -429,3 +429,50 @@ expert: mixed-input
 	awk 'NR>1 {bad+=$$2} END {print NR-1,bad;exit (NR!=98305 || bad!=131072)}' build/inspect-expert.tsv
 	cat build/{inspect,tshark}-expert.time
 include tests/benchmarks/capture/merge.mk
+
+# Measure headless indexed `--session` + persistent `OMGIDX01` cold-build vs warm-reload
+# throughput, latency, O(1) random access, De Morgan bitmask pre-filtering, and peak RSS
+# across both a 1,048,576-packet capture and a >4 GiB (65,537 x 64 KiB) capture.
+SESSION_MEASURE = python3 -c 'import resource, subprocess, sys, time; label, out = sys.argv[1], sys.argv[2]; t0 = time.perf_counter(); subprocess.run(sys.argv[3:], check=True); dt = time.perf_counter() - t0; ru = resource.getrusage(resource.RUSAGE_CHILDREN); open(out, "w").write(f"{label} elapsed={dt:.4f}s user={ru.ru_utime:.4f}s sys={ru.ru_stime:.4f}s maxrss={ru.ru_maxrss}KiB\n")'
+.PHONY: session-bench
+session-bench: programs
+	@echo "=== 1. Generating 1,048,576-packet seekable PCAP ==="
+	$(GENERATE) f </dev/null >build/benchmarks/capture/sbench_base.pcap
+	{ head -c24 build/benchmarks/capture/sbench_base.pcap; for n in {1..128}; do tail -c+25 build/benchmarks/capture/sbench_base.pcap; done; } >build/benchmarks/capture/sbench_1m.pcap
+	rm -f build/benchmarks/capture/sbench_1m.idx
+	@echo "=== 1a. 1,048,704-packet --session COLD index build + O(1) random access + bitmask-skip query ==="
+	ulimit -s 3072; printf 'packet 1\npacket 524288\npacket 1048704\nquery dns\ntimeline 0 9999999999 --limit 5\nquit\n' \
+	  | timeout 120 $(SESSION_MEASURE) 1M_cold build/benchmarks/capture/sbench_1m_cold.time \
+	    build/inspect/inspect build/benchmarks/capture/sbench_1m.pcap --session --capacity 1048704 --index-file build/benchmarks/capture/sbench_1m.idx \
+	  >build/benchmarks/capture/sbench_1m_cold.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==1048704 and .packets==1048704 and .index_source=="built"' build/benchmarks/capture/sbench_1m_cold.jsonl >/dev/null
+	jq -e 'select(.kind=="query_done") | .scanned==1048704 and .inspected==0 and .skipped==1048704 and .matched==0' build/benchmarks/capture/sbench_1m_cold.jsonl >/dev/null
+	@echo "=== 1b. 1,048,704-packet --session WARM OMGIDX01 reload + identical queries ==="
+	ulimit -s 3072; printf 'packet 1\npacket 524288\npacket 1048704\nquery dns\ntimeline 0 9999999999 --limit 5\nquit\n' \
+	  | timeout 120 $(SESSION_MEASURE) 1M_warm build/benchmarks/capture/sbench_1m_warm.time \
+	    build/inspect/inspect build/benchmarks/capture/sbench_1m.pcap --session --capacity 1048704 --index-file build/benchmarks/capture/sbench_1m.idx \
+	  >build/benchmarks/capture/sbench_1m_warm.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==1048704 and .packets==1048704 and .index_source=="loaded"' build/benchmarks/capture/sbench_1m_warm.jsonl >/dev/null
+	tail -n +2 build/benchmarks/capture/sbench_1m_cold.jsonl | cmp - <(tail -n +2 build/benchmarks/capture/sbench_1m_warm.jsonl)
+	cat build/benchmarks/capture/sbench_1m_cold.time build/benchmarks/capture/sbench_1m_warm.time
+	rm -f build/benchmarks/capture/sbench_base.pcap build/benchmarks/capture/sbench_1m.pcap build/benchmarks/capture/sbench_1m.idx
+	@echo "=== 2. Generating >4 GiB (65,537 x 64 KiB) seekable PCAP ==="
+	$(GENERATE) P </dev/null >build/benchmarks/capture/sbench_4g.pcap
+	test "$$(stat -c %s build/benchmarks/capture/sbench_4g.pcap)" -gt 4294967296
+	rm -f build/benchmarks/capture/sbench_4g.idx
+	@echo "=== 2a. >4 GiB --session COLD index build + O(1) packet 65537 past 4 GiB offset ==="
+	ulimit -s 3072; printf 'packet 65537\nquery eth.type=34997\nquit\n' \
+	  | timeout 180 $(SESSION_MEASURE) 4GiB_cold build/benchmarks/capture/sbench_4g_cold.time \
+	    build/inspect/inspect build/benchmarks/capture/sbench_4g.pcap --session --capacity 65537 --index-file build/benchmarks/capture/sbench_4g.idx \
+	  >build/benchmarks/capture/sbench_4g_cold.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==65537 and .packets==65537 and .index_source=="built"' build/benchmarks/capture/sbench_4g_cold.jsonl >/dev/null
+	jq -e 'select(.kind=="query_done") | .matched==1 and .emitted==1' build/benchmarks/capture/sbench_4g_cold.jsonl >/dev/null
+	@echo "=== 2b. >4 GiB --session WARM OMGIDX01 reload + O(1) packet 65537 past 4 GiB offset ==="
+	ulimit -s 3072; printf 'packet 65537\nquery eth.type=34997\nquit\n' \
+	  | timeout 120 $(SESSION_MEASURE) 4GiB_warm build/benchmarks/capture/sbench_4g_warm.time \
+	    build/inspect/inspect build/benchmarks/capture/sbench_4g.pcap --session --capacity 65537 --index-file build/benchmarks/capture/sbench_4g.idx \
+	  >build/benchmarks/capture/sbench_4g_warm.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==65537 and .packets==65537 and .index_source=="loaded"' build/benchmarks/capture/sbench_4g_warm.jsonl >/dev/null
+	tail -n +2 build/benchmarks/capture/sbench_4g_cold.jsonl | cmp - <(tail -n +2 build/benchmarks/capture/sbench_4g_warm.jsonl)
+	cat build/benchmarks/capture/sbench_4g_cold.time build/benchmarks/capture/sbench_4g_warm.time
+	rm -f build/benchmarks/capture/sbench_4g.pcap build/benchmarks/capture/sbench_4g.idx

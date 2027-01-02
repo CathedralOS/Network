@@ -234,8 +234,8 @@ check:
 	(ulimit -s 3072; printf 'summary\ncaptures\nflow 1\nfollow 1\nbytes 6 0 14\nquery --capture 2 tcp\ntimeline 0 9999999999 --capture 3\nquit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2-mut.pcap --attach $(D)/rot3.pcap --index-file $(D)/rot-fed.idx) >$(D)/rot-idx1.jsonl
 	jq -e 'select(.kind=="session_ready") | .captures==3 and .indexed==7 and .packets==7 and .flows==1 and .index_source=="built"' $(D)/rot-idx1.jsonl >/dev/null
 	test "$$(head -c 8 $(D)/rot-fed.idx)" = "OMGIDX02"
-	# Exact OMGIDX02 size: 128 header + 3*96 capture metas + 7*64 entries + 1*192 flow + 16 trailer = 1072 bytes.
-	test "$$(stat -c %s $(D)/rot-fed.idx)" = 1072
+	# Exact OMGIDX02 size: 128 header + 3*112 capture metas + 7*64 entries + 1*192 flow + 16 trailer = 1120 bytes.
+	test "$$(stat -c %s $(D)/rot-fed.idx)" = 1120
 	(ulimit -s 3072; printf 'summary\ncaptures\nflow 1\nfollow 1\nbytes 6 0 14\nquery --capture 2 tcp\ntimeline 0 9999999999 --capture 3\nquit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2-mut.pcap --attach $(D)/rot3.pcap --index-file $(D)/rot-fed.idx) >$(D)/rot-idx2.jsonl
 	jq -e 'select(.kind=="session_ready") | .captures==3 and .indexed==7 and .packets==7 and .flows==1 and .index_source=="loaded"' $(D)/rot-idx2.jsonl >/dev/null
 	tail -n +2 $(D)/rot-idx1.jsonl | cmp - <(tail -n +2 $(D)/rot-idx2.jsonl)
@@ -324,4 +324,82 @@ check:
 	(ulimit -s 3072; printf 'captures\nquit\n' | timeout 10 $(INSPECT) $(D)/fed_a.pcap --session --attach $(D)/skew_b.pcapng --attach $(D)/skew_c.pcap --clock-offset 2:-4000000000 --clock-offset 3:+1000000000 --index-file $(D)/cal.idx) >$(D)/cal-run3.jsonl
 	jq -e 'select(.kind=="session_ready") | .captures==3 and .index_source=="rebuilt"' $(D)/cal-run3.jsonl >/dev/null
 	jq -e 'select(.kind=="session_capture" and .capture==2) | .clock_offset_ns == -4000000000' $(D)/cal-run3.jsonl >/dev/null
+
+	# 10f. Multi-hour affine clock-drift slope estimation (`calibrate`, `calibrate --packets`, `--clock-drift`, `--clock-sync`, Protobuf round-trip with protoc, persistent OMGIDX02, and TShark order match).
+	rm -f $(D)/drift.idx $(D)/drift_ref.pcapng $(D)/drift_cap.pcapng $(D)/drift_truth.pcapng $(D)/drift_pb_in.bin $(D)/drift_pb_out.bin
+	printf '%s\n' \
+	  'import struct, socket' \
+	  'def csum(b):' \
+	  '    b = b + (b"\x00" if len(b) % 2 else b"")' \
+	  '    s = sum(struct.unpack(f"!{len(b)//2}H", b))' \
+	  '    s = (s >> 16) + (s & 0xffff)' \
+	  '    s += (s >> 16)' \
+	  '    return (~s) & 0xffff' \
+	  'def udp_pkt(sp, dp):' \
+	  '    pay = f"P{sp}".encode()' \
+	  '    u = struct.pack("!HHHH", sp, dp, 8 + len(pay), 0) + pay' \
+	  '    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 1, 0, 64, 17, 0, socket.inet_aton("10.9.0.1"), socket.inet_aton("10.9.0.2"))' \
+	  '    ip = ip[:10] + struct.pack("!H", csum(ip)) + ip[12:]' \
+	  '    return b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00" + ip + u' \
+	  'def write_pcapng_ns(p, items):' \
+	  '    shb = struct.pack("<IIIHHqI", 0x0a0d0d0a, 28, 0x1a2b3c4d, 1, 0, -1, 28)' \
+	  '    opt = struct.pack("<HHBxxxHH", 9, 1, 9, 0, 0)' \
+	  '    idb_len = 20 + len(opt)' \
+	  '    idb = struct.pack("<IIHHII", 1, idb_len, 1, 0, 65535, 0)[:16] + opt + struct.pack("<I", idb_len)' \
+	  '    out = bytearray(shb + idb)' \
+	  '    for ns, f in items:' \
+	  '        pad = (4 - (len(f) % 4)) % 4; blen = 32 + len(f) + pad' \
+	  '        out += struct.pack("<IIIIIII", 6, blen, 0, (ns >> 32) & 0xffffffff, ns & 0xffffffff, len(f), len(f)) + f + (b"\x00" * pad) + struct.pack("<I", blen)' \
+	  '    open(p, "wb").write(out)' \
+	  't0 = 1700000000_000000000' \
+	  'h2 = 7200_000000000' \
+	  'h4 = 14400_000000000' \
+	  '# Reference host A events at 0s (port 4001), 2h+0.2s (4002), 4h+0.5s (4003), and sync markers at 0s+0.0s, 2h+0.36s, 4h+0.72s.' \
+	  '# Capture host B has +5s initial offset and runs 50 ppm slow (needs offset=-5s, drift=+50000 ppb, anchor=t0+5s):' \
+	  '#   B raw t0+5s         -> true t0 + 0.000s (port 5001)' \
+	  '#   B raw t0+5s+2h      -> true t0 + 2h + 0.360s (port 5002; constant -5s puts it BEFORE A@2h+0.2s!)' \
+	  '#   B raw t0+5s+4h      -> true t0 + 4h + 0.720s (port 5003; constant -5s puts it BEFORE A@4h+0.5s!)' \
+	  'ref_items = [(t0, udp_pkt(4001, 5000)), (t0 + h2 + 200_000000, udp_pkt(4002, 5000)), (t0 + h4 + 500_000000, udp_pkt(4003, 5000))]' \
+	  'cap_items = [(t0 + 5_000000000, udp_pkt(5001, 5000)), (t0 + 5_000000000 + h2, udp_pkt(5002, 5000)), (t0 + 5_000000000 + h4, udp_pkt(5003, 5000))]' \
+	  'truth_items = [(t0, udp_pkt(4001, 5000)), (t0, udp_pkt(5001, 5000)), (t0 + h2 + 200_000000, udp_pkt(4002, 5000)), (t0 + h2 + 360_000000, udp_pkt(5002, 5000)), (t0 + h4 + 500_000000, udp_pkt(4003, 5000)), (t0 + h4 + 720_000000, udp_pkt(5003, 5000))]' \
+	  'write_pcapng_ns("$(D)/drift_ref.pcapng", ref_items)' \
+	  'write_pcapng_ns("$(D)/drift_cap.pcapng", cap_items)' \
+	  'write_pcapng_ns("$(D)/drift_truth.pcapng", truth_items)' \
+	  | python3 -
+	# Constant offset (-5s) alone inverts late packets (5002 before 4002, 5003 before 4003).
+	(ulimit -s 3072; printf 'query udp\nquit\n' | timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-offset 2:-5000000000) >$(D)/drift-const.jsonl
+	const_order=$$(jq -r 'select(.fields != null) | (.fields[] | select(.name=="udp.src_port") | .value)' $(D)/drift-const.jsonl | paste -sd, -); \
+	test "$$const_order" = "4001,5001,5002,4002,5003,4003"
+	# Interactive `calibrate` (raw nanosecond pairs) and `calibrate --packets` (O(1) indexed timestamps) estimate exact slope.
+	(ulimit -s 3072; printf 'calibrate 1700000000000000000 1700000005000000000 1700007200360000000 1700007205000000000 1700014400720000000 1700014405000000000\ncalibrate --packets 1 2 5 6\ncalibrate 100 100\nquit\n' | timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng) >$(D)/drift-cal-cmd.jsonl
+	jq -e '[.[] | select(.kind=="session_calibration")][0] | .pairs==3 and .offset_ns==-5000000000 and .drift_ppb==50000 and .anchor_ns==1700000005000000000 and .max_residual_ns==0' -s $(D)/drift-cal-cmd.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_calibration")][1] | .pairs==2 and .offset_ns==-5000000000 and .anchor_ns==1700000005000000000' -s $(D)/drift-cal-cmd.jsonl >/dev/null
+	jq -e 'select(.kind=="session_error")' $(D)/drift-cal-cmd.jsonl >/dev/null
+	# Full-duplex Protobuf `--protobuf-in --protobuf` CalibrateRequest + CaptureInfo round-trip verified via protoc.
+	printf 'requests { calibrate { by_packets: false ref_values: [1700000000000000000, 1700014400720000000] cap_values: [1700000005000000000, 1700014405000000000] } }\nrequests { captures {} }\nrequests { quit {} }\n' \
+	  | protoc --proto_path=tools/inspect --encode=cathedral.network.session.v1.RequestStream tools/inspect/session.proto >$(D)/drift_pb_in.bin
+	(ulimit -s 3072; timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-drift 2:-5000000000:+50000:1700000005000000000 --protobuf --protobuf-in <$(D)/drift_pb_in.bin) >$(D)/drift_pb_out.bin
+	protoc --proto_path=tools/inspect --decode=cathedral.network.session.v1.Session tools/inspect/session.proto <$(D)/drift_pb_out.bin >$(D)/drift_pb_out.txt
+	grep -Fq 'drift_ppb: 50000' $(D)/drift_pb_out.txt
+	grep -Fq 'clock_drift_ppb: 50000' $(D)/drift_pb_out.txt
+	grep -Fq 'clock_anchor_ns: 1700000005000000000' $(D)/drift_pb_out.txt
+	# `--clock-drift` and `--clock-sync` both restore true 4-hour chronological order matching TShark ground truth byte-for-byte, with persistent OMGIDX02 reload & drift-change invalidation!
+	drift_tshark=$$(timeout 15 $(TSHARK) -n -r $(D)/drift_truth.pcapng -T fields -e udp.srcport | paste -sd, -); \
+	(ulimit -s 3072; printf 'captures\nquery udp\nquit\n' | timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-drift 2:-5000000000:+50000:1700000005000000000 --index-file $(D)/drift.idx) >$(D)/drift-run1.jsonl; \
+	drift_order=$$(jq -r 'select(.fields != null) | (.fields[] | select(.name=="udp.src_port") | .value)' $(D)/drift-run1.jsonl | paste -sd, -); \
+	test "$$drift_order" = "4001,5001,4002,5002,4003,5003"; \
+	test "$$drift_order" = "$$drift_tshark"
+	jq -e 'select(.kind=="session_ready") | .captures==2 and .index_source=="built"' $(D)/drift-run1.jsonl >/dev/null
+	jq -e 'select(.kind=="session_capture" and .capture==2) | .clock_offset_ns==-5000000000 and .clock_drift_ppb==50000 and .clock_anchor_ns==1700000005000000000' $(D)/drift-run1.jsonl >/dev/null
+	# `--clock-sync` derives the exact same ClockModel and hits `index_source=="loaded"` on the same OMGIDX02 file!
+	(ulimit -s 3072; printf 'captures\nquery udp\nquit\n' | timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-sync 2:1700000000000000000:1700000005000000000:1700014400720000000:1700014405000000000 --index-file $(D)/drift.idx) >$(D)/drift-run2.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==2 and .index_source=="loaded"' $(D)/drift-run2.jsonl >/dev/null
+	tail -n +2 $(D)/drift-run1.jsonl | cmp - <(tail -n +2 $(D)/drift-run2.jsonl)
+	# Changing drift_ppb invalidates cached OMGIDX02 and triggers clean rebuild (`rebuilt`).
+	(ulimit -s 3072; printf 'captures\nquit\n' | timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-drift 2:-5000000000:+40000:1700000005000000000 --index-file $(D)/drift.idx) >$(D)/drift-run3.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==2 and .index_source=="rebuilt"' $(D)/drift-run3.jsonl >/dev/null
+	# Refusals: excessive drift (>10%), duplicate calibration on same capture slot, inverted --clock-sync.
+	status=0; timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-drift 2:0:200000000:1700000005000000000 </dev/null >/dev/null 2>&1 || status=$$?; test $$status = 2
+	status=0; timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-offset 2:-5000000000 --clock-drift 2:-5000000000:50000:1700000005000000000 </dev/null >/dev/null 2>&1 || status=$$?; test $$status = 2
+	status=0; timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-sync 2:2000:2000:1000:1000 </dev/null >/dev/null 2>&1 || status=$$?; test $$status = 2
 	@echo "session differential suite passed"

@@ -211,6 +211,11 @@ Use trusted dependencies and keep the test peers isolated.
 - [Large-stream comparison](../tests/benchmarks/capture/) checks offsets above
   4 GiB, timestamps and reader peak memory. Run
   `make -f tests/benchmarks/capture/Makefile compare` with GNU time.
+- [Indexed headless session throughput & persistent index reload](../tests/benchmarks/capture/Makefile)
+  uses `make -f tests/benchmarks/capture/Makefile session-bench` under `ulimit -s 3072`
+  to benchmark both 1,048,704-packet and >4 GiB (65,537 x 64 KiB) seekable captures
+  across cold `--session --index-file` builds, warm `OMGIDX01` reloads, O(1) random
+  access past 4 GiB offsets, De Morgan bitmask-skipped queries, and peak RSS.
 - [Large TCP and application replay](../tests/benchmarks/capture/) uses
   `make -f tests/benchmarks/capture/Makefile long-stream long-http replay`.
   Compare raw bytes, HTTP messages and TLS records. For interleaved

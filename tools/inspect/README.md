@@ -242,7 +242,7 @@ native and Psi checks and command examples. Use the
 
 ## Headless indexed session
 
-Use `inspect FILE --session [--attach FILE2 ...] [--clock-offset N:OFFSET_NS]... [--capacity N] [--index-file PATH] [--protobuf] [--protobuf-in]` to
+Use `inspect FILE --session [--attach FILE2 ...] [--clock-offset N:OFFSET_NS | --clock-drift N:OFFSET_NS:DRIFT_PPB:ANCHOR_NS | --clock-sync N:REF_T0:CAP_T0:REF_T1:CAP_T1]... [--capacity N] [--index-file PATH] [--protobuf] [--protobuf-in]` to
 index a seekable PCAP or PCAPNG capture — or a chronologically merged federation
 of up to 8 seekable PCAP/PCAPNG captures (`--attach`, up to 7 additional files) —
 once into a bounded OS-paged `PacketEntry` table (default 65,536 packets,
@@ -254,24 +254,29 @@ with JSONL or immediate length-delimited Protobuf (`--protobuf`,
 without re-scanning on every request. Federated sessions stream a K-way
 chronological merge across mixed PCAP/PCAPNG timestamp resolutions
 ([order.omg](../../analysis/capture/pcapng/order.omg)) with optional per-capture
-signed nanosecond clock-offset calibration (`--clock-offset N:OFFSET_NS`,
-`1 <= N <= capture_count`, aligning captures from unsynchronized hosts before
-merging and storing calibrated timestamps), stitch conversations split across
+constant offset (`--clock-offset N:OFFSET_NS`), affine clock-drift slope
+calibration (`--clock-drift N:OFFSET_NS:DRIFT_PPB:ANCHOR_NS`, `|DRIFT_PPB| <= 10^8`),
+or automatic two-anchor slope estimation (`--clock-sync N:REF_T0:CAP_T0:REF_T1:CAP_T1`,
+`1 <= N <= capture_count`, aligning captures from unsynchronized multi-hour hosts
+before merging and storing calibrated timestamps), stitch conversations split across
 rotated captures into unified flows, tag each entry with its capture index
 (`0..7`), route random-access reads directly to the owning file handle, and
-emit capture provenance (`captures`, `capture`, and `clock_offset_ns`) on
-federated responses while leaving single-capture zero-offset output unchanged.
+emit capture provenance (`captures`, `capture`, `clock_offset_ns`, `clock_drift_ppb`,
+and `clock_anchor_ns`) on federated responses while leaving single-capture
+zero-calibration output unchanged.
 When `--index-file PATH` is passed, `inspect` persists and reuses verified
-on-disk indexes across restarts — `OMGIDX01` on single zero-offset captures and
+on-disk indexes across restarts — `OMGIDX01` on single uncalibrated captures and
 `OMGIDX02` on multi-file federated or clock-calibrated captures
 ([packet_index_wire.omg](../../analysis/conversations/packet_index_wire.omg),
 [index_store.omg](views/session/index_store.omg)) — with per-capture SHA-256
-fingerprinting (size + head/tail 4 KiB), stored `clock_offset_ns` validation,
-and a 128-bit streaming file checksum, reporting `index_source` (`"built"`,
-`"loaded"`, or `"rebuilt"`) in `session_ready` / `Meta` and refusing corrupted
-or non-index files with exit code 5 without overwriting them. Supported commands
-([session_commands.omg](views/session/session_commands.omg),
+fingerprinting (size + head/tail 4 KiB), stored `clock_offset_ns`/`clock_drift_ppb`/
+`clock_anchor_ns` validation, and a 128-bit streaming file checksum, reporting
+`index_source` (`"built"`, `"loaded"`, or `"rebuilt"`) in `session_ready` / `Meta`
+and refusing corrupted or non-index files with exit code 5 without overwriting them.
+Supported commands ([session_commands.omg](views/session/session_commands.omg),
 [session.omg](views/session/session.omg)) include `summary`, `captures`,
+`calibrate [--packets] REF0 CAP0 REF1 CAP1 [...]` (exact integer Ordinary Least
+Squares slope estimation over 2..16 timestamp or O(1) indexed packet pairs),
 `packet N`, `tree N`, `bytes N [OFFSET [LENGTH]]`,
 `query [--limit L] [--offset O] [--capture C] EXPR`,
 `timeline START END [--limit L] [--offset O] [--capture C]`,

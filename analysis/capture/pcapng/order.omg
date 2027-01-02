@@ -370,3 +370,969 @@ public machine shift_timestamp_ticks(
         }
     }
 }
+
+// Maximum permitted clock-rate drift magnitude: +/-100,000 ppm (+/-10%).
+// Covers real crystal oscillator skew (typically 10..200 ppm) by 500x while
+// guaranteeing overflow-free 128-bit arithmetic and monotonic time ordering.
+public const MAX_DRIFT_PPB: i64 = 100000000i64;
+public const MAX_CALIBRATION_PAIRS: u64 = 64;
+const EPOCH_BIAS_U128: u128 = 0x8000000000000000u128;
+const MAX_UNIX_SEC_FOR_NS: u128 = 18446744073u128;
+const MAX_I64_MAG_U128: u128 = 9223372036854775807u128;
+
+// Affine clock calibration model for a capture stream:
+//   calibrated_ns(raw_ns) = raw_ns + offset_ns + round((raw_ns - anchor_ns) * drift_ppb / 10^9)
+// When `drift_ppb == 0`, reduces identically to constant-offset calibration (`offset_ns`).
+public data ClockModel [copy] {
+    # 1 offset_ns: i64;
+    # 2 drift_ppb: i64;
+    # 3 anchor_ns: u64;
+}
+
+public data CalibrationResult [copy] {
+    # 1 ok: bool8;
+    # 2 pairs: u64;
+    # 3 model: ClockModel;
+    # 4 max_residual_ns: u64;
+}
+
+public machine identity_clock_model(
+) -> ClockModel
+    ensures result.offset_ns == 0i64 && result.drift_ppb == 0i64 && result.anchor_ns == 0u64
+    reaches none
+{
+    ClockModel { offset_ns: 0i64, drift_ppb: 0i64, anchor_ns: 0u64 }
+}
+
+public machine is_identity_model(
+    model: @ClockModel
+) -> bool8
+    ensures result == (model.offset_ns == 0i64 && model.drift_ppb == 0i64)
+    reaches none
+{
+    model.offset_ns == 0i64 && model.drift_ppb == 0i64
+}
+
+public machine valid_clock_model(
+    model: @ClockModel
+) -> bool8
+    ensures result == (model.drift_ppb >= -MAX_DRIFT_PPB && model.drift_ppb <= MAX_DRIFT_PPB)
+    reaches none
+{
+    model.drift_ppb >= -MAX_DRIFT_PPB && model.drift_ppb <= MAX_DRIFT_PPB
+}
+
+// Convert a valid capture Instant to approximate unsigned Unix nanoseconds since 1970-01-01.
+// Saturates cleanly to 0 for pre-1970 timestamps and u64::MAX beyond year 2554.
+public machine instant_to_unix_ns(
+    inst: @Instant
+) -> u64
+    reaches none
+{
+    transition {
+        !inst.valid || inst.biased_seconds < EPOCH_BIAS_U128 -> 0u64,
+        _ -> convert_positive(inst)
+    }
+
+    machine convert_positive(
+        inst: @Instant
+    ) -> u64
+        requires inst.valid && inst.biased_seconds >= EPOCH_BIAS_U128
+        reaches none
+    {
+        let sec: u128 = inst.biased_seconds - EPOCH_BIAS_U128;
+        transition sec > MAX_UNIX_SEC_FOR_NS {
+            true -> 0xffffffffffffffffu64,
+            false -> combine_ns(sec, inst.fraction[0])
+        }
+    }
+
+    machine combine_ns(
+        sec: u128,
+        f0: u64
+    ) -> u64
+        requires sec <= MAX_UNIX_SEC_FOR_NS
+        reaches none
+    {
+        let clamped_f0: u64 = match f0 < RADIX {
+            true -> f0,
+            false -> RADIX - 1
+        };
+        let sub_u64: u64 = clamped_f0 / NS_TO_RADIX_UNIT;
+        let sec_ns: u128 = sec * 1000000000u128;
+        let total: u128 = sec_ns +| (sub_u64 as u128);
+        transition total > 0xffffffffffffffffu128 {
+            true -> 0xffffffffffffffffu64,
+            false -> total as u64
+        }
+    }
+}
+
+machine clamp_signed_u128_to_i64(
+    mag: u128,
+    neg: bool8
+) -> i64
+    ensures result >= -9223372036854775807i64 && result <= 9223372036854775807i64
+    reaches none
+{
+    transition {
+        mag == 0u128 -> 0i64,
+        !neg && mag >= MAX_I64_MAG_U128 -> 9223372036854775807i64,
+        !neg -> mag as i64,
+        mag >= MAX_I64_MAG_U128 -> -9223372036854775807i64,
+        _ -> -(mag as i64)
+    }
+}
+
+machine sat_add_i64(
+    a: i64,
+    b: i64
+) -> i64
+    ensures result >= -9223372036854775807i64 && result <= 9223372036854775807i64
+    reaches none
+{
+    let a_neg: bool8 = a < 0i64;
+    let b_neg: bool8 = b < 0i64;
+    let a_mag: u128 = match a_neg {
+        true -> abs_i64(a) as u128,
+        false -> (a as u64) as u128
+    };
+    let b_mag: u128 = match b_neg {
+        true -> abs_i64(b) as u128,
+        false -> (b as u64) as u128
+    };
+    transition {
+        a_neg == b_neg -> clamp_signed_u128_to_i64(a_mag +| b_mag, a_neg),
+        a_mag >= b_mag -> clamp_signed_u128_to_i64(a_mag - b_mag, a_neg),
+        _ -> clamp_signed_u128_to_i64(b_mag - a_mag, b_neg)
+    }
+}
+
+machine sat_sub_i64(
+    a: i64,
+    b: i64
+) -> i64
+    ensures result >= -9223372036854775807i64 && result <= 9223372036854775807i64
+    reaches none
+{
+    let a_neg: bool8 = a < 0i64;
+    let b_neg: bool8 = b < 0i64;
+    let a_mag: u128 = match a_neg {
+        true -> abs_i64(a) as u128,
+        false -> (a as u64) as u128
+    };
+    let b_mag: u128 = match b_neg {
+        true -> abs_i64(b) as u128,
+        false -> (b as u64) as u128
+    };
+    let neg_b_neg: bool8 = !b_neg;
+    transition {
+        a_neg == neg_b_neg -> clamp_signed_u128_to_i64(a_mag +| b_mag, a_neg),
+        a_mag >= b_mag -> clamp_signed_u128_to_i64(a_mag - b_mag, a_neg),
+        _ -> clamp_signed_u128_to_i64(b_mag - a_mag, neg_b_neg)
+    }
+}
+
+// Compute the effective signed nanosecond offset at `raw_ns` under `model`:
+//   offset_ns + round((raw_ns - anchor_ns) * drift_ppb / 10^9).
+// Overflow-free across the full u64 timestamp range because
+//   |raw_ns - anchor_ns| <= 2^64 - 1 and |drift_ppb| <= 10^8 => product < 2^91 << 2^128.
+public machine effective_offset_ns(
+    raw_ns: u64,
+    model: @ClockModel
+) -> i64
+    requires valid_clock_model(model)
+    ensures model.drift_ppb != 0i64 || result == model.offset_ns
+    ensures raw_ns != model.anchor_ns || result == model.offset_ns
+    reaches none
+{
+    transition {
+        model.drift_ppb == 0i64 || raw_ns == model.anchor_ns -> model.offset_ns,
+        _ -> compute_drift(raw_ns, model)
+    }
+
+    machine compute_drift(
+        raw_ns: u64,
+        model: @ClockModel
+    ) -> i64
+        requires valid_clock_model(model) && model.drift_ppb != 0i64 && raw_ns != model.anchor_ns
+        reaches none
+    {
+        let dt_neg: bool8 = raw_ns < model.anchor_ns;
+        let dt_u64: u64 = match dt_neg {
+            true -> model.anchor_ns - raw_ns,
+            false -> raw_ns - model.anchor_ns
+        };
+        let ppb_neg: bool8 = model.drift_ppb < 0i64;
+        let ppb_u64: u64 = match ppb_neg {
+            true -> (-model.drift_ppb) as u64,
+            false -> model.drift_ppb as u64
+        };
+        let term_neg: bool8 = dt_neg != ppb_neg;
+        let num: u128 = (dt_u64 as u128) *| (ppb_u64 as u128) +| 500000000u128;
+        let term_mag: u128 = num / (NS_PER_SECOND as u128);
+        let drift_ns: i64 = clamp_signed_u128_to_i64(term_mag, term_neg);
+        sat_add_i64(model.offset_ns, drift_ns)
+    }
+}
+
+// Apply a full affine ClockModel (offset + rate drift) to a capture Instant.
+public machine apply_clock_model(
+    inst: Instant,
+    model: @ClockModel
+) -> Instant
+    requires valid_clock_model(model)
+    ensures result.valid == inst.valid
+    ensures !result.valid || is_identity_model(model) || result.fraction[0] < RADIX
+    reaches none
+{
+    let is_id: bool8 = is_identity_model(model);
+    transition {
+        !inst.valid || is_id -> inst,
+        model.drift_ppb == 0i64 -> apply_offset_ns(inst, model.offset_ns),
+        _ -> apply_affine(inst, model)
+    }
+
+    machine apply_affine(
+        inst: Instant,
+        model: @ClockModel
+    ) -> Instant
+        requires inst.valid && valid_clock_model(model)
+        ensures result.valid && result.fraction[0] < RADIX
+        reaches none
+    {
+        let raw_ns: u64 = instant_to_unix_ns(@inst);
+        let eff: i64 = effective_offset_ns(raw_ns, model);
+        let shifted: Instant = apply_offset_ns(inst, eff);
+        transition shifted.fraction[0] < RADIX {
+            true -> shifted,
+            false -> clamp_f0(shifted)
+        }
+    }
+
+    machine clamp_f0(
+        base: Instant
+    ) -> Instant
+        requires base.valid
+        ensures result.valid && result.fraction[0] < RADIX
+        reaches none
+    {
+        mutable out: Instant = base;
+        out.fraction[0] = RADIX - 1;
+        out
+    }
+}
+
+// Shift a raw capture timestamp tick value under an affine ClockModel.
+public machine shift_timestamp_ticks_model(
+    timestamp: u64,
+    resolution: u8,
+    raw_ns: u64,
+    model: @ClockModel
+) -> u64
+    requires valid_clock_model(model)
+    reaches none
+{
+    let eff: i64 = effective_offset_ns(raw_ns, model);
+    shift_timestamp_ticks(timestamp, resolution, eff)
+}
+
+machine u64_diff_to_i64(
+    a: u64,
+    b: u64,
+    ok: @mutable bool8
+) -> i64
+    ensures result >= -9223372036854775807i64 && result <= 9223372036854775807i64
+    reaches none
+{
+    transition a >= b {
+        true -> check_pos(a - b, ok),
+        false -> check_neg(b - a, ok)
+    }
+
+    machine check_pos(
+        d: u64,
+        ok: @mutable bool8
+    ) -> i64
+        ensures result >= 0i64 && result <= 9223372036854775807i64
+        reaches none
+    {
+        $ok = d <= 9223372036854775807u64;
+        transition d <= 9223372036854775807u64 {
+            true -> d as i64,
+            false -> 0i64
+        }
+    }
+
+    machine check_neg(
+        d: u64,
+        ok: @mutable bool8
+    ) -> i64
+        ensures result >= -9223372036854775807i64 && result <= 0i64
+        reaches none
+    {
+        $ok = d <= 9223372036854775807u64;
+        transition d <= 9223372036854775807u64 {
+            true -> -(d as i64),
+            false -> 0i64
+        }
+    }
+}
+
+machine failed_calibration(
+) -> CalibrationResult
+    ensures !result.ok
+        && result.pairs == 0
+        && result.model.offset_ns == 0i64
+        && result.model.drift_ppb == 0i64
+        && result.model.anchor_ns == 0u64
+        && result.max_residual_ns == 0
+    reaches none
+{
+    CalibrationResult {
+        ok: false,
+        pairs: 0,
+        model: identity_clock_model(),
+        max_residual_ns: 0
+    }
+}
+
+// Compute exact rounded integer quotient round(num * 10^9 / den) without u128 overflow
+// via split quotient/remainder: (num / den) * 10^9 + ((num % den) * 10^9 + den / 2) / den.
+// Caller guarantees den > 0 and (num % den) < 2^96 (so rem * 10^9 + den / 2 fits in u128).
+machine scaled_ppb_mag(
+    num: u128,
+    den: u128
+) -> u128
+    requires den > 0u128 && den <= 0xffffffffffffffffffffffffu128
+    reaches none
+{
+    let q: u128 = num / den;
+    let r: u128 = num % den;
+    let frac: u128 = (r * (NS_PER_SECOND as u128) + (den / 2u128)) / den;
+    q *| (NS_PER_SECOND as u128) +| frac
+}
+
+// Estimate an affine ClockModel from two synchronization events
+// `(ref_t0_ns, cap_t0_ns)` and `(ref_t1_ns, cap_t1_ns)` across a trace.
+// Fails closed if raw/reference timestamps do not strictly advance or if
+// the implied drift exceeds +/-MAX_DRIFT_PPB (+/-10%).
+public machine estimate_two_anchor(
+    ref_t0_ns: u64,
+    cap_t0_ns: u64,
+    ref_t1_ns: u64,
+    cap_t1_ns: u64
+) -> CalibrationResult
+    ensures !result.ok
+        || (valid_clock_model(@result.model) && result.pairs == 2 && result.model.anchor_ns == cap_t0_ns && cap_t1_ns > cap_t0_ns && ref_t1_ns > ref_t0_ns)
+    ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+    reaches none
+{
+    transition cap_t1_ns > cap_t0_ns && ref_t1_ns > ref_t0_ns {
+        false -> failed_calibration(),
+        true -> solve_two(ref_t0_ns, cap_t0_ns, ref_t1_ns, cap_t1_ns)
+    }
+
+    machine solve_two(
+        ref_t0_ns: u64,
+        cap_t0_ns: u64,
+        ref_t1_ns: u64,
+        cap_t1_ns: u64
+    ) -> CalibrationResult
+        requires cap_t1_ns > cap_t0_ns && ref_t1_ns > ref_t0_ns
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == 2 && result.model.anchor_ns == cap_t0_ns)
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        mutable off_ok: bool8 = false;
+        let off0: i64 = u64_diff_to_i64(ref_t0_ns, cap_t0_ns, @mutable off_ok);
+        transition !off_ok {
+            true -> failed_calibration(),
+            false -> compute_slope(off0, ref_t0_ns, cap_t0_ns, ref_t1_ns, cap_t1_ns)
+        }
+    }
+
+    machine compute_slope(
+        off0: i64,
+        ref_t0_ns: u64,
+        cap_t0_ns: u64,
+        ref_t1_ns: u64,
+        cap_t1_ns: u64
+    ) -> CalibrationResult
+        requires cap_t1_ns > cap_t0_ns && ref_t1_ns > ref_t0_ns
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == 2 && result.model.anchor_ns == cap_t0_ns)
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        let cap_dt: u128 = (cap_t1_ns - cap_t0_ns) as u128;
+        let ref_dt: u128 = (ref_t1_ns - ref_t0_ns) as u128;
+        let neg: bool8 = ref_dt < cap_dt;
+        let diff: u128 = match neg {
+            true -> cap_dt - ref_dt,
+            false -> ref_dt - cap_dt
+        };
+        let ppb_mag: u128 = scaled_ppb_mag(diff, cap_dt);
+        transition ppb_mag >(MAX_DRIFT_PPB as u128) {
+            true -> failed_calibration(),
+            false -> build_result(off0, cap_t0_ns, ref_t1_ns, cap_t1_ns, ppb_mag as u64, neg)
+        }
+    }
+
+    machine build_result(
+        off0: i64,
+        cap_t0_ns: u64,
+        ref_t1_ns: u64,
+        cap_t1_ns: u64,
+        ppb_mag: u64,
+        neg: bool8
+    ) -> CalibrationResult
+        requires ppb_mag <= (MAX_DRIFT_PPB as u64)
+        ensures result.ok && valid_clock_model(@result.model) && result.pairs == 2 && result.model.anchor_ns == cap_t0_ns
+        reaches none
+    {
+        let drift: i64 = match neg {
+            true -> -(ppb_mag as i64),
+            false -> ppb_mag as i64
+        };
+        let model: ClockModel = ClockModel { offset_ns: off0, drift_ppb: drift, anchor_ns: cap_t0_ns };
+        let eff1: i64 = effective_offset_ns(cap_t1_ns, @model);
+        let pred1: u64 = shift_timestamp_ticks(cap_t1_ns, 9u8, eff1);
+        let res1: u64 = match pred1 >= ref_t1_ns {
+            true -> pred1 - ref_t1_ns,
+            false -> ref_t1_ns - pred1
+        };
+        CalibrationResult { ok: true, pairs: 2, model: model, max_residual_ns: res1 }
+    }
+}
+
+// Compute signed residual |predicted_ref(cap_ns) - ref_ns| under a valid ClockModel.
+public machine pair_residual_ns(
+    ref_ns: u64,
+    cap_ns: u64,
+    model: @ClockModel
+) -> u64
+    requires valid_clock_model(model)
+    reaches none
+{
+    let eff: i64 = effective_offset_ns(cap_ns, model);
+    let pred: u64 = shift_timestamp_ticks(cap_ns, 9u8, eff);
+    transition pred >= ref_ns {
+        true -> pred - ref_ns,
+        false -> ref_ns - pred
+    }
+}
+
+// Multi-point Ordinary Least Squares (OLS) affine clock-drift estimator across
+// `2 <= count <= 64` strictly increasing synchronization pairs `(ref_ns[i], cap_ns[i])`.
+// Automatically selects overflow-free integer scaling (1 ns / 1 us / 1 ms) so traces
+// from nanoseconds to multi-year spans never overflow 128-bit accumulators.
+// Reports `max_residual_ns` across all pairs so callers can detect clock jumps.
+public machine estimate_ols_drift(
+    ref_ns: @[u64],
+    cap_ns: @[u64],
+    count: u64
+) -> CalibrationResult
+    requires count <= ref_ns.length && count <= cap_ns.length
+    ensures !result.ok
+        || (valid_clock_model(@result.model) && count >= 2 && count <= MAX_CALIBRATION_PAIRS && result.pairs == count && result.model.anchor_ns == cap_ns[0])
+    ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+    reaches none
+{
+    transition {
+        count < 2 || count > MAX_CALIBRATION_PAIRS -> failed_calibration(),
+        count == 2 -> estimate_two_anchor(ref_ns[0], cap_ns[0], ref_ns[1], cap_ns[1]),
+        _ -> check_inputs(ref_ns, cap_ns, count)
+    }
+
+    machine check_inputs(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64
+    ) -> CalibrationResult
+        requires count >= 3 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == count && result.model.anchor_ns == cap_ns[0])
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        let mono_ok: bool8 = verify_monotonic(ref_ns, cap_ns, count, 1);
+        transition !mono_ok {
+            true -> failed_calibration(),
+            false -> fit_ols(ref_ns, cap_ns, count)
+        }
+    }
+
+    machine verify_monotonic(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        idx: u64
+    ) -> bool8
+        requires count >= 2 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && idx >= 1 && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        let step_ok: bool8 = match idx < count {
+            true -> cap_ns[idx] > cap_ns[idx - 1] && ref_ns[idx] > ref_ns[idx - 1],
+            false -> true
+        };
+        transition {
+            idx >= count -> true,
+            !step_ok -> false,
+            _ -> verify_monotonic(ref_ns, cap_ns, count, idx + 1)
+        }
+    }
+
+    machine fit_ols(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64
+    ) -> CalibrationResult
+        requires count >= 3 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == count && result.model.anchor_ns == cap_ns[0])
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        let anchor: u64 = cap_ns[0];
+        let ref0: u64 = ref_ns[0];
+        let last_cap: u64 = cap_ns[count - 1];
+        transition last_cap <= anchor {
+            true -> failed_calibration(),
+            false -> solve_with_scale(ref_ns, cap_ns, count, anchor, ref0, last_cap - anchor)
+        }
+    }
+
+    machine solve_with_scale(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        ref0: u64,
+        span: u64
+    ) -> CalibrationResult
+        requires count >= 3 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && span > 0 && anchor == cap_ns[0]
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == count && result.model.anchor_ns == cap_ns[0])
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        mutable off0_ok: bool8 = false;
+        let off0: i64 = u64_diff_to_i64(ref0, anchor, @mutable off0_ok);
+        let sc: u64 = choose_scale(span);
+        transition !off0_ok {
+            true -> failed_calibration(),
+            false -> accumulate_ols(ref_ns, cap_ns, count, anchor, off0, sc)
+        }
+    }
+
+    machine choose_scale(
+        span: u64
+    ) -> u64
+        ensures result == 1 || result == 1000 || result == 1000000
+        reaches none
+    {
+        transition {
+            span <= 50000000000000u64 -> 1u64,
+            span <= 50000000000000000u64 -> 1000u64,
+            _ -> 1000000u64
+        }
+    }
+
+    // Center x_i = (cap_i - anchor) / scale (in [0, 10^13]) and y_i = (ref_i - cap_i - off0) / scale.
+    // Accumulate exact integer normal equations:
+    //   n * S_xx = n * sum(x_i^2) - (sum x_i)^2
+    //   n * S_xy = n * sum(x_i * y_i) - (sum x_i) * (sum y_i)
+    //   drift_ppb = round((n * S_xy) * 10^9 / (n * S_xx))
+    //   intercept_delta = round((sum y_i - drift_ppb * sum x_i / 10^9) / n)
+    machine accumulate_ols(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64
+    ) -> CalibrationResult
+        requires count >= 3 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && scale >= 1 && anchor == cap_ns[0]
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == count && result.model.anchor_ns == cap_ns[0])
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        mutable xs: [u64; 64];
+        mutable y_mag: [u64; 64];
+        mutable y_neg: [bool8; 64];
+        mutable sum_x: u128 = 0u128;
+        mutable sum_y_pos: u128 = 0u128;
+        mutable sum_y_neg: u128 = 0u128;
+        let prep_ok: bool8 = fill_scaled(
+            ref_ns,
+            cap_ns,
+            count,
+            anchor,
+            off0,
+            scale,
+            @mutable xs,
+            @mutable y_mag,
+            @mutable y_neg,
+            @mutable sum_x,
+            @mutable sum_y_pos,
+            @mutable sum_y_neg,
+            0
+        );
+        transition !prep_ok {
+            true -> failed_calibration(),
+            false -> compute_centered(ref_ns, cap_ns, count, anchor, off0, scale, @xs, @y_mag, @y_neg, sum_x, sum_y_pos, sum_y_neg)
+        }
+    }
+
+    machine fill_scaled(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64,
+        xs: @mutable [u64; 64],
+        y_mag: @mutable [u64; 64],
+        y_neg: @mutable [bool8; 64],
+        sum_x: @mutable u128,
+        sum_y_pos: @mutable u128,
+        sum_y_neg: @mutable u128,
+        idx: u64
+    ) -> bool8
+        requires count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && idx <= count && scale >= 1
+        terminates by count - idx
+        reaches none
+    {
+        transition idx >= count {
+            true -> true,
+            false -> fill_one(ref_ns, cap_ns, count, anchor, off0, scale, xs, y_mag, y_neg, sum_x, sum_y_pos, sum_y_neg, idx)
+        }
+    }
+
+    machine fill_one(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64,
+        xs: @mutable [u64; 64],
+        y_mag: @mutable [u64; 64],
+        y_neg: @mutable [bool8; 64],
+        sum_x: @mutable u128,
+        sum_y_pos: @mutable u128,
+        sum_y_neg: @mutable u128,
+        idx: u64
+    ) -> bool8
+        requires count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && idx < count && scale >= 1
+        terminates by count - idx
+        reaches none
+    {
+        let c: u64 = cap_ns[idx];
+        let r: u64 = ref_ns[idx];
+        transition c < anchor {
+            true -> false,
+            false -> fill_store(ref_ns, cap_ns, count, anchor, off0, scale, xs, y_mag, y_neg, sum_x, sum_y_pos, sum_y_neg, idx, c, r)
+        }
+    }
+
+    machine fill_store(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64,
+        xs: @mutable [u64; 64],
+        y_mag: @mutable [u64; 64],
+        y_neg: @mutable [bool8; 64],
+        sum_x: @mutable u128,
+        sum_y_pos: @mutable u128,
+        sum_y_neg: @mutable u128,
+        idx: u64,
+        c: u64,
+        r: u64
+    ) -> bool8
+        requires count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && idx < count && scale >= 1 && c >= anchor
+        terminates by count - idx
+        reaches none
+    {
+        mutable off_i_ok: bool8 = false;
+        let off_i: i64 = u64_diff_to_i64(r, c, @mutable off_i_ok);
+        transition !off_i_ok {
+            true -> false,
+            false -> fill_commit(ref_ns, cap_ns, count, anchor, off0, scale, xs, y_mag, y_neg, sum_x, sum_y_pos, sum_y_neg, idx, c, off_i)
+        }
+    }
+
+    machine fill_commit(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64,
+        xs: @mutable [u64; 64],
+        y_mag: @mutable [u64; 64],
+        y_neg: @mutable [bool8; 64],
+        sum_x: @mutable u128,
+        sum_y_pos: @mutable u128,
+        sum_y_neg: @mutable u128,
+        idx: u64,
+        c: u64,
+        off_i: i64
+    ) -> bool8
+        requires count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && idx < count && scale >= 1 && c >= anchor
+        terminates by count - idx
+        reaches none
+    {
+        let x_val: u64 = (c - anchor) / scale;
+        let dy: i64 = sat_sub_i64(off_i, off0);
+        let dy_neg: bool8 = dy < 0i64;
+        let dy_abs: u64 = match dy_neg {
+            true -> abs_i64(dy),
+            false -> dy as u64
+        };
+        let y_val: u64 = dy_abs / scale;
+        xs[idx] = x_val;
+        y_mag[idx] = y_val;
+        y_neg[idx] = dy_neg;
+        $sum_x = $sum_x +| (x_val as u128);
+        match dy_neg {
+            true -> {
+                $sum_y_neg = $sum_y_neg +| (y_val as u128);
+            },
+            false -> {
+                $sum_y_pos = $sum_y_pos +| (y_val as u128);
+            }
+        };
+        fill_scaled(ref_ns, cap_ns, count, anchor, off0, scale, xs, y_mag, y_neg, sum_x, sum_y_pos, sum_y_neg, idx + 1)
+    }
+
+    machine compute_centered(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64,
+        xs: @[u64; 64],
+        y_mag: @[u64; 64],
+        y_neg: @[bool8; 64],
+        sum_x: u128,
+        sum_y_pos: u128,
+        sum_y_neg: u128
+    ) -> CalibrationResult
+        requires count >= 3 && count <= MAX_CALIBRATION_PAIRS && count <= ref_ns.length && count <= cap_ns.length && scale >= 1 && anchor == cap_ns[0]
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == count && result.model.anchor_ns == cap_ns[0])
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        let n128: u128 = count as u128;
+        let x_bar: u128 = sum_x / n128;
+        let sy_neg: bool8 = sum_y_neg > sum_y_pos;
+        let sy_mag: u128 = match sy_neg {
+            true -> sum_y_neg - sum_y_pos,
+            false -> sum_y_pos - sum_y_neg
+        };
+        let y_bar_mag: u128 = sy_mag / n128;
+        let y_bar_neg: bool8 = sy_neg;
+        mutable s_xx: u128 = 0u128;
+        mutable s_xy_pos: u128 = 0u128;
+        mutable s_xy_neg: u128 = 0u128;
+        sum_products(count, xs, y_mag, y_neg, x_bar, y_bar_mag, y_bar_neg, @mutable s_xx, @mutable s_xy_pos, @mutable s_xy_neg, 0);
+        transition s_xx == 0u128 || s_xx > 0xffffffffffffffffffffffffu128 {
+            true -> failed_calibration(),
+            false -> finalize_ols(ref_ns, cap_ns, count, anchor, off0, scale, x_bar, y_bar_mag, y_bar_neg, s_xx, s_xy_pos, s_xy_neg)
+        }
+    }
+
+    machine sum_products(
+        count: u64,
+        xs: @[u64; 64],
+        y_mag: @[u64; 64],
+        y_neg: @[bool8; 64],
+        x_bar: u128,
+        y_bar_mag: u128,
+        y_bar_neg: bool8,
+        s_xx: @mutable u128,
+        s_xy_pos: @mutable u128,
+        s_xy_neg: @mutable u128,
+        idx: u64
+    )
+        requires count <= MAX_CALIBRATION_PAIRS && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        transition idx >= count {
+            true -> {},
+            false -> sum_products_step(count, xs, y_mag, y_neg, x_bar, y_bar_mag, y_bar_neg, s_xx, s_xy_pos, s_xy_neg, idx)
+        }
+    }
+
+    machine sum_products_step(
+        count: u64,
+        xs: @[u64; 64],
+        y_mag: @[u64; 64],
+        y_neg: @[bool8; 64],
+        x_bar: u128,
+        y_bar_mag: u128,
+        y_bar_neg: bool8,
+        s_xx: @mutable u128,
+        s_xy_pos: @mutable u128,
+        s_xy_neg: @mutable u128,
+        idx: u64
+    )
+        requires count <= MAX_CALIBRATION_PAIRS && idx < count
+        terminates by count - idx
+        reaches none
+    {
+        let xi: u128 = xs[idx] as u128;
+        let dx_neg: bool8 = xi < x_bar;
+        let dx: u128 = match dx_neg {
+            true -> x_bar - xi,
+            false -> xi - x_bar
+        };
+        $s_xx = $s_xx +| (dx *| dx);
+        let yi_mag: u128 = y_mag[idx] as u128;
+        let yi_neg: bool8 = y_neg[idx];
+        let dy_neg: bool8 = match {
+            yi_neg == y_bar_neg && yi_mag >= y_bar_mag -> yi_neg,
+            yi_neg == y_bar_neg -> !yi_neg,
+            _ -> yi_neg
+        };
+        let dy: u128 = match {
+            yi_neg == y_bar_neg && yi_mag >= y_bar_mag -> yi_mag - y_bar_mag,
+            yi_neg == y_bar_neg -> y_bar_mag - yi_mag,
+            _ -> yi_mag +| y_bar_mag
+        };
+        let prod: u128 = dx *| dy;
+        let prod_neg: bool8 = dx_neg != dy_neg;
+        match prod_neg {
+            true -> {
+                $s_xy_neg = $s_xy_neg +| prod;
+            },
+            false -> {
+                $s_xy_pos = $s_xy_pos +| prod;
+            }
+        };
+        sum_products(count, xs, y_mag, y_neg, x_bar, y_bar_mag, y_bar_neg, s_xx, s_xy_pos, s_xy_neg, idx + 1)
+    }
+
+    machine finalize_ols(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64,
+        x_bar: u128,
+        y_bar_mag: u128,
+        y_bar_neg: bool8,
+        s_xx: u128,
+        s_xy_pos: u128,
+        s_xy_neg: u128
+    ) -> CalibrationResult
+        requires count >= 3
+            && count <= MAX_CALIBRATION_PAIRS
+            && count <= ref_ns.length
+            && count <= cap_ns.length
+            && scale >= 1
+            && s_xx > 0u128
+            && s_xx <= 0xffffffffffffffffffffffffu128
+            && anchor == cap_ns[0]
+        ensures !result.ok || (valid_clock_model(@result.model) && result.pairs == count && result.model.anchor_ns == cap_ns[0])
+        ensures result.ok || (result.pairs == 0 && result.model.offset_ns == 0i64 && result.model.drift_ppb == 0i64 && result.model.anchor_ns == 0u64)
+        reaches none
+    {
+        let slope_neg: bool8 = s_xy_neg > s_xy_pos;
+        let s_xy_mag: u128 = match slope_neg {
+            true -> s_xy_neg - s_xy_pos,
+            false -> s_xy_pos - s_xy_neg
+        };
+        let ppb_mag: u128 = scaled_ppb_mag(s_xy_mag, s_xx);
+        transition ppb_mag >(MAX_DRIFT_PPB as u128) {
+            true -> failed_calibration(),
+            false -> emit_ols(ref_ns, cap_ns, count, anchor, off0, scale, x_bar, y_bar_mag, y_bar_neg, ppb_mag as u64, slope_neg)
+        }
+    }
+
+    machine emit_ols(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        anchor: u64,
+        off0: i64,
+        scale: u64,
+        x_bar: u128,
+        y_bar_mag: u128,
+        y_bar_neg: bool8,
+        ppb_mag: u64,
+        slope_neg: bool8
+    ) -> CalibrationResult
+        requires count >= 3
+            && count <= MAX_CALIBRATION_PAIRS
+            && count <= ref_ns.length
+            && count <= cap_ns.length
+            && scale >= 1
+            && ppb_mag <= (MAX_DRIFT_PPB as u64)
+            && anchor == cap_ns[0]
+        ensures result.ok && valid_clock_model(@result.model) && result.pairs == count && result.model.anchor_ns == cap_ns[0]
+        reaches none
+    {
+        let drift: i64 = match slope_neg {
+            true -> -(ppb_mag as i64),
+            false -> ppb_mag as i64
+        };
+        // Intercept refinement at anchor: y_bar_ns - round(drift * x_bar_ns / 10^9)
+        let y_bar_ns: i64 = clamp_signed_u128_to_i64(y_bar_mag *| (scale as u128), y_bar_neg);
+        let sx_ns_mag: u128 = ((x_bar *| (scale as u128)) *| (ppb_mag as u128) +| 500000000u128) / (NS_PER_SECOND as u128);
+        let sx_ns: i64 = clamp_signed_u128_to_i64(sx_ns_mag, slope_neg);
+        let intercept_delta: i64 = sat_add_i64(y_bar_ns, -sx_ns);
+        let final_off: i64 = sat_add_i64(off0, intercept_delta);
+        let model: ClockModel = ClockModel { offset_ns: final_off, drift_ppb: drift, anchor_ns: anchor };
+        let max_res: u64 = max_residual_loop(ref_ns, cap_ns, count, @model, 0, 0);
+        CalibrationResult {
+            ok: true,
+            pairs: count,
+            model: model,
+            max_residual_ns: max_res
+        }
+    }
+
+    machine max_residual_loop(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        model: @ClockModel,
+        idx: u64,
+        worst: u64
+    ) -> u64
+        requires count <= ref_ns.length && count <= cap_ns.length && idx <= count && valid_clock_model(model)
+        terminates by count - idx
+        reaches none
+    {
+        transition idx >= count {
+            true -> worst,
+            false -> max_residual_step(ref_ns, cap_ns, count, model, idx, worst)
+        }
+    }
+
+    machine max_residual_step(
+        ref_ns: @[u64],
+        cap_ns: @[u64],
+        count: u64,
+        model: @ClockModel,
+        idx: u64,
+        worst: u64
+    ) -> u64
+        requires count <= ref_ns.length && count <= cap_ns.length && idx < count && valid_clock_model(model)
+        terminates by count - idx
+        reaches none
+    {
+        let r: u64 = pair_residual_ns(ref_ns[idx], cap_ns[idx], model);
+        let next_worst: u64 = match r > worst {
+            true -> r,
+            false -> worst
+        };
+        max_residual_loop(ref_ns, cap_ns, count, model, idx + 1, next_worst)
+    }
+}
