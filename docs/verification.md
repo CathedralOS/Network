@@ -194,7 +194,13 @@ Use trusted dependencies and keep the test peers isolated.
   27 live TLS 1.3 `wsproto` cases across IPv4/IPv6, 2-cert ECDSA P-256/P-384 &
   RSA-2048 chains, all three AEAD suites, fragmented UTF-8 + interleaved
   `PING`/`PONG`, subprotocol negotiation, refusals, and 23/23 cleanly closed
-  sockets under `ulimit -s 3072`).
+  sockets under `ulimit -s 3072`), or `make -f tests/native_wss2/Makefile trace`
+  for 100% static pure-Omega [native WSS over HTTP/2](../hosted/native_wss2/)
+  (RFC 8441 Extended CONNECT over ALPN `h2`, zero OpenSSL/`libsoup`/`libc`,
+  20 live Node.js `nghttp2` + `ws` cases across multiplexed streams, fragmented
+  UTF-8 + interleaved `PING`/`PONG`, subprotocol negotiation, 2-cert ECDSA
+  P-256/P-384 & RSA-2048 chains, IPv4 & IPv6, all refusal paths, and 17/17
+  cleanly closed sockets under `ulimit -s 3072`).
 - Run `make -f tests/native_server/Makefile trace` for 100% static pure-Omega
   [native TLS 1.3 multi-protocol server](../hosted/native_server/) (zero OpenSSL,
   zero `libsoup`, zero `libc`, serving HTTPS/1.1 keep-alive/SSE, HTTP/2 + gRPC

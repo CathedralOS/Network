@@ -1,0 +1,319 @@
+// 100% Pure-Omega hosted RFC 8441 Extended CONNECT WebSocket over HTTP/2 + TLS 1.3 client:
+// Built directly over clients/websocket/http2 + hosted/native_https/tls13_channel.omg +
+// hosted/racing/dial.omg. ZERO ForeignCodeExecution, ZERO FilesystemContentRead, ZERO OpenSSL,
+// ZERO libsoup, ZERO libc, ZERO ambient clock/RNG/filesystem reads.
+use application.omg as app;
+use {network_hosted_racing}/dial.omg;
+use {network_native_https}/tls13_channel.omg as tlschan;
+use {network_racing}/race.omg;
+use {network_websocket}/wire.omg as ws;
+use {network_websocket2_client}/events.omg;
+use {network_websocket2_client}/session.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+
+public const MAX_MASK_ENTROPY: u64 = 1024;
+const INPUT_CAPACITY: u64 = 16384;
+const PAYLOAD_CAPACITY: u64 = 4096;
+
+data Connection {
+    session: |session|::Session;
+    result: |app|::Result;
+    mask_bytes: [u8; 1024];
+    mask_len: u64;
+    mask_used: u64;
+    input: [u8; 16384];
+    start: u64;
+    stop: u64;
+    payload: [u8; 4096];
+}
+
+machine stop_step(
+    status: u8
+) -> |tlschan|::Step
+    reaches none
+{
+    |tlschan|::Step { status: status, write: 0 }
+}
+
+machine finish_write(
+    conn: @mutable Connection,
+    event: |events|::Event
+) -> |tlschan|::Step
+    reaches none
+{
+    match event.masked {
+        true -> {
+            conn.mask_used = conn.mask_used +| 4;
+        },
+        false -> {}
+    };
+    transition {
+        event.kind == |events|::Kind::Refused -> stop_step(|tlschan|::REFUSED),
+        event.kind == |events|::Kind::Invalid -> stop_step(|tlschan|::INVALID),
+        event.kind == |events|::Kind::Limit -> stop_step(|tlschan|::LIMIT),
+        event.kind == |events|::Kind::Complete -> stop_step(|tlschan|::OK),
+        _ -> |tlschan|::Step { status: |tlschan|::MORE, write: event.write }
+    }
+}
+
+machine act_on_command(
+    conn: @mutable Connection,
+    command: |app|::Command,
+    event: |events|::Event,
+    key: u32,
+    output: @mutable [u8]
+) -> |tlschan|::Step
+    reaches none
+{
+    let closing: [u8; 2] = [3u8, 232u8];
+    let size: u64 = match command {
+        |app|::Command::Text { length } -> length,
+        |app|::Command::Binary { length } -> length,
+        _ -> 0
+    };
+    let opcode: u8 = match command {
+        |app|::Command::Text { length } -> |ws|::TEXT,
+        |app|::Command::Binary { length } -> |ws|::BINARY,
+        _ -> |ws|::CLOSE
+    };
+    let step: |tlschan|::Step = match {
+        command in |app|::Command::Cancel -> stop_step(|tlschan|::CANCELLED),
+        command in |app|::Command::Wait -> finish_write(conn, event),
+        event.kind == |events|::Kind::Closed -> stop_step(|tlschan|::INVALID),
+        size > PAYLOAD_CAPACITY -> stop_step(|tlschan|::LIMIT),
+        _ -> {
+            let sent: |events|::Event = match opcode == |ws|::CLOSE {
+                true -> |session|::send(@mutable conn.session, event.stream, opcode, @closing[..], key, output),
+                false -> |session|::send(@mutable conn.session, event.stream, opcode, @conn.payload[0..size], key, output)
+            };
+            match sent.masked && opcode != |ws|::CLOSE {
+                true -> {
+                    conn.result.sent = conn.result.sent +| 1;
+                },
+                false -> {}
+            };
+            finish_write(conn, sent)
+        }
+    };
+    step
+}
+
+machine notify_app<State, const App: |app|::Application<State>>(
+    conn: @mutable Connection,
+    state: @mutable State,
+    event: |events|::Event,
+    key: u32,
+    output: @mutable [u8]
+) -> |tlschan|::Step
+    reaches none
+{
+    let notice: |app|::Notice = match event.kind {
+        |events|::Kind::Opened -> {
+            conn.result.opened = conn.result.opened +| 1;
+            |app|::Notice::Opened
+        },
+        |events|::Kind::Closed -> {
+            conn.result.closed = conn.result.closed +| 1;
+            |app|::Notice::Closed { code: event.close_code }
+        },
+        _ -> {
+            conn.result.received = conn.result.received +| 1;
+            match event.kind == |events|::Kind::Text {
+                true -> |app|::Notice::Text,
+                false -> |app|::Notice::Binary
+            }
+        }
+    };
+    let slot: u64 = event.stream / 2;
+    let size: u64 = event.length;
+    let step: |tlschan|::Step = match slot < 2 && size <= PAYLOAD_CAPACITY {
+        true -> {
+            let cmd: |app|::Command = App::react(state, event.stream, notice, @conn.session.tunnels[slot].message[0..size], @mutable conn.payload[..]);
+            act_on_command(conn, cmd, event, key, output)
+        },
+        false -> stop_step(|tlschan|::INVALID)
+    };
+    step
+}
+
+machine drain_events<State, const App: |app|::Application<State>>(
+    conn: @mutable Connection,
+    state: @mutable State,
+    deadline: u64,
+    output: @mutable [u8]
+) -> |tlschan|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    let start: u64 = conn.start;
+    let end: u64 = conn.stop;
+    let used: u64 = conn.mask_used;
+    let mlen: u64 = conn.mask_len;
+    mutable again: bool8;
+    let step: |tlschan|::Step = match {
+        |tlschan|::now() >= deadline -> stop_step(|tlschan|::TIMEOUT),
+        start > end || end > INPUT_CAPACITY || mlen > MAX_MASK_ENTROPY || used > mlen || mlen - used < 4 -> stop_step(|tlschan|::LIMIT),
+        _ -> {
+            let key: u32 = ((conn.mask_bytes[used] as u32) << 24) | ((conn.mask_bytes[used + 1] as u32) << 16) | ((conn.mask_bytes[used + 2] as u32) << 8) | (conn.mask_bytes[used + 3] as u32);
+            let event: |events|::Event = |session|::next(@mutable conn.session, @conn.input[start..end], key, output);
+            conn.start = start +| event.consumed;
+            again = event.kind != |events|::Kind::Read;
+            match {
+                event.kind == |events|::Kind::Opened || event.kind == |events|::Kind::Text || event.kind == |events|::Kind::Binary || event.kind == |events|::Kind::Closed ->
+                    notify_app::<State,
+                App>(conn, state, event, key, output), event.kind == |events|::Kind::Read -> stop_step(|tlschan|::MORE),
+                _ -> finish_write(conn, event)
+            }
+        }
+    };
+    transition again && step.status == |tlschan|::MORE && step.write == 0 {
+        true -> drain_events::<State,
+        App>(conn, state, deadline, output), false -> step
+    }
+}
+
+machine tls_step<State, const App: |app|::Application<State>>(
+    conn: @mutable Connection,
+    state: @mutable State,
+    cipher_suite: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |tlschan|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    conn.result.cipher_suite = cipher_suite;
+    let ready: bool8 = match {
+        bytes.length == 0 -> true,
+        conn.start != conn.stop -> false,
+        bytes.length > INPUT_CAPACITY -> false,
+        _ -> {
+            conn.start = 0;
+            conn.stop = bytes.length;
+            |slice|::copy_bytes_range(bytes, @mutable conn.input[..], 0, 0, bytes.length)
+        }
+    };
+    transition eof || !ready {
+        true -> stop_step(|tlschan|::INVALID),
+        false -> drain_events::<State,
+        App>(conn, state, deadline, output)
+    }
+}
+
+// Open one or two RFC 8441 WebSocket tunnels over ONE pure-Omega TLS 1.3 ALPN `h2` connection.
+// Pass empty `second_grant`/`second_requested` for a single tunnel and empty `protocol` when no
+// `Sec-WebSocket-Protocol` subprotocol is required.
+public machine run<State, const App: |app|::Application<State>>(
+    state: @mutable State,
+    endpoint: |race|::Candidate,
+    policy: @|app|::SecurityPolicy,
+    mask_entropy: @[u8],
+    origin: @[u8],
+    grant: @[u8],
+    requested: @[u8],
+    second_grant: @[u8],
+    second_requested: @[u8],
+    protocol: @[u8],
+    timeout_ms: u32
+) -> |app|::Result
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable conn: Connection;
+    mutable preface: [u8; 39];
+    mutable server: [u8; 253];
+    let now: u64 = |tlschan|::now();
+    let deadline: u64 = now +| (timeout_ms as u64);
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, now, deadline);
+    let mlen: u64 = match mask_entropy.length > MAX_MASK_ENTROPY {
+        true -> MAX_MASK_ENTROPY,
+        false -> mask_entropy.length
+    };
+    let mask_ok: bool8 = mlen >= 4 && |slice|::copy_bytes_range(mask_entropy, @mutable conn.mask_bytes[..], 0, 0, mlen);
+    conn.mask_len = match mask_ok {
+        true -> mlen,
+        false -> 0
+    };
+    let second_empty: bool8 = second_grant.length == 0 && second_requested.length == 0;
+    let queued: bool8 = timeout_ms > 0 && timeout_ms <= 30000 && now < deadline && route.status == |race|::RUNNING && mask_ok && |session|::queue(
+        @mutable conn.session,
+        grant,
+        origin,
+        endpoint,
+        requested
+    ) && (second_empty || |session|::queue(@mutable conn.session, second_grant, origin, endpoint, second_requested));
+    let proto_ok: bool8 = queued && (protocol.length == 0 || |session|::require_protocol(@mutable conn.session, 1, protocol));
+    let host_len: u64 = conn.session.route.size;
+    let prepared: bool8 = proto_ok && host_len > 0 && host_len <= 253 && |slice|::copy_bytes_range(
+        @conn.session.route.server[..],
+        @mutable server[..],
+        0,
+        0,
+        host_len
+    ) && |session|::begin(@mutable conn.session, @mutable preface[..]) == 39;
+    let outcome: |app|::Outcome = match prepared {
+        false -> |app|::Outcome::Refused,
+        true -> blocks? dial_and_run::<State,
+        App>(@mutable route, |dial|::Live::Idle { }, @server[0..host_len], policy, @preface[..], @mutable conn, state)
+    };
+    conn.result.outcome = outcome;
+    conn.result
+
+    machine dial_and_run<S, const H: |app|::Application<S>>(
+        r: @mutable |race|::Race,
+        pending: |dial|::Live,
+        host: @[u8],
+        pol: @|app|::SecurityPolicy,
+        pref: @[u8],
+        c: @mutable Connection,
+        st: @mutable S
+    ) -> |app|::Outcome
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let step: |dial|::Progress = blocks? |dial|::step(r, pending, 250);
+        transition step {
+            |dial|::Progress::Failed -> |app|::Outcome::ConnectionFailed,
+            |dial|::Progress::More { sockets } -> blocks? dial_and_run::<S,
+            H>(r, sockets, host, pol, pref, c, st), |dial|::Progress::Open { flow } -> blocks? run_flow::<S,
+            H>(flow, host, pol, pref, r.deadline, c, st)
+        }
+    }
+
+    machine run_flow<S, const H: |app|::Application<S>>(
+        flow: |net|::ConnectedFlow,
+        host: @[u8],
+        pol: @|app|::SecurityPolicy,
+        pref: @[u8],
+        dl: u64,
+        c: @mutable Connection,
+        st: @mutable S
+    ) -> |app|::Outcome
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let sr: |tlschan|::SessionResult = blocks? |tlschan|::run_conversation::<Connection, S, tls_step::<S, H>>(@flow, host, "h2", true, pol, pref, dl, c, st);
+        c.result.cipher_suite = sr.cipher_suite;
+        c.result.tls_error = sr.tls_error;
+        let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_flow(flow);
+        transition {
+            sr.status == |tlschan|::TLS_FAILED -> |app|::Outcome::TlsFailed,
+            sr.status == |tlschan|::TIMEOUT -> |app|::Outcome::TimedOut,
+            sr.status == |tlschan|::CANCELLED -> |app|::Outcome::Cancelled,
+            sr.status == |tlschan|::LIMIT -> |app|::Outcome::Limit,
+            sr.status == |tlschan|::INVALID -> |app|::Outcome::ProtocolFailed,
+            sr.status == |tlschan|::REFUSED -> |app|::Outcome::Refused,
+            sr.status == |tlschan|::OK && (closed in |net|::NetworkUnitOutcome::Ok) -> |app|::Outcome::Completed,
+            _ -> |app|::Outcome::TransportFailed
+        }
+    }
+}

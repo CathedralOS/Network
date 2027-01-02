@@ -1,0 +1,927 @@
+// 100% static pure-Omega RFC 8441 WebSocket-over-HTTP/2 + TLS 1.3 verification fixture:
+// Exercises 20 live cases against independent Node.js (nghttp2 + ws) peers across
+// 2-cert ECDSA P-256, ECDSA P-384, and RSA-2048 chains, all three TLS 1.3 AEAD suites,
+// IPv4 & IPv6 loopback, multiplexed concurrent streams + fragmented UTF-8 + PING/PONG,
+// subprotocol negotiation, and every pre-contact/TLS/ALPN/SETTINGS/HTTP2/app refusal.
+//
+// Usage:
+//   native_wss2_fixture <p256_ca_hex> <p384_ca_hex> <rsa_mod_hex> <wrong_p256_hex> <utc_secs>
+use {network_native_wss2}/application.omg as app;
+use {network_native_wss2}/client.omg as wss2;
+use {network_racing}/race.omg;
+use {network_tls13}/handshake.omg as tls;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg as clock;
+
+data EchoState {
+    cancel_on_open: bool8;
+    got_text: bool8;
+    got_binary: bool8;
+    text_close_code: u16;
+    binary_close_code: u16;
+    bad_payload: bool8;
+}
+
+EchoApp satisfies |app|::Application<EchoState> {
+    machine react(
+        state: @mutable EchoState,
+        stream: u64,
+        notice: |app|::Notice,
+        message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches none
+    {
+        let text_msg: [u8; 7] = [104u8, 105u8, 32u8, 240u8, 159u8, 140u8, 144u8]; // "hi 🌐"
+        let bin_msg: [u8; 4] = [0u8, 1u8, 128u8, 255u8];
+        let cmd: |app|::Command = match notice {
+            |app|::Notice::Opened ->
+                match state.cancel_on_open {
+                    true -> |app|::Command::Cancel,
+                    false ->
+                        match stream == 3 {
+                            true ->
+                                match |slice|::copy_bytes_range(@bin_msg[..], reply, 0, 0, 4) {
+                                    true -> |app|::Command::Binary { length: 4 },
+                                    false -> |app|::Command::Cancel
+                                },
+                            false ->
+                                match |slice|::copy_bytes_range(@text_msg[..], reply, 0, 0, 7) {
+                                    true -> |app|::Command::Text { length: 7 },
+                                    false -> |app|::Command::Cancel
+                                }
+                        }
+                },
+            |app|::Notice::Text -> {
+                let ok: bool8 = stream == 1 && |slice|::bytes_equal(message, @text_msg[..]);
+                state.got_text = state.got_text || ok;
+                match !ok {
+                    true -> {
+                        state.bad_payload = true;
+                    },
+                    false -> {}
+                };
+                |app|::Command::Close
+            },
+            |app|::Notice::Binary -> {
+                let ok: bool8 = stream == 3 && |slice|::bytes_equal(message, @bin_msg[..]);
+                state.got_binary = state.got_binary || ok;
+                match !ok {
+                    true -> {
+                        state.bad_payload = true;
+                    },
+                    false -> {}
+                };
+                |app|::Command::Wait
+            },
+            |app|::Notice::Closed { code } -> {
+                match stream == 3 {
+                    true -> {
+                        state.binary_close_code = code;
+                    },
+                    false -> {
+                        state.text_close_code = code;
+                    }
+                };
+                |app|::Command::Wait
+            }
+        };
+        cmd
+    }
+}
+
+machine read_arg(
+    index: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |io|::ProcessArguments
+{
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buf);
+    let out: u64 = match r {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= buf.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    out
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let count: u64 = src.length / 2;
+    let ok: bool8 = count > 0 && count * 2 == src.length && count <= dst.length && count <= 512;
+    transition !ok {
+        true -> 0,
+        false -> walk(src, dst, 0, 0)
+    }
+
+    machine walk(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si <= s.length && di <= d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        transition si >= s.length || s.length - si < 2 || di >= d.length {
+            true -> di,
+            false -> step(s, d, si, di)
+        }
+    }
+
+    machine step(
+        s: @[u8],
+        d: @mutable [u8],
+        si: u64,
+        di: u64
+    ) -> u64
+        requires si < s.length && s.length - si >= 2 && di < d.length
+        ensures result <= d.length
+        terminates by s.length - si
+    {
+        let hi: u8 = hex_nibble(s[si]);
+        let lo: u8 = hex_nibble(s[si + 1]);
+        match hi < 16u8 && lo < 16u8 {
+            true -> {
+                d[di] = (hi << 4u8) | lo;
+            },
+            false -> {}
+        };
+        transition hi >= 16u8 || lo >= 16u8 {
+            true -> 0,
+            false -> walk(s, d, si + 2, di + 1)
+        }
+    }
+}
+
+machine parse_u64(
+    s: @[u8]
+) -> u64
+    reaches none
+{
+    transition s.length == 0 || s.length > 12 {
+        true -> 0,
+        false -> scan(s, 0, 0)
+    }
+
+    machine scan(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= b.length && b.length <= 12
+        terminates by b.length - i
+    {
+        transition i >= b.length {
+            true -> acc,
+            false -> step(b, i, acc)
+        }
+    }
+
+    machine step(
+        b: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i < b.length && b.length <= 12
+        terminates by b.length - i
+    {
+        let c: u8 = b[i];
+        transition c < 48u8 || c > 57u8 {
+            true -> 0,
+            false -> scan(b, i + 1, acc *| 10 +| ((c - 48u8) as u64))
+        }
+    }
+}
+
+machine fill_seq(
+    dst: @mutable [u8],
+    seed: u8,
+    idx: u64
+)
+    requires idx <= dst.length
+    terminates by dst.length - idx
+    reaches none
+{
+    match idx < dst.length {
+        true -> {
+            dst[idx] = seed +% ((idx & 255u64) as u8) +% 1u8;
+        },
+        false -> {}
+    };
+    transition idx >= dst.length {
+        true -> {},
+        false -> fill_seq(dst, seed, idx + 1)
+    }
+}
+
+machine make_entropy(
+    seed: u8
+) -> |app|::Entropy
+    reaches none
+{
+    mutable e: |app|::Entropy;
+    fill_seq(@mutable e.client_random[..], seed, 0);
+    fill_seq(@mutable e.x25519_scalar[..], seed +% 33u8, 0);
+    fill_seq(@mutable e.p256_scalar[..], seed +% 77u8, 0);
+    e
+}
+
+machine v4_candidate(
+    port: u16
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.family = 4u8;
+    c.octets[0] = 127u8;
+    c.octets[1] = 0u8;
+    c.octets[2] = 0u8;
+    c.octets[3] = 1u8;
+    c.port = port;
+    c.grant = 1;
+    c
+}
+
+machine v6_candidate(
+    port: u16
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.family = 6u8;
+    c.octets[15] = 1u8;
+    c.port = port;
+    c.grant = 2;
+    c
+}
+
+machine report_case(
+    name: @[u8],
+    ok: bool8
+)
+    blocks?
+    reaches |io|::StandardOutput
+{
+    match ok {
+        true -> {
+            _ = blocks? |console|::Console::write_stdout_bytes("PASS ");
+        },
+        false -> {
+            _ = blocks? |console|::Console::write_stdout_bytes("FAIL ");
+        }
+    };
+    _ = blocks? |console|::Console::write_stdout_bytes(name);
+    _ = blocks? |console|::Console::write_stdout_bytes("\n");
+}
+
+public machine main()
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |proc|::ProcessExit + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    mutable a1: [u8; 256];
+    mutable a2: [u8; 256];
+    mutable a3: [u8; 1024];
+    mutable a4: [u8; 256];
+    mutable a5: [u8; 32];
+    let n1: u64 = read_arg(1, @mutable a1[..]);
+    let n2: u64 = read_arg(2, @mutable a2[..]);
+    let n3: u64 = read_arg(3, @mutable a3[..]);
+    let n4: u64 = read_arg(4, @mutable a4[..]);
+    let n5: u64 = read_arg(5, @mutable a5[..]);
+    let ok: bool8 = n1 > 0 && n2 > 0 && n3 > 0 && n4 > 0 && n5 > 0;
+    let code: i32 = match ok {
+        true -> blocks? run_all(@a1[0..n1], @a2[0..n2], @a3[0..n3], @a4[0..n4], @a5[0..n5]),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code);
+}
+
+machine run_all(
+    s_p256: @[u8],
+    s_p384: @[u8],
+    s_rsa: @[u8],
+    s_wrong: @[u8],
+    s_utc: @[u8]
+) -> i32
+    reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    let utc_u64: u64 = parse_u64(s_utc);
+    let utc_now: i64 = match utc_u64 <= 0x7fffffffffffffffu64 {
+        true -> utc_u64 as i64,
+        false -> 0i64
+    };
+    mutable p256_pol: |app|::SecurityPolicy;
+    p256_pol.anchor.kind = 2u8;
+    let l1: u64 = decode_hex(s_p256, @mutable p256_pol.anchor.p256[..]);
+    p256_pol.has_utc_time = true;
+    p256_pol.utc_now_unix = utc_now;
+    p256_pol.preferred_cipher = 0u16;
+
+    mutable p384_pol: |app|::SecurityPolicy;
+    p384_pol.anchor.kind = 4u8;
+    let l2: u64 = decode_hex(s_p384, @mutable p384_pol.anchor.p384[..]);
+    p384_pol.has_utc_time = true;
+    p384_pol.utc_now_unix = utc_now;
+    p384_pol.preferred_cipher = |tls|::CIPHER_AES_256_GCM_SHA384;
+
+    mutable rsa_pol: |app|::SecurityPolicy;
+    rsa_pol.anchor.kind = 3u8;
+    let l3: u64 = decode_hex(s_rsa, @mutable rsa_pol.anchor.rsa_modulus[..]);
+    rsa_pol.anchor.rsa_modulus_len = l3;
+    rsa_pol.anchor.rsa_exponent = 65537;
+    rsa_pol.has_utc_time = true;
+    rsa_pol.utc_now_unix = utc_now;
+    rsa_pol.preferred_cipher = |tls|::CIPHER_CHACHA20_POLY1305_SHA256;
+
+    mutable bad_ca_pol: |app|::SecurityPolicy = p256_pol;
+    let l4: u64 = decode_hex(s_wrong, @mutable bad_ca_pol.anchor.p256[..]);
+
+    mutable expired_pol: |app|::SecurityPolicy = p256_pol;
+    expired_pol.utc_now_unix = utc_now +| 864000i64; // +10 days past 1-day leaf cert!
+
+    mutable v6_pol: |app|::SecurityPolicy = p256_pol;
+    v6_pol.preferred_cipher = |tls|::CIPHER_AES_128_GCM_SHA256;
+
+    mutable mask: [u8; 256];
+    fill_seq(@mutable mask[..], 0x5au8, 0);
+
+    let inputs_ok: bool8 = l1 == 65 && l2 == 97 && l3 == 256 && l4 == 65 && utc_now > 0;
+    transition !inputs_ok {
+        true -> 3,
+        false -> blocks? execute_cases(@p256_pol, @p384_pol, @rsa_pol, @bad_ca_pol, @expired_pol, @v6_pol, @mask[..])
+    }
+
+    machine execute_cases(
+        pol_p256: @|app|::SecurityPolicy,
+        pol_p384: @|app|::SecurityPolicy,
+        pol_rsa: @|app|::SecurityPolicy,
+        pol_bad_ca: @|app|::SecurityPolicy,
+        pol_expired: @|app|::SecurityPolicy,
+        pol_v6: @|app|::SecurityPolicy,
+        mask_buf: @[u8]
+    ) -> i32
+        requires mask_buf.length >= 4
+        reaches |io|::StandardOutput + |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+        blocks?
+        terminates?
+    {
+        mutable failures: u64 = 0;
+
+        // 1. Pre-contact grant mismatch (ZERO TCP connect!)
+        mutable p1: |app|::SecurityPolicy = $pol_p256;
+        p1.entropy = make_entropy(1u8);
+        mutable s1: EchoState;
+        let r1: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s1,
+            v4_candidate(38187u16),
+            @p1,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/single",
+            "wss://echo.fixture.test:38187/other",
+            "",
+            "",
+            "",
+            3000u32
+        );
+        let ok1: bool8 = (r1.outcome in |app|::Outcome::Refused) && r1.opened == 0;
+        blocks? report_case("precontact_grant_mismatch", ok1);
+        match !ok1 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 2. Pre-contact origin mismatch (ZERO TCP connect!)
+        mutable s2: EchoState;
+        let r2: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s2,
+            v4_candidate(38187u16),
+            @p1,
+            mask_buf,
+            "https://evil.fixture.test:38187",
+            "wss://echo.fixture.test:38187/single",
+            "wss://echo.fixture.test:38187/single",
+            "",
+            "",
+            "",
+            3000u32
+        );
+        let ok2: bool8 = (r2.outcome in |app|::Outcome::Refused) && r2.opened == 0;
+        blocks? report_case("precontact_origin_mismatch", ok2);
+        match !ok2 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 3. Pre-contact insufficient mask entropy (< 4 bytes, ZERO TCP connect!)
+        mutable s3: EchoState;
+        let r3: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s3,
+            v4_candidate(38187u16),
+            @p1,
+            @mask_buf[0..3],
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/single",
+            "wss://echo.fixture.test:38187/single",
+            "",
+            "",
+            "",
+            3000u32
+        );
+        let ok3: bool8 = (r3.outcome in |app|::Outcome::Refused) && r3.opened == 0;
+        blocks? report_case("precontact_short_mask", ok3);
+        match !ok3 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 4. Multiplexed concurrent streams (/a TEXT multibyte UTF-8 + PING/PONG & /b BINARY) on ONE TLS 1.3 ALPN h2 conn!
+        mutable p4: |app|::SecurityPolicy = $pol_p256;
+        p4.entropy = make_entropy(4u8);
+        mutable s4: EchoState;
+        let r4: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s4,
+            v4_candidate(38187u16),
+            @p4,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/a",
+            "wss://echo.fixture.test:38187/a",
+            "wss://echo.fixture.test:38187/b",
+            "wss://echo.fixture.test:38187/b",
+            "",
+            5000u32
+        );
+        let ok4: bool8 = (r4.outcome in |app|::Outcome::Completed) && r4.opened == 2 && r4.sent == 2 && r4.received == 2 && r4.closed == 2 && s4.got_text
+            && s4.got_binary && !s4.bad_payload && s4.text_close_code == 1000u16 && s4.binary_close_code == 1000u16;
+        blocks? report_case("multiplexed_utf8_ping_binary_p256", ok4);
+        match !ok4 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 5. Single stream over 2-cert ECDSA P-256 chain
+        mutable p5: |app|::SecurityPolicy = $pol_p256;
+        p5.entropy = make_entropy(5u8);
+        mutable s5: EchoState;
+        let r5: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s5,
+            v4_candidate(38187u16),
+            @p5,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/single",
+            "wss://echo.fixture.test:38187/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok5: bool8 = (r5.outcome in |app|::Outcome::Completed) && r5.opened == 1 && r5.sent == 1 && r5.received == 1 && r5.closed == 1 && s5.got_text
+            && !s5.bad_payload;
+        blocks? report_case("single_stream_p256_v4", ok5);
+        match !ok5 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 6. Subprotocol negotiation (chat.v1 required & matched)
+        mutable p6: |app|::SecurityPolicy = $pol_p256;
+        p6.entropy = make_entropy(6u8);
+        mutable s6: EchoState;
+        let r6: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s6,
+            v4_candidate(38187u16),
+            @p6,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/proto",
+            "wss://echo.fixture.test:38187/proto",
+            "",
+            "",
+            "chat.v1",
+            5000u32
+        );
+        let ok6: bool8 = (r6.outcome in |app|::Outcome::Completed) && r6.opened == 1 && r6.received == 1 && s6.got_text && !s6.bad_payload;
+        blocks? report_case("subprotocol_chat_v1", ok6);
+        match !ok6 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 7. Subprotocol mismatch refusal (/wrongproto returns wrong.v1 when chat.v1 required)
+        mutable p7: |app|::SecurityPolicy = $pol_p256;
+        p7.entropy = make_entropy(7u8);
+        mutable s7: EchoState;
+        let r7: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s7,
+            v4_candidate(38187u16),
+            @p7,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/wrongproto",
+            "wss://echo.fixture.test:38187/wrongproto",
+            "",
+            "",
+            "chat.v1",
+            5000u32
+        );
+        let ok7: bool8 = ((r7.outcome in |app|::Outcome::Refused) || (r7.outcome in |app|::Outcome::ProtocolFailed)) && r7.opened == 0;
+        blocks? report_case("subprotocol_mismatch_refused", ok7);
+        match !ok7 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 8. 2-cert ECDSA P-384 chain + TLS_AES_256_GCM_SHA384 (0x1302)
+        mutable p8: |app|::SecurityPolicy = $pol_p384;
+        p8.entropy = make_entropy(8u8);
+        mutable s8: EchoState;
+        let r8: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s8,
+            v4_candidate(38191u16),
+            @p8,
+            mask_buf,
+            "https://echo.fixture.test:38191",
+            "wss://echo.fixture.test:38191/single",
+            "wss://echo.fixture.test:38191/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok8: bool8 = (r8.outcome in |app|::Outcome::Completed) && r8.cipher_suite == |tls|::CIPHER_AES_256_GCM_SHA384 && s8.got_text && !s8.bad_payload;
+        blocks? report_case("p384_chain_aes256_gcm", ok8);
+        match !ok8 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 9. 2-cert RSA-2048 chain + TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+        mutable p9: |app|::SecurityPolicy = $pol_rsa;
+        p9.entropy = make_entropy(9u8);
+        mutable s9: EchoState;
+        let r9: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s9,
+            v4_candidate(38192u16),
+            @p9,
+            mask_buf,
+            "https://echo.fixture.test:38192",
+            "wss://echo.fixture.test:38192/single",
+            "wss://echo.fixture.test:38192/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok9: bool8 = (r9.outcome in |app|::Outcome::Completed) && r9.cipher_suite == |tls|::CIPHER_CHACHA20_POLY1305_SHA256 && s9.got_text
+            && !s9.bad_payload;
+        blocks? report_case("rsa2048_chain_chacha20", ok9);
+        match !ok9 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 10. IPv6 loopback [::1] + TLS_AES_128_GCM_SHA256 (0x1301)
+        mutable p10: |app|::SecurityPolicy = $pol_v6;
+        p10.entropy = make_entropy(10u8);
+        mutable s10: EchoState;
+        let r10: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s10,
+            v6_candidate(38193u16),
+            @p10,
+            mask_buf,
+            "https://echo.fixture.test:38193",
+            "wss://echo.fixture.test:38193/single",
+            "wss://echo.fixture.test:38193/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok10: bool8 = (r10.outcome in |app|::Outcome::Completed) && r10.cipher_suite == |tls|::CIPHER_AES_128_GCM_SHA256 && s10.got_text && !s10.bad_payload;
+        blocks? report_case("ipv6_p256_aes128_gcm", ok10);
+        match !ok10 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 11. HTTP/2 403 refusal on Extended CONNECT (/refuse)
+        mutable p11: |app|::SecurityPolicy = $pol_p256;
+        p11.entropy = make_entropy(11u8);
+        mutable s11: EchoState;
+        let r11: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s11,
+            v4_candidate(38187u16),
+            @p11,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/refuse",
+            "wss://echo.fixture.test:38187/refuse",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok11: bool8 = (r11.outcome in |app|::Outcome::Refused) && r11.opened == 0;
+        blocks? report_case("http2_403_refused", ok11);
+        match !ok11 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 12. HTTP/2 RST_STREAM CANCEL (/reset)
+        mutable p12: |app|::SecurityPolicy = $pol_p256;
+        p12.entropy = make_entropy(12u8);
+        mutable s12: EchoState;
+        let r12: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s12,
+            v4_candidate(38187u16),
+            @p12,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/reset",
+            "wss://echo.fixture.test:38187/reset",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok12: bool8 = ((r12.outcome in |app|::Outcome::Refused) || (r12.outcome in |app|::Outcome::ProtocolFailed)) && r12.opened == 0;
+        blocks? report_case("http2_rst_stream_cancel", ok12);
+        match !ok12 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 13. Application early cancel on Opened (/cancel)
+        mutable p13: |app|::SecurityPolicy = $pol_p256;
+        p13.entropy = make_entropy(13u8);
+        mutable s13: EchoState;
+        s13.cancel_on_open = true;
+        let r13: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s13,
+            v4_candidate(38187u16),
+            @p13,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/cancel",
+            "wss://echo.fixture.test:38187/cancel",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok13: bool8 = (r13.outcome in |app|::Outcome::Cancelled) && r13.opened == 1 && r13.sent == 0;
+        blocks? report_case("app_cancel_on_open", ok13);
+        match !ok13 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 14. Silent server timeout (/silent, 350ms deadline)
+        mutable p14: |app|::SecurityPolicy = $pol_p256;
+        p14.entropy = make_entropy(14u8);
+        mutable s14: EchoState;
+        let r14: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s14,
+            v4_candidate(38187u16),
+            @p14,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/silent",
+            "wss://echo.fixture.test:38187/silent",
+            "",
+            "",
+            "",
+            350u32
+        );
+        let ok14: bool8 = (r14.outcome in |app|::Outcome::TimedOut) && r14.opened == 0;
+        blocks? report_case("silent_timeout", ok14);
+        match !ok14 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 15. Server SETTINGS_ENABLE_CONNECT_PROTOCOL = 0 (port 38188) -> Refused before sending CONNECT!
+        mutable p15: |app|::SecurityPolicy = $pol_p256;
+        p15.entropy = make_entropy(15u8);
+        mutable s15: EchoState;
+        let r15: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s15,
+            v4_candidate(38188u16),
+            @p15,
+            mask_buf,
+            "https://echo.fixture.test:38188",
+            "wss://echo.fixture.test:38188/single",
+            "wss://echo.fixture.test:38188/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok15: bool8 = (r15.outcome in |app|::Outcome::Refused) && r15.opened == 0;
+        blocks? report_case("settings_connect_disabled_refused", ok15);
+        match !ok15 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 16. Server without ALPN h2 (port 38189) -> TlsFailed with ZERO premature bytes!
+        mutable p16: |app|::SecurityPolicy = $pol_p256;
+        p16.entropy = make_entropy(16u8);
+        mutable s16: EchoState;
+        let r16: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s16,
+            v4_candidate(38189u16),
+            @p16,
+            mask_buf,
+            "https://echo.fixture.test:38189",
+            "wss://echo.fixture.test:38189/single",
+            "wss://echo.fixture.test:38189/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok16: bool8 = (r16.outcome in |app|::Outcome::TlsFailed) && r16.opened == 0;
+        blocks? report_case("no_alpn_zero_premature_bytes", ok16);
+        match !ok16 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 17. Legacy TLS 1.2-only server (port 38190) -> TlsFailed!
+        mutable p17: |app|::SecurityPolicy = $pol_p256;
+        p17.entropy = make_entropy(17u8);
+        mutable s17: EchoState;
+        let r17: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s17,
+            v4_candidate(38190u16),
+            @p17,
+            mask_buf,
+            "https://echo.fixture.test:38190",
+            "wss://echo.fixture.test:38190/single",
+            "wss://echo.fixture.test:38190/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok17: bool8 = (r17.outcome in |app|::Outcome::TlsFailed) && r17.opened == 0;
+        blocks? report_case("legacy_tls12_refused", ok17);
+        match !ok17 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 18. Untrusted CA pin refusal
+        mutable p18: |app|::SecurityPolicy = $pol_bad_ca;
+        p18.entropy = make_entropy(18u8);
+        mutable s18: EchoState;
+        let r18: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s18,
+            v4_candidate(38187u16),
+            @p18,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/single",
+            "wss://echo.fixture.test:38187/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok18: bool8 = (r18.outcome in |app|::Outcome::TlsFailed) && r18.opened == 0;
+        blocks? report_case("untrusted_ca_refused", ok18);
+        match !ok18 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 19. Expired UTC clock refusal
+        mutable p19: |app|::SecurityPolicy = $pol_expired;
+        p19.entropy = make_entropy(19u8);
+        mutable s19: EchoState;
+        let r19: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s19,
+            v4_candidate(38187u16),
+            @p19,
+            mask_buf,
+            "https://echo.fixture.test:38187",
+            "wss://echo.fixture.test:38187/single",
+            "wss://echo.fixture.test:38187/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok19: bool8 = (r19.outcome in |app|::Outcome::TlsFailed) && r19.opened == 0;
+        blocks? report_case("expired_utc_refused", ok19);
+        match !ok19 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        // 20. Wrong SAN hostname refusal
+        mutable p20: |app|::SecurityPolicy = $pol_p256;
+        p20.entropy = make_entropy(20u8);
+        mutable s20: EchoState;
+        let r20: |app|::Result = blocks? |wss2|::run::<EchoState, EchoApp>(
+            @mutable s20,
+            v4_candidate(38187u16),
+            @p20,
+            mask_buf,
+            "https://wrong-san.fixture.test:38187",
+            "wss://wrong-san.fixture.test:38187/single",
+            "wss://wrong-san.fixture.test:38187/single",
+            "",
+            "",
+            "",
+            5000u32
+        );
+        let ok20: bool8 = (r20.outcome in |app|::Outcome::TlsFailed) && r20.opened == 0;
+        blocks? report_case("wrong_san_refused", ok20);
+        match !ok20 {
+            true -> {
+                failures = failures +| 1;
+            },
+            false -> {}
+        };
+
+        transition failures == 0 {
+            true -> 0,
+            false -> 1
+        }
+    }
+}
