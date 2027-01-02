@@ -161,6 +161,15 @@ Use trusted dependencies and keep the test peers isolated.
   cases across IPv4/IPv6 DoT, HTTP/1.1 & HTTP/2 `POST`/`GET ?dns=` DoH, and
   RFC 9250 DoQ over 2-cert ECDSA P-256, ECDSA P-384, and RSA-2048 chains plus
   28/28 cleanly closed TCP/UDP sockets under `ulimit -s 3072`.
+- [Pure-Omega proxy tunneling (SOCKS5, HTTP CONNECT & nested TLS 1.3-in-TLS 1.3 HTTPS CONNECT)](../hosted/native_proxy/)
+  uses live `nginx` TLS 1.3 HTTP/1.1 + HTTP/2 (2-cert ECDSA P-384 origin) and 5
+  independent local proxy listeners (including a 2-cert ECDSA P-256 TLS 1.3 HTTPS
+  CONNECT proxy) with zero OpenSSL, `libsoup`, or `libc` linked into the binary
+  (`ldd` == `not a dynamic executable`). Run `make -f tests/native_proxy/Makefile trace`
+  to verify 18 live cases (SOCKS5 `NO_AUTH`/`USERPASS` across IPv4/Domain/IPv6,
+  plaintext anonymous & Basic `CONNECT`, true nested TLS 1.3-in-TLS 1.3 HTTPS
+  `CONNECT` over HTTP/1.1 & HTTP/2 `ALPN h2`, `407`/`403`/CA/grant refusals)
+  plus 17/17 cleanly closed sockets under `ulimit -s 3072`.
 - [Routed HTTPS](../hosted/routed_https/) requires the Linux poll and
   clock compiler fixes. Stock Omega b74e4359 passed with Unbound, nginx,
   OpenSSL and IPv6 loopback.

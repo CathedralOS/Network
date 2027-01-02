@@ -1,0 +1,1547 @@
+// 100% Pure-Omega hosted proxy client:
+//   1. RFC 1928/1929 SOCKS5 TCP CONNECT (`NO_AUTH` & `USERPASS`, IPv4/Domain/IPv6) -> pure-Omega TLS 1.3 HTTPS/1.1 & HTTP/2
+//   2. RFC 9110 §9.3.6 plaintext HTTP/1.1 CONNECT (anonymous & `Proxy-Authorization: Basic`) -> pure-Omega TLS 1.3 HTTPS/1.1 & HTTP/2
+//   3. RFC 9110 §9.3.6 encrypted HTTPS CONNECT (true nested TLS 1.3-in-TLS 1.3 with independent proxy & origin TrustAnchors!)
+//
+// ZERO ForeignCodeExecution, ZERO FilesystemContentRead, ZERO OpenSSL, ZERO libsoup, ZERO libc.
+use {network_hosted_racing}/dial.omg;
+use {network_http}/wire.omg as http_wire;
+use {network_http2_client}/events.omg as h2_ev;
+use {network_http2_client}/session.omg as h2_session;
+use {network_http_client}/server.omg as http_chunk;
+use {network_http_client}/streaming.omg as http_stream;
+use {network_http_client}/tunnel.omg;
+use {network_native_https}/client.omg as https;
+use {network_native_https}/tls13_channel.omg as tlschan;
+use {network_racing}/race.omg;
+use {network_socks5_client}/client.omg as s5;
+use {network_tls13}/handshake.omg as tls;
+use {network_url}/target.omg as url;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+
+public const OK: u8 = 0;
+public const REFUSED: u8 = 1;
+public const PROXY_CONNECT_FAILED: u8 = 2;
+public const PROXY_TLS_FAILED: u8 = 3;
+public const PROXY_AUTH_FAILED: u8 = 4;
+public const PROXY_REFUSED: u8 = 5;
+public const ORIGIN_TLS_FAILED: u8 = 6;
+public const IO_FAILED: u8 = 7;
+public const HTTP_FAILED: u8 = 8;
+public const LIMIT: u8 = 9;
+public const TIMEOUT: u8 = 10;
+
+public const PROTO_HTTP11: u8 = |https|::PROTO_HTTP11;
+public const PROTO_HTTP2: u8 = |https|::PROTO_HTTP2;
+
+public const ATYP_IPV4: u8 = |s5|::ATYP_IPV4;
+public const ATYP_DOMAIN: u8 = |s5|::ATYP_DOMAIN;
+public const ATYP_IPV6: u8 = |s5|::ATYP_IPV6;
+
+public data ProxyResponse [copy] {
+    outcome: u8;
+    proxy_status: u64;
+    socks_reply: u8;
+    outer_cipher_suite: u16;
+    outer_tls_error: u8;
+    https: |https|::Response;
+}
+
+machine wait_flow(
+    flow: @|net|::ConnectedFlow,
+    read: bool8,
+    deadline: u64
+) -> u8
+    blocks?
+    reaches |clock|::TimeHost + |auth|::Network
+{
+    mutable slots: [|poll|::Slot; 1];
+    let now: u64 = |tlschan|::now();
+    let rem: u64 = deadline -| now;
+    let res: u8 = match {
+        rem == 0 || rem > 300000 -> TIMEOUT,
+        !|poll|::Readiness::watch(@mutable slots[..], 0, @flow.socket, read, !read) -> IO_FAILED,
+        _ ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], rem as u32) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count == 1 {
+                        true -> OK,
+                        false -> TIMEOUT
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match kind in |net|::NetworkErrorKind::Interrupted {
+                        true -> OK,
+                        false -> IO_FAILED
+                    }
+            }
+    };
+    res
+}
+
+machine flow_send_all(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    off: u64,
+    deadline: u64
+) -> u8
+    requires off <= bytes.length
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+{
+    let done: bool8 = off == bytes.length;
+    transition done {
+        true -> OK,
+        false -> blocks? send_step(flow, bytes, off, deadline)
+    }
+
+    machine send_step(
+        f: @|net|::ConnectedFlow,
+        b: @[u8],
+        pos: u64,
+        dl: u64
+    ) -> u8
+        requires pos < b.length
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend
+    {
+        let r: |net|::TransferOutcome = match |tlschan|::now() < dl {
+            true -> blocks? |net|::NetworkService::send_flow(f, @b[pos..]),
+            false -> |net|::TransferOutcome::Error { kind: |net|::NetworkErrorKind::TimedOut { } }
+        };
+        let n: u64 = match r {
+            |net|::TransferOutcome::Ok { count } -> count,
+            _ -> 0
+        };
+        let st: u8 = match r {
+            |net|::TransferOutcome::Ok { count } ->
+                match count > 0 {
+                    true -> OK,
+                    false -> IO_FAILED
+                },
+            |net|::TransferOutcome::Error { kind } ->
+                match kind {
+                    |net|::NetworkErrorKind::WouldBlock -> blocks? wait_flow(f, false, dl),
+                    |net|::NetworkErrorKind::Interrupted -> OK,
+                    |net|::NetworkErrorKind::TimedOut -> TIMEOUT,
+                    _ -> IO_FAILED
+                }
+        };
+        let next_pos: u64 = match n <= b.length - pos {
+            true -> pos + n,
+            false -> b.length
+        };
+        transition st == OK {
+            true -> blocks? flow_send_all(f, b, next_pos, dl),
+            false -> st
+        }
+    }
+}
+
+data RecvChunk [copy] {
+    status: u8;
+    count: u64;
+    eof: bool8;
+}
+
+machine flow_recv_some(
+    flow: @|net|::ConnectedFlow,
+    dst: @mutable [u8],
+    deadline: u64
+) -> RecvChunk
+    ensures result.count <= dst.length
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    let r: |net|::TransferOutcome = match |tlschan|::now() < deadline && dst.length > 0 {
+        true -> blocks? |net|::NetworkService::receive_flow(flow, dst, dst.length),
+        false -> |net|::TransferOutcome::Error { kind: |net|::NetworkErrorKind::TimedOut { } }
+    };
+    let res: RecvChunk = match r {
+        |net|::TransferOutcome::Ok { count } ->
+            match count == 0 {
+                true -> RecvChunk { status: OK, count: 0, eof: true },
+                false ->
+                    match count <= dst.length {
+                        true -> RecvChunk { status: OK, count: count, eof: false },
+                        false -> RecvChunk { status: IO_FAILED, count: 0, eof: false }
+                    }
+            },
+        |net|::TransferOutcome::Error { kind } ->
+            match kind {
+                |net|::NetworkErrorKind::WouldBlock -> {
+                    let w: u8 = blocks? wait_flow(flow, true, deadline);
+                    match w == OK {
+                        true -> RecvChunk { status: 254u8, count: 0, eof: false },
+                        false -> RecvChunk { status: w, count: 0, eof: false }
+                    }
+                },
+                |net|::NetworkErrorKind::Interrupted -> RecvChunk { status: 254u8, count: 0, eof: false },
+                |net|::NetworkErrorKind::TimedOut -> RecvChunk { status: TIMEOUT, count: 0, eof: false },
+                _ -> RecvChunk { status: IO_FAILED, count: 0, eof: false }
+            }
+    };
+    transition res.status == 254u8 {
+        true -> blocks? flow_recv_some(flow, dst, deadline),
+        false -> res
+    }
+}
+
+machine flow_recv_exact(
+    flow: @|net|::ConnectedFlow,
+    dst: @mutable [u8],
+    got: u64,
+    need: u64,
+    deadline: u64
+) -> u8
+    requires need <= dst.length && got <= need
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+{
+    transition got == need {
+        true -> OK,
+        false -> blocks? step_exact(flow, dst, got, need, deadline)
+    }
+
+    machine step_exact(
+        f: @|net|::ConnectedFlow,
+        d: @mutable [u8],
+        pos: u64,
+        want: u64,
+        dl: u64
+    ) -> u8
+        requires want <= d.length && pos < want
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        let rc: RecvChunk = blocks? flow_recv_some(f, @mutable d[pos..want], dl);
+        let ok_more: bool8 = rc.status == OK && !rc.eof && rc.count > 0 && rc.count <= want - pos;
+        transition {
+            ok_more -> blocks? flow_recv_exact(f, d, pos + rc.count, want, dl),
+            rc.status != OK -> rc.status,
+            _ -> IO_FAILED
+        }
+    }
+}
+
+machine map_https_outcome(
+    o: u8
+) -> u8
+    reaches none
+{
+    transition {
+        o == |https|::OK -> OK,
+        o == |https|::REFUSED -> REFUSED,
+        o == |https|::TLS_FAILED -> ORIGIN_TLS_FAILED,
+        o == |https|::TIMEOUT -> TIMEOUT,
+        o == |https|::LIMIT -> LIMIT,
+        o == |https|::HTTP_FAILED -> HTTP_FAILED,
+        _ -> IO_FAILED
+    }
+}
+
+// =========================================================================
+// 1. Pure-Omega SOCKS5 TCP CONNECT -> TLS 1.3 HTTPS/1.1 or HTTP/2
+// =========================================================================
+public machine socks5_https_request(
+    protocol: u8,
+    proxy_endpoint: |race|::Candidate,
+    username: @[u8],
+    password: @[u8],
+    target_atyp: u8,
+    target_addr: @[u8],
+    target_port: u16,
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    origin_policy: @|https|::SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    timeout_ms: u32,
+    response_body: @mutable [u8]
+) -> ProxyResponse
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable out: ProxyResponse;
+    let now: u64 = |tlschan|::now();
+    let deadline: u64 = now +| (timeout_ms as u64);
+    let has_creds: bool8 = username.length > 0 && password.length > 0;
+    let bad_half_creds: bool8 = (username.length > 0 && password.length == 0) || (username.length == 0 && password.length > 0);
+    let target: |url|::Target = |url|::prepare(address);
+    let orig_len: u64 = target.origin_length;
+    let grant_ok: bool8 = target.status == |url|::OK && target.tls && orig_len <= 267 && |slice|::bytes_equal(@target.origin[0..orig_len], grant);
+    let entries: [|race|::Candidate; 1] = [proxy_endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], proxy_endpoint.family, 50, now, deadline);
+    mutable req_pkt: [u8; 300];
+    let req_len: u64 = |s5|::write_request(@mutable req_pkt[..], |s5|::CMD_CONNECT, target_atyp, target_addr, target_port);
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && now < deadline && !bad_half_creds && grant_ok && route.status == |race|::RUNNING
+        && req_len > 0;
+    transition !valid {
+        true -> ProxyResponse { outcome: REFUSED, .. },
+        false ->
+            blocks? dial_socks5(
+                @mutable route,
+                |dial|::Live::Idle {},
+                has_creds,
+                username,
+                password,
+                @req_pkt[0..req_len],
+                protocol,
+                grant,
+                method,
+                address,
+                origin_policy,
+                extra_headers,
+                request_body,
+                deadline,
+                response_body
+            )
+    }
+
+    machine dial_socks5(
+        r: @mutable |race|::Race,
+        pending: |dial|::Live,
+        allow_auth: bool8,
+        user: @[u8],
+        pass: @[u8],
+        connect_pkt: @[u8],
+        proto: u8,
+        gr: @[u8],
+        meth: @[u8],
+        addr: @[u8],
+        pol: @|https|::SecurityPolicy,
+        xhdr: @[u8],
+        req_b: @[u8],
+        dl: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let step: |dial|::Progress = blocks? |dial|::step(r, pending, 250);
+        transition step {
+            |dial|::Progress::Failed -> ProxyResponse { outcome: PROXY_CONNECT_FAILED, .. },
+            |dial|::Progress::More { sockets } ->
+                blocks? dial_socks5(r, sockets, allow_auth, user, pass, connect_pkt, proto, gr, meth, addr, pol, xhdr, req_b, dl, resp_b),
+            |dial|::Progress::Open { flow } ->
+                blocks? handshake_socks5(flow, allow_auth, user, pass, connect_pkt, proto, gr, meth, addr, pol, xhdr, req_b, dl, resp_b)
+        }
+    }
+
+    machine handshake_socks5(
+        flow: |net|::ConnectedFlow,
+        allow_auth: bool8,
+        user: @[u8],
+        pass: @[u8],
+        connect_pkt: @[u8],
+        proto: u8,
+        gr: @[u8],
+        meth: @[u8],
+        addr: @[u8],
+        pol: @|https|::SecurityPolicy,
+        xhdr: @[u8],
+        req_b: @[u8],
+        dl: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable greet: [u8; 4];
+        let glen: u64 = |s5|::write_greeting(@mutable greet[..], allow_auth);
+        let s0: u8 = match glen > 0 && glen <= 4 {
+            true -> blocks? flow_send_all(@flow, @greet[0..glen], 0, dl),
+            false -> REFUSED
+        };
+        mutable mrep: [u8; 2];
+        let s1: u8 = match s0 == OK {
+            true -> blocks? flow_recv_exact(@flow, @mutable mrep[..], 0, 2, dl),
+            false -> s0
+        };
+        let mc: |s5|::MethodChoice = match s1 == OK {
+            true -> |s5|::parse_method_choice(@mrep[..]),
+            false -> |s5|::MethodChoice { .. }
+        };
+        let method_ok: bool8 = s1 == OK && mc.status == |s5|::OK && (mc.method == |s5|::METHOD_NO_AUTH || (allow_auth && mc.method == |s5|::METHOD_USERPASS));
+        let auth_rc: u8 = match {
+            s1 != OK -> s1,
+            !method_ok -> PROXY_AUTH_FAILED,
+            mc.method == |s5|::METHOD_USERPASS -> blocks? do_userpass(@flow, user, pass, dl),
+            _ -> OK
+        };
+        let req_s: u8 = match auth_rc == OK {
+            true -> blocks? flow_send_all(@flow, connect_pkt, 0, dl),
+            false -> auth_rc
+        };
+        mutable rep_buf: [u8; 300];
+        let rep_hdr_s: u8 = match req_s == OK {
+            true -> blocks? flow_recv_exact(@flow, @mutable rep_buf[..], 0, 4, dl),
+            false -> req_s
+        };
+        let atyp: u8 = rep_buf[3];
+        let need_rest: u64 = match rep_hdr_s == OK {
+            true ->
+                match atyp {
+                    |s5|::ATYP_IPV4 -> 6,
+                    |s5|::ATYP_IPV6 -> 18,
+                    |s5|::ATYP_DOMAIN -> 1,
+                    _ -> 0
+                },
+            false -> 0
+        };
+        let rep_len1: u64 = 4 + need_rest;
+        let rep_rest_s: u8 = match {
+            rep_hdr_s != OK -> rep_hdr_s,
+            need_rest == 0 -> PROXY_REFUSED,
+            _ -> blocks? flow_recv_exact(@flow, @mutable rep_buf[..], 4, rep_len1, dl)
+        };
+        let dom_extra: u64 = match rep_rest_s == OK && atyp == |s5|::ATYP_DOMAIN {
+            true -> (rep_buf[4] as u64) + 2,
+            false -> 0
+        };
+        let rep_total: u64 = rep_len1 + dom_extra;
+        let rep_all_s: u8 = match {
+            rep_rest_s != OK -> rep_rest_s,
+            dom_extra == 0 -> OK,
+            _ -> blocks? flow_recv_exact(@flow, @mutable rep_buf[..], rep_len1, rep_total, dl)
+        };
+        let parsed: |s5|::Reply = match rep_all_s == OK && rep_total <= 300 {
+            true -> |s5|::parse_reply(@rep_buf[0..rep_total]),
+            false -> |s5|::Reply { .. }
+        };
+        let tun_ok: bool8 = rep_all_s == OK && parsed.status == |s5|::OK && parsed.reply_code == |s5|::REP_SUCCEEDED;
+        let fail_code: u8 = match {
+            rep_all_s != OK -> rep_all_s,
+            parsed.status == |s5|::REFUSED -> PROXY_REFUSED,
+            _ -> PROXY_REFUSED
+        };
+        transition !tun_ok {
+            true -> blocks? fail_close(flow, fail_code, parsed.reply_code),
+            false -> blocks? run_inner_https(proto, gr, meth, addr, pol, xhdr, req_b, flow, dl, resp_b)
+        }
+    }
+
+    machine do_userpass(
+        f: @|net|::ConnectedFlow,
+        u: @[u8],
+        p: @[u8],
+        dl: u64
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable auth_pkt: [u8; 520];
+        let alen: u64 = |s5|::write_userpass_auth(@mutable auth_pkt[..], u, p);
+        let s0: u8 = match alen > 0 && alen <= 520 {
+            true -> blocks? flow_send_all(f, @auth_pkt[0..alen], 0, dl),
+            false -> REFUSED
+        };
+        mutable arep: [u8; 2];
+        let s1: u8 = match s0 == OK {
+            true -> blocks? flow_recv_exact(f, @mutable arep[..], 0, 2, dl),
+            false -> s0
+        };
+        let ar: |s5|::AuthReply = match s1 == OK {
+            true -> |s5|::parse_auth_reply(@arep[..]),
+            false -> |s5|::AuthReply { .. }
+        };
+        transition {
+            s1 != OK -> s1,
+            ar.status == |s5|::OK -> OK,
+            _ -> PROXY_AUTH_FAILED
+        }
+    }
+
+    machine fail_close(
+        f: |net|::ConnectedFlow,
+        code: u8,
+        srep: u8
+    ) -> ProxyResponse
+        blocks?
+        reaches |auth|::Network
+    {
+        _ = blocks? |net|::NetworkService::close_flow(f);
+        ProxyResponse { outcome: code, socks_reply: srep, .. }
+    }
+
+    machine run_inner_https(
+        proto: u8,
+        gr: @[u8],
+        meth: @[u8],
+        addr: @[u8],
+        pol: @|https|::SecurityPolicy,
+        xhdr: @[u8],
+        req_b: @[u8],
+        f: |net|::ConnectedFlow,
+        dl: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let hr: |https|::Response = blocks? |https|::execute_on_flow(proto, gr, meth, addr, pol, xhdr, req_b, f, dl, resp_b);
+        ProxyResponse {
+            outcome: map_https_outcome(hr.outcome),
+            proxy_status: 200,
+            socks_reply: |s5|::REP_SUCCEEDED,
+            outer_cipher_suite: 0u16,
+            outer_tls_error: 0u8,
+            https: hr
+        }
+    }
+}
+
+// =========================================================================
+// 2. Pure-Omega Plaintext HTTP/1.1 CONNECT -> TLS 1.3 HTTPS/1.1 or HTTP/2
+// =========================================================================
+public machine http_connect_https_request(
+    protocol: u8,
+    proxy_endpoint: |race|::Candidate,
+    proxy_user: @[u8],
+    proxy_password: @[u8],
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    origin_policy: @|https|::SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    timeout_ms: u32,
+    response_body: @mutable [u8]
+) -> ProxyResponse
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let now: u64 = |tlschan|::now();
+    let deadline: u64 = now +| (timeout_ms as u64);
+    let target: |url|::Target = |url|::prepare(address);
+    let orig_len: u64 = target.origin_length;
+    let grant_ok: bool8 = target.status == |url|::OK && target.tls && orig_len <= 267 && |slice|::bytes_equal(@target.origin[0..orig_len], grant);
+    let has_auth: bool8 = proxy_user.length > 0 || proxy_password.length > 0;
+    mutable opening: |tunnel|::Opening;
+    let prep_ok: bool8 = grant_ok && match has_auth {
+        true -> |tunnel|::prepare(@mutable opening, @target, proxy_user, proxy_password),
+        false -> |tunnel|::prepare_anonymous(@mutable opening, @target)
+    };
+    let entries: [|race|::Candidate; 1] = [proxy_endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], proxy_endpoint.family, 50, now, deadline);
+    let osz: u64 = opening.size;
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && now < deadline && prep_ok && osz > 0 && osz <= opening.bytes.length && route.status == |race|::RUNNING;
+    transition !valid {
+        true -> ProxyResponse { outcome: REFUSED, .. },
+        false ->
+            blocks? dial_http_proxy(
+                @mutable route,
+                |dial|::Live::Idle {},
+                @opening.bytes[0..osz],
+                protocol,
+                grant,
+                method,
+                address,
+                origin_policy,
+                extra_headers,
+                request_body,
+                deadline,
+                response_body
+            )
+    }
+
+    machine dial_http_proxy(
+        r: @mutable |race|::Race,
+        pending: |dial|::Live,
+        connect_req: @[u8],
+        proto: u8,
+        gr: @[u8],
+        meth: @[u8],
+        addr: @[u8],
+        pol: @|https|::SecurityPolicy,
+        xhdr: @[u8],
+        req_b: @[u8],
+        dl: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let step: |dial|::Progress = blocks? |dial|::step(r, pending, 250);
+        transition step {
+            |dial|::Progress::Failed -> ProxyResponse { outcome: PROXY_CONNECT_FAILED, .. },
+            |dial|::Progress::More { sockets } -> blocks? dial_http_proxy(r, sockets, connect_req, proto, gr, meth, addr, pol, xhdr, req_b, dl, resp_b),
+            |dial|::Progress::Open { flow } -> blocks? do_connect(flow, connect_req, proto, gr, meth, addr, pol, xhdr, req_b, dl, resp_b)
+        }
+    }
+
+    machine do_connect(
+        flow: |net|::ConnectedFlow,
+        connect_req: @[u8],
+        proto: u8,
+        gr: @[u8],
+        meth: @[u8],
+        addr: @[u8],
+        pol: @|https|::SecurityPolicy,
+        xhdr: @[u8],
+        req_b: @[u8],
+        dl: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let s0: u8 = blocks? flow_send_all(@flow, connect_req, 0, dl);
+        mutable reply: |tunnel|::Reply;
+        let dec: u8 = match s0 == OK {
+            true -> blocks? read_connect_reply(@flow, @mutable reply, dl, 64),
+            false -> s0
+        };
+        transition dec != OK {
+            true -> blocks? fail_connect(flow, dec, reply.status),
+            false -> blocks? run_tunneled_https(proto, gr, meth, addr, pol, xhdr, req_b, flow, dl, reply.status, resp_b)
+        }
+    }
+
+    machine read_connect_reply(
+        f: @|net|::ConnectedFlow,
+        rep: @mutable |tunnel|::Reply,
+        dl: u64,
+        fuel: u64
+    ) -> u8
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        transition fuel == 0 {
+            true -> LIMIT,
+            false -> blocks? step_reply(f, rep, dl, fuel)
+        }
+    }
+
+    machine step_reply(
+        f: @|net|::ConnectedFlow,
+        rep: @mutable |tunnel|::Reply,
+        dl: u64,
+        fuel: u64
+    ) -> u8
+        requires fuel > 0
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkReceive
+    {
+        mutable chunk: [u8; 1024];
+        let rc: RecvChunk = blocks? flow_recv_some(f, @mutable chunk[..], dl);
+        let d: |tunnel|::Decision = match rc.status == OK {
+            true -> |tunnel|::receive(rep, @chunk[0..rc.count], rc.eof),
+            false -> |tunnel|::Decision::Refused
+        };
+        transition {
+            rc.status != OK -> rc.status,
+            d in |tunnel|::Decision::Open -> OK,
+            d in |tunnel|::Decision::Limit -> LIMIT,
+            d in |tunnel|::Decision::More -> blocks? read_connect_reply(f, rep, dl, fuel - 1),
+            rep.status == 407 -> PROXY_AUTH_FAILED,
+            _ -> PROXY_REFUSED
+        }
+    }
+
+    machine fail_connect(
+        f: |net|::ConnectedFlow,
+        code: u8,
+        pstatus: u64
+    ) -> ProxyResponse
+        blocks?
+        reaches |auth|::Network
+    {
+        _ = blocks? |net|::NetworkService::close_flow(f);
+        ProxyResponse { outcome: code, proxy_status: pstatus, .. }
+    }
+
+    machine run_tunneled_https(
+        proto: u8,
+        gr: @[u8],
+        meth: @[u8],
+        addr: @[u8],
+        pol: @|https|::SecurityPolicy,
+        xhdr: @[u8],
+        req_b: @[u8],
+        f: |net|::ConnectedFlow,
+        dl: u64,
+        pstatus: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let hr: |https|::Response = blocks? |https|::execute_on_flow(proto, gr, meth, addr, pol, xhdr, req_b, f, dl, resp_b);
+        ProxyResponse {
+            outcome: map_https_outcome(hr.outcome),
+            proxy_status: pstatus,
+            socks_reply: 0u8,
+            outer_cipher_suite: 0u16,
+            outer_tls_error: 0u8,
+            https: hr
+        }
+    }
+}
+
+// =========================================================================
+// 3. Pure-Omega Encrypted HTTPS CONNECT (True Nested TLS 1.3-in-TLS 1.3!)
+// =========================================================================
+const STAGE_CONNECT: u8 = 0;
+const STAGE_INNER_HS: u8 = 1;
+const STAGE_INNER_APP: u8 = 2;
+
+const INNER_RX_CAP: u64 = 16384;
+
+data NestedState {
+    stage: u8;
+    protocol: u8;
+    origin_host: [u8; 253];
+    origin_host_len: u64;
+    origin_policy: |https|::SecurityPolicy;
+    is_head: bool8;
+    connect_reply: |tunnel|::Reply;
+    proxy_status: u64;
+    proxy_failed: bool8;
+    origin_tls_failed: bool8;
+    inner_conn: |tls|::Connection;
+    inner_rx: [u8; 16384];
+    inner_rx_pos: u64;
+    inner_rx_len: u64;
+    inner_app: [u8; 16384];
+    inner_flight: [u8; 1024];
+    inner_rec: [u8; 16645];
+    inner_req_head: [u8; 2048];
+    inner_req_head_len: u64;
+    inner_req_body: [u8; 4096];
+    inner_req_body_len: u64;
+    inner_req_sent: bool8;
+    inner_h2: |h2_session|::Session;
+    h2_opening: [u8; 39];
+    h2_rx: [u8; 16384];
+    h2_rx_pos: u64;
+    h2_rx_len: u64;
+    h2_out: [u8; 8192];
+    h1_rx: [u8; 16384];
+    h1_rx_len: u64;
+    h1_parser: |http_wire|::Stream;
+    h1_body_start: u64;
+    h1_head_done: bool8;
+    h1_chunked: bool8;
+    h1_has_cl: bool8;
+    h1_cl: u64;
+    resp_status: u64;
+    resp_body: [u8; 16384];
+    resp_body_len: u64;
+    resp_body_limit: u64;
+    inner_cipher_suite: u16;
+    inner_group: u16;
+    inner_tls_error: u8;
+}
+
+data NestedDummy [copy] {
+    unused: u8;
+}
+
+machine inner_apply_policy(
+    c: @mutable |tls|::Connection,
+    pol: @|https|::SecurityPolicy,
+    host: @[u8],
+    alpn: @[u8],
+    flight_out: @mutable [u8]
+) -> u64
+    ensures result <= flight_out.length
+    reaches none
+{
+    let ch_len: u64 = |tls|::client_begin_dual_ecdh(
+        c,
+        @pol.entropy.client_random,
+        @pol.entropy.x25519_scalar,
+        @pol.entropy.p256_scalar,
+        host,
+        alpn,
+        true,
+        pol.preferred_cipher,
+        flight_out
+    );
+    let ca_ok: bool8 = ch_len > 0 && match pol.anchor.kind {
+        1u8 -> |tls|::client_set_trusted_ca_ed25519(c, @pol.anchor.ed25519),
+        2u8 -> |tls|::client_set_trusted_ca_p256(c, @pol.anchor.p256),
+        4u8 -> |tls|::client_set_trusted_ca_p384(c, @pol.anchor.p384),
+        3u8 ->
+            match pol.anchor.rsa_modulus_len >= 256 && pol.anchor.rsa_modulus_len <= 512 {
+                true -> |tls|::client_set_trusted_ca_rsa(c, @pol.anchor.rsa_modulus[0..pol.anchor.rsa_modulus_len], pol.anchor.rsa_exponent),
+                false -> false
+            },
+        _ -> false
+    };
+    let time_ok: bool8 = !pol.has_utc_time || |tls|::client_set_utc_time(c, pol.utc_now_unix);
+    transition ch_len > 0 && ca_ok && time_ok {
+        true -> ch_len,
+        false -> 0
+    }
+}
+
+machine append_body_bytes(
+    dst: @mutable [u8],
+    dst_len: @mutable u64,
+    resp_limit: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let cur: u64 = $dst_len;
+    let lim0: u64 = match resp_limit <= dst.length {
+        true -> resp_limit,
+        false -> dst.length
+    };
+    let ok: bool8 = cur <= lim0 && src.length <= lim0 - cur && (src.length == 0 || |slice|::copy_bytes_range(src, dst, 0, cur, src.length));
+    match ok {
+        true -> {
+            $dst_len = cur + src.length;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine nested_h1_chunks(
+    s: @mutable NestedState,
+    budget: u64
+) -> u8
+    terminates by budget
+    reaches none
+{
+    let cursor: u64 = s.h1_body_start;
+    let used: u64 = s.h1_rx_len;
+    let step: |http_chunk|::ChunkStep = match cursor <= used && used <= 16384 {
+        true -> |http_chunk|::decode_chunk(@s.h1_rx[cursor..used]),
+        false -> |http_chunk|::ChunkStep { status: |http_chunk|::INVALID, .. }
+    };
+    let res: u8 = match {
+        step.status == |http_chunk|::MORE -> |tlschan|::MORE,
+        step.status != |http_chunk|::OK -> |tlschan|::INVALID,
+        step.done -> {
+            s.h1_body_start = cursor +| step.consumed;
+            |tlschan|::OK
+        },
+        _ -> {
+            let src_start: u64 = cursor +| step.data_offset;
+            let dlen: u64 = step.data_length;
+            let src_end: u64 = src_start +| dlen;
+            let copied: bool8 = match src_start <= used && used <= 16384 && dlen <= used - src_start && src_start <= src_end && src_end <= 16384 {
+                true -> append_body_bytes(@mutable s.resp_body[..], @mutable s.resp_body_len, s.resp_body_limit, @s.h1_rx[src_start..src_end]),
+                false -> false
+            };
+            match copied {
+                true -> {
+                    s.h1_body_start = cursor +| step.consumed;
+                    |tlschan|::MORE
+                },
+                false -> |tlschan|::LIMIT
+            }
+        }
+    };
+    let more: bool8 = res == |tlschan|::MORE && step.status == |http_chunk|::OK && !step.done && budget > 0;
+    transition more {
+        true -> nested_h1_chunks(s, budget - 1),
+        false -> res
+    }
+}
+
+machine nested_h1_step(
+    ns: @mutable NestedState,
+    eof: bool8
+) -> u8
+    reaches none
+{
+    let rlen: u64 = ns.h1_rx_len;
+    let st: u8 = match rlen > 16384 {
+        true -> |tlschan|::LIMIT,
+        false -> {
+            match !ns.h1_head_done {
+                true -> {
+                    let fs: u8 = |http_wire|::feed(@mutable ns.h1_parser, @ns.h1_rx[0..rlen], eof);
+                    match {
+                        fs == |http_wire|::SHORT && !eof -> |tlschan|::MORE,
+                        fs != |http_wire|::OK -> |tlschan|::INVALID,
+                        _ -> {
+                            ns.h1_head_done = true;
+                            ns.resp_status = ns.h1_parser.message.status_code;
+                            ns.h1_body_start = ns.h1_parser.message.header_length;
+                            ns.h1_chunked = ns.h1_parser.message.chunked;
+                            ns.h1_has_cl = ns.h1_parser.message.has_length;
+                            ns.h1_cl = ns.h1_parser.message.content_length;
+                            nested_h1_body(ns, eof)
+                        }
+                    }
+                },
+                false -> nested_h1_body(ns, eof)
+            }
+        }
+    };
+    st
+
+    machine nested_h1_body(
+        s: @mutable NestedState,
+        is_eof: bool8
+    ) -> u8
+        reaches none
+    {
+        let start: u64 = s.h1_body_start;
+        let len: u64 = s.h1_rx_len;
+        let body_len: u64 = match start <= len && len <= 16384 {
+            true -> len - start,
+            false -> 0
+        };
+        let status_no_body: bool8 = s.is_head || s.resp_status == 204 || s.resp_status == 304;
+        let res: u8 = match {
+            status_no_body -> |tlschan|::OK,
+            s.h1_chunked -> {
+                let cs: u8 = nested_h1_chunks(s, 32);
+                match cs == |tlschan|::MORE && is_eof {
+                    true -> |tlschan|::INVALID,
+                    false -> cs
+                }
+            },
+            s.h1_has_cl -> {
+                let cl: u64 = s.h1_cl;
+                let ready: bool8 = body_len >= cl && start <= len && len <= 16384 && cl <= len - start;
+                match ready {
+                    true -> {
+                        let cl_end: u64 = start + cl;
+                        match append_body_bytes(@mutable s.resp_body[..], @mutable s.resp_body_len, s.resp_body_limit, @s.h1_rx[start..cl_end]) {
+                            true -> |tlschan|::OK,
+                            false -> |tlschan|::LIMIT
+                        }
+                    },
+                    false ->
+                        match is_eof {
+                            true -> |tlschan|::INVALID,
+                            false -> |tlschan|::MORE
+                        }
+                }
+            },
+            is_eof && start <= len && len <= 16384 ->
+                match append_body_bytes(@mutable s.resp_body[..], @mutable s.resp_body_len, s.resp_body_limit, @s.h1_rx[start..len]) {
+                    true -> |tlschan|::OK,
+                    false -> |tlschan|::LIMIT
+                },
+            _ -> |tlschan|::MORE
+        };
+        res
+    }
+}
+
+machine nested_h2_drain(
+    ns: @mutable NestedState,
+    outer_out: @mutable [u8],
+    fuel: u64
+) -> |tlschan|::Step
+    terminates by fuel
+    reaches none
+{
+    let pos: u64 = ns.h2_rx_pos;
+    let len: u64 = ns.h2_rx_len;
+    let step: |tlschan|::Step = match {
+        fuel == 0 -> |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 },
+        pos > len || len > 16384 -> |tlschan|::Step { status: |tlschan|::INVALID, write: 0 },
+        pos == len -> {
+            let can_up: bool8 = ns.inner_h2.peer.submitted && ns.inner_h2.request.has_body && !ns.inner_h2.peer.body_done && !ns.inner_req_sent
+                && ns.inner_req_body_len > 0 && ns.inner_req_body_len <= 4096;
+            match can_up {
+                true -> {
+                    let w: u64 = |h2_session|::write_data(@mutable ns.inner_h2, @ns.inner_req_body[0..ns.inner_req_body_len], true, @mutable ns.h2_out[..]);
+                    match w >= 9 && w <= 8192 {
+                        true -> {
+                            ns.inner_req_sent = true;
+                            let enc: u64 = |tls|::write_app_data(@mutable ns.inner_conn, @ns.h2_out[0..w], outer_out);
+                            match enc > 0 {
+                                true -> |tlschan|::Step { status: |tlschan|::MORE, write: enc },
+                                false -> |tlschan|::Step { status: |tlschan|::TLS_FAILED, write: 0 }
+                            }
+                        },
+                        false -> |tlschan|::Step { status: |tlschan|::MORE, write: 0 }
+                    }
+                },
+                false -> |tlschan|::Step { status: |tlschan|::MORE, write: 0 }
+            }
+        },
+        _ -> {
+            let ev: |h2_session|::Event = |h2_session|::receive(@mutable ns.inner_h2, @ns.h2_rx[pos..len], @mutable ns.h2_out[..]);
+            ns.h2_rx_pos = pos +| ev.consumed;
+            let bad_cons: bool8 = ev.consumed == 0 || ev.consumed > len - pos;
+            let start_i: u64 = ns.inner_h2.input.position;
+            let stop_i: u64 = ns.inner_h2.input.stop;
+            let pub_st: u8 = match {
+                bad_cons -> |tlschan|::INVALID,
+                ev.kind == |h2_ev|::Kind::Limit -> |tlschan|::LIMIT,
+                ev.kind == |h2_ev|::Kind::Invalid || ev.kind == |h2_ev|::Kind::Reset || ev.kind == |h2_ev|::Kind::Refused -> |tlschan|::INVALID,
+                ev.kind == |h2_ev|::Kind::Head -> {
+                    ns.resp_status = ns.inner_h2.response.fields.status as u64;
+                    |tlschan|::MORE
+                },
+                ev.kind == |h2_ev|::Kind::Body -> {
+                    let ok_b: bool8 = start_i < stop_i && stop_i <= 16393 && append_body_bytes(
+                        @mutable ns.resp_body[..],
+                        @mutable ns.resp_body_len,
+                        ns.resp_body_limit,
+                        @ns.inner_h2.input.bytes[start_i..stop_i]
+                    );
+                    match ok_b {
+                        true -> |tlschan|::MORE,
+                        false -> |tlschan|::LIMIT
+                    }
+                },
+                _ -> |tlschan|::MORE
+            };
+            let st: u8 = match pub_st == |tlschan|::MORE && ev.complete {
+                true -> |tlschan|::OK,
+                false -> pub_st
+            };
+            match st == |tlschan|::MORE && ev.write > 0 && ev.write <= 8192 {
+                true -> {
+                    let enc: u64 = |tls|::write_app_data(@mutable ns.inner_conn, @ns.h2_out[0..ev.write], outer_out);
+                    match enc > 0 {
+                        true -> |tlschan|::Step { status: |tlschan|::MORE, write: enc },
+                        false -> |tlschan|::Step { status: |tlschan|::TLS_FAILED, write: 0 }
+                    }
+                },
+                false -> |tlschan|::Step { status: st, write: 0 }
+            }
+        }
+    };
+    let done: bool8 = step.status != |tlschan|::MORE || step.write > 0 || pos == len;
+    transition done {
+        true -> step,
+        false -> nested_h2_drain(ns, outer_out, fuel - 1)
+    }
+}
+
+machine nested_step_inner_tls(
+    ns: @mutable NestedState,
+    outer_out: @mutable [u8],
+    eof: bool8,
+    fuel: u64
+) -> |tlschan|::Step
+    terminates by fuel
+    reaches none
+{
+    let pos: u64 = ns.inner_rx_pos;
+    let len: u64 = ns.inner_rx_len;
+    let empty: bool8 = pos >= len || len > INNER_RX_CAP;
+    transition {
+        fuel == 0 -> |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 },
+        empty && eof && ns.stage == STAGE_INNER_APP && ns.protocol == PROTO_HTTP11 -> finish_h1_eof(ns),
+        empty && eof -> |tlschan|::Step { status: |tlschan|::INVALID, write: 0 },
+        empty -> |tlschan|::Step { status: |tlschan|::MORE, write: 0 },
+        _ -> inner_step_one(ns, outer_out, eof, fuel)
+    }
+
+    machine finish_h1_eof(
+        s: @mutable NestedState
+    ) -> |tlschan|::Step
+        reaches none
+    {
+        let st: u8 = nested_h1_step(s, true);
+        |tlschan|::Step { status: st, write: 0 }
+    }
+
+    machine inner_step_one(
+        s: @mutable NestedState,
+        out_b: @mutable [u8],
+        is_eof: bool8,
+        rem: u64
+    ) -> |tlschan|::Step
+        requires rem > 0
+        terminates by rem
+        reaches none
+    {
+        let p: u64 = s.inner_rx_pos;
+        let l: u64 = s.inner_rx_len;
+        let ok_sl: bool8 = p < l && l <= INNER_RX_CAP;
+        let ev: |tls|::StepEvent = match ok_sl {
+            true -> |tls|::client_step(@mutable s.inner_conn, @s.inner_rx[p..l], @mutable s.inner_app[..], @mutable s.inner_flight[..]),
+            false -> |tls|::StepEvent { kind: |tls|::EV_ERROR, .. }
+        };
+        s.inner_rx_pos = p +| ev.consumed;
+        s.inner_cipher_suite = s.inner_conn.cipher_suite;
+        s.inner_group = s.inner_conn.negotiated_group;
+        s.inner_tls_error = s.inner_conn.error;
+        let copied_flight: bool8 = ev.flight_len == 0 || (ev.flight_len <= 1024 && |slice|::copy_bytes_range(
+            @s.inner_flight[0..ev.flight_len],
+            out_b,
+            0,
+            0,
+            ev.flight_len
+        ));
+        let step_res: |tlschan|::Step = match {
+            !copied_flight -> |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 },
+            ev.kind == |tls|::EV_ERROR -> {
+                s.origin_tls_failed = true;
+                |tlschan|::Step { status: |tlschan|::TLS_FAILED, write: 0 }
+            },
+            ev.kind == |tls|::EV_ESTABLISHED -> {
+                let want_h2: bool8 = s.protocol == PROTO_HTTP2;
+                let alen: u64 = s.inner_conn.negotiated_alpn_len;
+                let alpn_ok: bool8 = !want_h2 || (alen == 2 && |slice|::bytes_equal(@s.inner_conn.negotiated_alpn[0..2], "h2"));
+                let auth_ok: bool8 = s.inner_conn.state == |tls|::STATE_ESTABLISHED && s.inner_conn.cert_verified == 1u8 && s.inner_conn.cv_verified == 1u8
+                    && (!s.origin_policy.has_utc_time || s.inner_conn.time_verified == 1u8) && alpn_ok;
+                match !auth_ok {
+                    true -> {
+                        s.origin_tls_failed = true;
+                        |tlschan|::Step { status: |tlschan|::TLS_FAILED, write: 0 }
+                    },
+                    false -> {
+                        s.stage = STAGE_INNER_APP;
+                        // Emit inner TLS 1.3 Finished flight + first encrypted application record together!
+                        let fl: u64 = ev.flight_len;
+                        let app_enc: u64 = match want_h2 {
+                            true -> {
+                                s.inner_req_sent = s.inner_req_body_len == 0;
+                                |tls|::write_app_data(@mutable s.inner_conn, @s.h2_opening[..], @mutable s.inner_rec[..])
+                            },
+                            false -> {
+                                let hlen: u64 = match s.inner_req_head_len <= 2048 {
+                                    true -> s.inner_req_head_len,
+                                    false -> 0
+                                };
+                                mutable req_all: [u8; 6144];
+                                let blen: u64 = match s.inner_req_body_len <= 4096 {
+                                    true -> s.inner_req_body_len,
+                                    false -> 0
+                                };
+                                _ = |slice|::copy_bytes_range(@s.inner_req_head[0..hlen], @mutable req_all[..], 0, 0, hlen);
+                                _ = |slice|::copy_bytes_range(@s.inner_req_body[0..blen], @mutable req_all[..], 0, hlen, blen);
+                                s.inner_req_sent = true;
+                                |tls|::write_app_data(@mutable s.inner_conn, @req_all[0..(hlen + blen)], @mutable s.inner_rec[..])
+                            }
+                        };
+                        let tot_w: u64 = fl +| app_enc;
+                        let fit_w: bool8 = app_enc > 0 && app_enc <= 16645 && fl <= out_b.length && app_enc <= out_b.length - fl && |slice|::copy_bytes_range(
+                            @s.inner_rec[0..app_enc],
+                            out_b,
+                            0,
+                            fl,
+                            app_enc
+                        );
+                        match fit_w {
+                            true -> |tlschan|::Step { status: |tlschan|::MORE, write: tot_w },
+                            false -> |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 }
+                        }
+                    }
+                }
+            },
+            ev.kind == |tls|::EV_CLOSE_NOTIFY ->
+                match s.stage == STAGE_INNER_APP && s.protocol == PROTO_HTTP11 {
+                    true -> |tlschan|::Step { status: nested_h1_step(s, true), write: 0 },
+                    false -> |tlschan|::Step { status: |tlschan|::INVALID, write: 0 }
+                },
+            ev.kind == |tls|::EV_NEED_MORE -> |tlschan|::Step { status: |tlschan|::MORE, write: ev.flight_len },
+            ev.kind == |tls|::EV_APP_DATA -> {
+                let dlen: u64 = ev.app_data_len;
+                match s.protocol == PROTO_HTTP2 {
+                    true -> {
+                        let rem_h2: u64 = match s.h2_rx_pos <= s.h2_rx_len && s.h2_rx_len <= 16384 {
+                            true -> s.h2_rx_len - s.h2_rx_pos,
+                            false -> 0
+                        };
+                        // Compact unread h2 bytes to front before appending
+                        let compact_ok: bool8 = rem_h2 == 0 || (s.h2_rx_pos <= 16384 && rem_h2 <= 16384 - s.h2_rx_pos && compact_buf(
+                            @mutable s.h2_rx,
+                            s.h2_rx_pos,
+                            rem_h2,
+                            0
+                        ));
+                        s.h2_rx_pos = 0;
+                        s.h2_rx_len = rem_h2;
+                        let fit_h2: bool8 = compact_ok && dlen <= 16384 - rem_h2 && (dlen == 0 || |slice|::copy_bytes_range(
+                            @s.inner_app[0..dlen],
+                            @mutable s.h2_rx[..],
+                            0,
+                            rem_h2,
+                            dlen
+                        ));
+                        match fit_h2 {
+                            true -> {
+                                s.h2_rx_len = rem_h2 + dlen;
+                                nested_h2_drain(s, out_b, 32)
+                            },
+                            false -> |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 }
+                        }
+                    },
+                    false -> {
+                        let fit_h1: bool8 = s.h1_rx_len <= 16384 && dlen <= 16384 - s.h1_rx_len && (dlen == 0 || |slice|::copy_bytes_range(
+                            @s.inner_app[0..dlen],
+                            @mutable s.h1_rx[..],
+                            0,
+                            s.h1_rx_len,
+                            dlen
+                        ));
+                        match fit_h1 {
+                            true -> {
+                                s.h1_rx_len = s.h1_rx_len + dlen;
+                                let h1s: u8 = nested_h1_step(s, false);
+                                |tlschan|::Step { status: h1s, write: 0 }
+                            },
+                            false -> |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 }
+                        }
+                    }
+                }
+            },
+            _ -> |tlschan|::Step { status: |tlschan|::MORE, write: ev.flight_len }
+        };
+        let keep_going: bool8 = step_res.status == |tlschan|::MORE && step_res.write == 0 && ev.kind != |tls|::EV_NEED_MORE && ev.consumed > 0;
+        transition keep_going {
+            true -> nested_step_inner_tls(s, out_b, is_eof, rem - 1),
+            false -> step_res
+        }
+    }
+
+    machine compact_buf(
+        buf: @mutable [u8; 16384],
+        from: u64,
+        count: u64,
+        idx: u64
+    ) -> bool8
+        requires from <= 16384 && count <= 16384 - from && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        match idx < count && idx < 16384 && from + idx < 16384 {
+            true -> {
+                buf[idx] = buf[from + idx];
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> true,
+            false -> compact_buf(buf, from, count, idx + 1)
+        }
+    }
+}
+
+machine nested_outer_turn(
+    ns: @mutable NestedState,
+    _dummy: @mutable NestedDummy,
+    _outer_cipher: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |tlschan|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    let timed_out: bool8 = |tlschan|::now() >= deadline;
+    let step: |tlschan|::Step = match {
+        timed_out -> |tlschan|::Step { status: |tlschan|::TIMEOUT, write: 0 },
+        ns.stage == STAGE_CONNECT -> {
+            match bytes.length == 0 && !eof {
+                true -> |tlschan|::Step { status: |tlschan|::MORE, write: 0 },
+                false -> {
+                    let dec: |tunnel|::Decision = |tunnel|::receive(@mutable ns.connect_reply, bytes, eof);
+                    ns.proxy_status = ns.connect_reply.status;
+                    match dec {
+                        |tunnel|::Decision::More -> |tlschan|::Step { status: |tlschan|::MORE, write: 0 },
+                        |tunnel|::Decision::Limit -> {
+                            ns.proxy_failed = true;
+                            |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 }
+                        },
+                        |tunnel|::Decision::Refused -> {
+                            ns.proxy_failed = true;
+                            |tlschan|::Step { status: |tlschan|::REFUSED, write: 0 }
+                        },
+                        |tunnel|::Decision::Open -> {
+                            ns.stage = STAGE_INNER_HS;
+                            let hlen: u64 = match ns.origin_host_len <= 253 {
+                                true -> ns.origin_host_len,
+                                false -> 0
+                            };
+                            let alpn: @[u8] = match ns.protocol == PROTO_HTTP2 {
+                                true -> "h2",
+                                false -> "http/1.1"
+                            };
+                            let ch_len: u64 = inner_apply_policy(@mutable ns.inner_conn, @ns.origin_policy, @ns.origin_host[0..hlen], alpn, output);
+                            match ch_len > 0 {
+                                true -> |tlschan|::Step { status: |tlschan|::MORE, write: ch_len },
+                                false -> {
+                                    ns.origin_tls_failed = true;
+                                    |tlschan|::Step { status: |tlschan|::REFUSED, write: 0 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ -> {
+            // Compact unread inner_rx bytes and append new decrypted bytes from outer TLS 1.3
+            let unread: u64 = match ns.inner_rx_pos <= ns.inner_rx_len && ns.inner_rx_len <= INNER_RX_CAP {
+                true -> ns.inner_rx_len - ns.inner_rx_pos,
+                false -> 0
+            };
+            let compact_ok: bool8 = unread == 0 || (ns.inner_rx_pos <= INNER_RX_CAP && unread <= INNER_RX_CAP - ns.inner_rx_pos && shift_inner(
+                @mutable ns.inner_rx,
+                ns.inner_rx_pos,
+                unread,
+                0
+            ));
+            ns.inner_rx_pos = 0;
+            ns.inner_rx_len = unread;
+            let append_ok: bool8 = compact_ok && bytes.length <= INNER_RX_CAP - unread && (bytes.length == 0 || |slice|::copy_bytes_range(
+                bytes,
+                @mutable ns.inner_rx[..],
+                0,
+                unread,
+                bytes.length
+            ));
+            match !append_ok {
+                true -> |tlschan|::Step { status: |tlschan|::LIMIT, write: 0 },
+                false -> {
+                    ns.inner_rx_len = unread + bytes.length;
+                    nested_step_inner_tls(ns, output, eof, 32)
+                }
+            }
+        }
+    };
+    step
+
+    machine shift_inner(
+        buf: @mutable [u8; 16384],
+        from: u64,
+        count: u64,
+        idx: u64
+    ) -> bool8
+        requires from <= 16384 && count <= 16384 - from && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        match idx < count && idx < 16384 && from + idx < 16384 {
+            true -> {
+                buf[idx] = buf[from + idx];
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> true,
+            false -> shift_inner(buf, from, count, idx + 1)
+        }
+    }
+}
+
+// Execute a pure-Omega HTTPS/1.1 or HTTP/2 request through an encrypted HTTPS proxy
+// (outer TLS 1.3 to `proxy_host` verified with `proxy_policy`, `CONNECT`, then inner TLS 1.3
+// to `address` verified with independent `origin_policy`) over a single TCP socket!
+public machine https_connect_https_request(
+    protocol: u8,
+    proxy_endpoint: |race|::Candidate,
+    proxy_host: @[u8],
+    proxy_policy: @|https|::SecurityPolicy,
+    proxy_user: @[u8],
+    proxy_password: @[u8],
+    grant: @[u8],
+    method: @[u8],
+    address: @[u8],
+    origin_policy: @|https|::SecurityPolicy,
+    extra_headers: @[u8],
+    request_body: @[u8],
+    timeout_ms: u32,
+    response_body: @mutable [u8]
+) -> ProxyResponse
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let now: u64 = |tlschan|::now();
+    let deadline: u64 = now +| (timeout_ms as u64);
+    let target: |url|::Target = |url|::prepare(address);
+    let orig_len: u64 = target.origin_length;
+    let host_len: u64 = target.host_length;
+    let path_len: u64 = target.path_length;
+    let auth_len: u64 = target.authority_length;
+    let proto_ok: bool8 = protocol == PROTO_HTTP11 || protocol == PROTO_HTTP2;
+    let grant_ok: bool8 = proto_ok && target.status == |url|::OK && target.host_kind == |url|::DOMAIN && target.tls && orig_len <= 267 && |slice|::bytes_equal(
+        @target.origin[0..orig_len],
+        grant
+    ) && host_len > 0 && host_len <= 253 && path_len > 0 && path_len <= 4096 && auth_len > 0 && auth_len <= 259 && proxy_host.length > 0 && proxy_host.length <= 253
+        && request_body.length <= 4096;
+    let has_auth: bool8 = proxy_user.length > 0 || proxy_password.length > 0;
+    mutable opening: |tunnel|::Opening;
+    let prep_ok: bool8 = grant_ok && match has_auth {
+        true -> |tunnel|::prepare(@mutable opening, @target, proxy_user, proxy_password),
+        false -> |tunnel|::prepare_anonymous(@mutable opening, @target)
+    };
+    mutable ns: NestedState;
+    ns.stage = STAGE_CONNECT;
+    ns.protocol = protocol;
+    ns.origin_policy = $origin_policy;
+    ns.is_head = |slice|::bytes_equal(method, "HEAD");
+    ns.resp_body_limit = match response_body.length <= 16384 {
+        true -> response_body.length,
+        false -> 16384
+    };
+    let host_copied: bool8 = grant_ok && |slice|::copy_bytes_range(@target.host [0..host_len], @mutable ns.origin_host[..], 0, 0, host_len);
+    ns.origin_host_len = match host_copied {
+        true -> host_len,
+        false -> 0
+    };
+    let body_copied: bool8 = request_body.length == 0 || |slice|::copy_bytes_range(request_body, @mutable ns.inner_req_body[..], 0, 0, request_body.length);
+    ns.inner_req_body_len = match body_copied {
+        true -> request_body.length,
+        false -> 0
+    };
+    let inner_req_ok: bool8 = match {
+        !(prep_ok && host_copied && body_copied) -> false,
+        protocol == PROTO_HTTP2 ->
+            |h2_session|::begin_request(
+                @mutable ns.inner_h2,
+                @target,
+                method,
+                extra_headers,
+                request_body.length > 0,
+                request_body.length,
+                ns.resp_body_limit,
+                @mutable ns.h2_opening[..]
+            ) == 39,
+        _ -> {
+            let hl: u64 = |http_stream|::write_request_head(
+                @mutable ns.inner_req_head[..],
+                method,
+                @target.path[0..path_len],
+                @target.authority[0..auth_len],
+                false,
+                request_body.length > 0,
+                request_body.length,
+                false,
+                false,
+                extra_headers
+            );
+            ns.inner_req_head_len = hl;
+            hl > 0 && hl <= 2048
+        }
+    };
+    let entries: [|race|::Candidate; 1] = [proxy_endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], proxy_endpoint.family, 50, now, deadline);
+    let osz: u64 = opening.size;
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && now < deadline && inner_req_ok && osz > 0 && osz <= opening.bytes.length && route.status == |race|::RUNNING;
+    transition !valid {
+        true -> ProxyResponse { outcome: REFUSED, .. },
+        false ->
+            blocks? dial_https_proxy(
+                @mutable route,
+                |dial|::Live::Idle {},
+                proxy_host,
+                proxy_policy,
+                @opening.bytes[0..osz],
+                @mutable ns,
+                deadline,
+                response_body
+            )
+    }
+
+    machine dial_https_proxy(
+        r: @mutable |race|::Race,
+        pending: |dial|::Live,
+        phost: @[u8],
+        ppol: @|https|::SecurityPolicy,
+        connect_req: @[u8],
+        state: @mutable NestedState,
+        dl: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        let step: |dial|::Progress = blocks? |dial|::step(r, pending, 250);
+        transition step {
+            |dial|::Progress::Failed -> ProxyResponse { outcome: PROXY_CONNECT_FAILED, .. },
+            |dial|::Progress::More { sockets } -> blocks? dial_https_proxy(r, sockets, phost, ppol, connect_req, state, dl, resp_b),
+            |dial|::Progress::Open { flow } -> blocks? run_nested_flow(flow, phost, ppol, connect_req, state, dl, resp_b)
+        }
+    }
+
+    machine run_nested_flow(
+        flow: |net|::ConnectedFlow,
+        phost: @[u8],
+        ppol: @|https|::SecurityPolicy,
+        connect_req: @[u8],
+        state: @mutable NestedState,
+        dl: u64,
+        resp_b: @mutable [u8]
+    ) -> ProxyResponse
+        blocks?
+        terminates?
+        reaches |clock|::TimeHost + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+    {
+        mutable dummy: NestedDummy;
+        let sr: |tlschan|::SessionResult = blocks? |tlschan|::run_conversation::<NestedState, NestedDummy, nested_outer_turn>(
+            @flow,
+            phost,
+            "http/1.1",
+            false,
+            ppol,
+            connect_req,
+            dl,
+            state,
+            @mutable dummy
+        );
+        _ = blocks? |net|::NetworkService::close_flow(flow);
+        let blen: u64 = match state.resp_body_len <= 16384 && state.resp_body_len <= resp_b.length {
+            true -> state.resp_body_len,
+            false -> 0
+        };
+        let copied: bool8 = sr.status != |tlschan|::OK || blen == 0 || |slice|::copy_bytes_range(@state.resp_body[0..blen], resp_b, 0, 0, blen);
+        let final_outcome: u8 = match {
+            sr.status == |tlschan|::OK && copied -> OK,
+            sr.status == |tlschan|::OK -> LIMIT,
+            sr.status == |tlschan|::TIMEOUT -> TIMEOUT,
+            sr.status == |tlschan|::LIMIT -> LIMIT,
+            state.proxy_failed && state.proxy_status == 407 -> PROXY_AUTH_FAILED,
+            state.proxy_failed -> PROXY_REFUSED,
+            state.origin_tls_failed -> ORIGIN_TLS_FAILED,
+            sr.status == |tlschan|::TLS_FAILED -> PROXY_TLS_FAILED,
+            sr.status == |tlschan|::INVALID -> HTTP_FAILED,
+            _ -> IO_FAILED
+        };
+        ProxyResponse {
+            outcome: final_outcome,
+            proxy_status: state.proxy_status,
+            socks_reply: 0u8,
+            outer_cipher_suite: sr.cipher_suite,
+            outer_tls_error: sr.tls_error,
+            https: |https|::Response {
+                outcome: match final_outcome == OK {
+                    true -> |https|::OK,
+                    false -> |https|::HTTP_FAILED
+                },
+                protocol: state.protocol,
+                status: state.resp_status,
+                length: match final_outcome == OK {
+                    true -> blen,
+                    false -> 0
+                },
+                cipher_suite: state.inner_cipher_suite,
+                negotiated_group: state.inner_group,
+                tls_error: state.inner_tls_error,
+                ..
+            }
+        }
+    }
+}
