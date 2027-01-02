@@ -402,4 +402,60 @@ check:
 	status=0; timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-drift 2:0:200000000:1700000005000000000 </dev/null >/dev/null 2>&1 || status=$$?; test $$status = 2
 	status=0; timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-offset 2:-5000000000 --clock-drift 2:-5000000000:50000:1700000005000000000 </dev/null >/dev/null 2>&1 || status=$$?; test $$status = 2
 	status=0; timeout 10 $(INSPECT) $(D)/drift_ref.pcapng --session --attach $(D)/drift_cap.pcapng --clock-sync 2:2000:2000:1000:1000 </dev/null >/dev/null 2>&1 || status=$$?; test $$status = 2
+	# 10g. Piecewise NTP step-jump clock-change detection (forward step + drift, backward step with non-monotonic raw timestamps,
+	#      --jump-threshold override, O(1) indexed --packets step detection over PCAPNG, and full-duplex Protobuf protoc round-trip).
+	printf '%s\n' \
+	  'import struct' \
+	  'def udp_pkt(sport, dport):' \
+	  '    eth = b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00"' \
+	  '    udp = struct.pack("!HHHH", sport, dport, 12, 0) + b"STEP"' \
+	  '    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0x4000, 64, 17, 0, b"\xc0\x00\x02\x01", b"\xc0\x00\x02\x02")' \
+	  '    s = sum(struct.unpack("!10H", ip)); s = (s >> 16) + (s & 0xffff); c = (~(s + (s >> 16))) & 0xffff' \
+	  '    ip = ip[:10] + struct.pack("!H", c) + ip[12:]' \
+	  '    return eth + ip + udp' \
+	  'def write_pcapng_ns(path, items):' \
+	  '    shb = struct.pack("<IIIHHqI", 0x0a0d0d0a, 28, 0x1a2b3c4d, 1, 0, -1, 28)' \
+	  '    opt_ts = struct.pack("<HHBxxx", 9, 1, 9) + struct.pack("<HH", 0, 0)' \
+	  '    idb_len = 20 + len(opt_ts)' \
+	  '    idb = struct.pack("<IIHHI", 1, idb_len, 1, 0, 65535) + opt_ts + struct.pack("<I", idb_len)' \
+	  '    epbs = []' \
+	  '    for ts_ns, pkt in items:' \
+	  '        pad = (-len(pkt)) & 3' \
+	  '        blen = 32 + len(pkt) + pad' \
+	  '        epbs.append(struct.pack("<IIIIIII", 6, blen, 0, (ts_ns >> 32) & 0xffffffff, ts_ns & 0xffffffff, len(pkt), len(pkt)) + pkt + (b"\x00" * pad) + struct.pack("<I", blen))' \
+	  '    open(path, "wb").write(shb + idb + b"".join(epbs))' \
+	  't0 = 1700000000_000000000; s10 = 10_000000000; jmp = 2_500000000' \
+	  'ref_items = [(t0 + i * s10, udp_pkt(6000 + i, 5000)) for i in range(6)]' \
+	  'cap_items = [(t0 + i * s10 + (jmp if i >= 3 else 0), udp_pkt(7000 + i, 5000)) for i in range(6)]' \
+	  'write_pcapng_ns("$(D)/step_ref.pcapng", ref_items)' \
+	  'write_pcapng_ns("$(D)/step_cap.pcapng", cap_items)' \
+	  | python3 -
+	# Interactive JSONL: smooth (no jump), forward +2.5s NTP step (+50ppm -> +20ppm), backward -10s NTP step (-25ppm, non-monotonic cap_ns!),
+	# high --jump-threshold suppression, and O(1) indexed --packets detection across step_ref + step_cap PCAPNGs.
+	(ulimit -s 3072; printf '%s\n' \
+	  'calibrate 1700000000000000000 1700000005000000000 1700003600180000000 1700003605000000000 1700007200360000000 1700007205000000000 1700010800540000000 1700010807500000000 1700014400612000000 1700014407500000000 1700018000684000000 1700018007500000000' \
+	  'calibrate 1700000000000000000 1700000005000000000 1700000004999875000 1700000010000000000 1700000009999750000 1700000005000000000 1700000014999625000 1700000010000000000 1700000019999500000 1700000015000000000' \
+	  'calibrate --jump-threshold 5000000000 1700000000000000000 1700000005000000000 1700003600180000000 1700003605000000000 1700007200360000000 1700007205000000000 1700010800540000000 1700010807500000000 1700014400612000000 1700014407500000000 1700018000684000000 1700018007500000000' \
+	  'calibrate --packets 1 2 3 4 5 6 7 8 9 10 11 12' \
+	  'calibrate --jump-threshold 0 100 100 200 200' \
+	  'quit' \
+	  | timeout 10 $(INSPECT) $(D)/step_ref.pcapng --session --attach $(D)/step_cap.pcapng) >$(D)/step-cal.jsonl
+	jq -e '[.[] | select(.kind=="session_calibration")][0] | .pairs==6 and .has_jump==true and .jump_index==3 and .drift_ppb==50000 and .after_drift_ppb==20000 and .max_residual_ns==0 and .step_ns>=2499000000 and .step_ns<=2501000000' -s $(D)/step-cal.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_calibration")][1] | .pairs==5 and .has_jump==true and .jump_index==2 and .drift_ppb==-25000 and .after_drift_ppb==-25000 and .max_residual_ns==0 and .step_ns<=-9999000000 and .step_ns>=-10001000000' -s $(D)/step-cal.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_calibration")][2] | .pairs==6 and .has_jump==false' -s $(D)/step-cal.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_calibration")][3] | .pairs==6 and .has_jump==true and .jump_index==3 and .step_ns==2500000000 and .offset_ns==0 and .after_offset_ns==-2500000000 and .max_residual_ns==0' -s $(D)/step-cal.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_error")] | length == 1' -s $(D)/step-cal.jsonl >/dev/null
+	# Full-duplex Protobuf CalibrateRequest (with jump_threshold_ns) -> CalibrationResult (fields 6..11) canonical protoc round-trip!
+	printf '%s\n' \
+	  'requests { calibrate { by_packets: false jump_threshold_ns: 1000000 ref_values: [1700000000000000000, 1700000004999875000, 1700000009999750000, 1700000014999625000, 1700000019999500000] cap_values: [1700000005000000000, 1700000010000000000, 1700000005000000000, 1700000010000000000, 1700000015000000000] } }' \
+	  'requests { quit {} }' \
+	  | protoc --proto_path=tools/inspect --encode=cathedral.network.session.v1.RequestStream tools/inspect/session.proto >$(D)/step_pb_in.bin
+	(ulimit -s 3072; timeout 10 $(INSPECT) $(D)/step_ref.pcapng --session --protobuf --protobuf-in <$(D)/step_pb_in.bin) >$(D)/step_pb_out.bin
+	protoc --proto_path=tools/inspect --decode=cathedral.network.session.v1.Session tools/inspect/session.proto <$(D)/step_pb_out.bin >$(D)/step_pb_out.txt
+	protoc --proto_path=tools/inspect --encode=cathedral.network.session.v1.Session tools/inspect/session.proto <$(D)/step_pb_out.txt | cmp - $(D)/step_pb_out.bin
+	grep -qx '    has_jump: true' $(D)/step_pb_out.txt
+	grep -qx '    jump_index: 2' $(D)/step_pb_out.txt
+	grep -qx '    drift_ppb: -25000' $(D)/step_pb_out.txt
+	grep -qx '    after_drift_ppb: -25000' $(D)/step_pb_out.txt
+	grep -qx '    after_anchor_ns: 1700000005000000000' $(D)/step_pb_out.txt
 	@echo "session differential suite passed"

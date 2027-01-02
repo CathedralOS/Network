@@ -275,8 +275,9 @@ fingerprinting (size + head/tail 4 KiB), stored `clock_offset_ns`/`clock_drift_p
 and refusing corrupted or non-index files with exit code 5 without overwriting them.
 Supported commands ([session_commands.omg](views/session/session_commands.omg),
 [session.omg](views/session/session.omg)) include `summary`, `captures`,
-`calibrate [--packets] REF0 CAP0 REF1 CAP1 [...]` (exact integer Ordinary Least
-Squares slope estimation over 2..16 timestamp or O(1) indexed packet pairs),
+`calibrate [--packets] [--jump-threshold NS] REF0 CAP0 REF1 CAP1 [...]` (exact
+integer Ordinary Least Squares slope estimation and piecewise NTP forward/backward
+step-jump discontinuity detection over 2..16 timestamp or O(1) indexed packet pairs),
 `packet N`, `tree N`, `bytes N [OFFSET [LENGTH]]`,
 `query [--limit L] [--offset O] [--capture C] EXPR`,
 `timeline START END [--limit L] [--offset O] [--capture C]`,
