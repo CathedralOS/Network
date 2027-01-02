@@ -183,3 +183,190 @@ public machine select_earliest(
         }
     }
 }
+
+const NS_PER_SECOND: u64 = 1000000000;
+const NS_TO_RADIX_UNIT: u64 = 10000000;
+
+machine abs_i64(
+    value: i64
+) -> u64
+    requires value < 0i64
+    ensures result >= 1
+    reaches none
+{
+    let shifted: i64 = value + 1i64;
+    ((-shifted) as u64) + 1u64
+}
+
+// Apply a signed nanosecond clock-offset calibration to an exact 128-bit capture Instant.
+// Preserves sub-nanosecond fractional limbs (`fraction[1..7]`) and maintains `fraction[0] < RADIX`.
+public machine apply_offset_ns(
+    inst: Instant,
+    offset_ns: i64
+) -> Instant
+    ensures result.valid == inst.valid
+    ensures !result.valid || offset_ns == 0i64 || result.fraction[0] < RADIX
+    reaches none
+{
+    transition {
+        !inst.valid || offset_ns == 0i64 -> inst,
+        offset_ns > 0i64 -> add_pos(inst, offset_ns as u64),
+        _ -> sub_neg(inst, offset_ns)
+    }
+
+    machine add_pos(
+        base: Instant,
+        mag: u64
+    ) -> Instant
+        requires base.valid
+        ensures result.valid && result.fraction[0] < RADIX
+        reaches none
+    {
+        mutable out: Instant = base;
+        let sec_add: u64 = mag / NS_PER_SECOND;
+        let sub_ns: u64 = mag % NS_PER_SECOND;
+        let sub_units: u64 = sub_ns * NS_TO_RADIX_UNIT;
+        let cur_f0: u64 = match out.fraction[0] < RADIX {
+            true -> out.fraction[0],
+            false -> RADIX - 1
+        };
+        let sum_f0: u64 = cur_f0 + sub_units;
+        let carry: u64 = match sum_f0 >= RADIX {
+            true -> 1,
+            false -> 0
+        };
+        out.fraction[0] = match sum_f0 >= RADIX {
+            true -> sum_f0 - RADIX,
+            false -> sum_f0
+        };
+        let total_sec: u128 = (sec_add +| carry) as u128;
+        out.biased_seconds = out.biased_seconds +| total_sec;
+        out
+    }
+
+    machine sub_neg(
+        base: Instant,
+        off: i64
+    ) -> Instant
+        requires base.valid && off < 0i64
+        ensures result.valid && result.fraction[0] < RADIX
+        reaches none
+    {
+        let mag: u64 = abs_i64(off);
+        mutable out: Instant = base;
+        let sec_sub: u64 = mag / NS_PER_SECOND;
+        let sub_ns: u64 = mag % NS_PER_SECOND;
+        let sub_units: u64 = sub_ns * NS_TO_RADIX_UNIT;
+        let cur_f0: u64 = match out.fraction[0] < RADIX {
+            true -> out.fraction[0],
+            false -> RADIX - 1
+        };
+        let borrow: u64 = match cur_f0 < sub_units {
+            true -> 1,
+            false -> 0
+        };
+        out.fraction[0] = match cur_f0 < sub_units {
+            true -> (cur_f0 + RADIX) - sub_units,
+            false -> cur_f0 - sub_units
+        };
+        let total_sec: u128 = (sec_sub +| borrow) as u128;
+        out.biased_seconds = out.biased_seconds -| total_sec;
+        out
+    }
+}
+
+// Shift a raw capture timestamp tick value by a signed nanosecond calibration offset,
+// converting into the capture's native tick resolution (`resolution` as encoded in PCAP/PCAPNG).
+public machine shift_timestamp_ticks(
+    timestamp: u64,
+    resolution: u8,
+    offset_ns: i64
+) -> u64
+    reaches none
+{
+    transition offset_ns == 0i64 {
+        true -> timestamp,
+        false -> apply_shift(timestamp, resolution, offset_ns)
+    }
+
+    machine apply_shift(
+        ts: u64,
+        res: u8,
+        off: i64
+    ) -> u64
+        requires off != 0i64
+        reaches none
+    {
+        let pos: bool8 = off > 0i64;
+        let mag: u64 = match off > 0i64 {
+            true -> off as u64,
+            false -> abs_i64(off)
+        };
+        let delta: u64 = ns_to_ticks(mag, res);
+        transition pos {
+            true -> ts +| delta,
+            false -> ts -| delta
+        }
+    }
+
+    machine ns_to_ticks(
+        mag_ns: u64,
+        res: u8
+    ) -> u64
+        reaches none
+    {
+        let binary: bool8 = res >= 128u8;
+        let exp: u64 = (res & 127u8) as u64;
+        transition {
+            !binary && exp == 9 -> mag_ns,
+            !binary && exp == 6 -> mag_ns / 1000,
+            !binary && exp == 3 -> mag_ns / 1000000,
+            !binary && exp == 0 -> mag_ns / NS_PER_SECOND,
+            !binary && exp < 9 -> scale_down_dec(mag_ns, 9 - exp),
+            !binary && exp <= 18 -> scale_up_dec(mag_ns, exp - 9),
+            binary && exp <= 32 -> scale_bin(mag_ns, exp),
+            _ -> mag_ns
+        }
+    }
+
+    machine scale_down_dec(
+        mag_ns: u64,
+        diff: u64
+    ) -> u64
+        requires diff >= 1 && diff <= 9
+        reaches none
+    {
+        let d: u64 = factor(false, diff, 1);
+        transition d > 0 {
+            true -> mag_ns / d,
+            false -> 0
+        }
+    }
+
+    machine scale_up_dec(
+        mag_ns: u64,
+        diff: u64
+    ) -> u64
+        requires diff >= 1 && diff <= 9
+        reaches none
+    {
+        let m: u64 = factor(false, diff, 1);
+        mag_ns *| m
+    }
+
+    machine scale_bin(
+        mag_ns: u64,
+        exp: u64
+    ) -> u64
+        requires exp <= 32
+        reaches none
+    {
+        let m: u64 = factor(true, exp, 1);
+        let prod: u128 = (mag_ns as u128) * (m as u128);
+        let q: u128 = prod / (NS_PER_SECOND as u128);
+        transition q > 0xffffffffffffffffu128 {
+            true -> 0xffffffffffffffffu64,
+            false -> q as u64
+        }
+    }
+}

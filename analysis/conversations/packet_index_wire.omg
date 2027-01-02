@@ -715,3 +715,420 @@ public machine decode_flow(
         }
     }
 }
+
+// ---- Multi-capture persistent index format (`OMGIDX02`) ----
+// Layout:
+//   [128B MultiIndexHeader] + [capture_count * 96B CaptureIndexMeta]
+//   + [indexed * 64B PacketEntry (bits 4..6 = capture_index < capture_count)]
+//   + [flows_count * 192B Conversation] + [16B streaming integrity trailer].
+public const FORMAT_VERSION_MULTI: u32 = 2;
+public const MULTI_HEADER_SIZE: u64 = 128;
+public const CAPTURE_WIRE_SIZE: u64 = 96;
+public const MAX_MULTI_FILE_BYTES: u64 = 269222800;
+
+public data CaptureIndexMeta [copy] {
+    # 1 fingerprint: Fingerprint;
+    # 2 clock_offset_ns: i64;
+    # 3 packets: u64;
+    # 4 indexed: u64;
+}
+
+public data MultiIndexHeader [copy] {
+    # 1 valid: bool8;
+    # 2 status: u8;
+    # 3 capture_count: u64;
+    # 4 capacity: u64;
+    # 5 summary: |pidx|::IndexSummary;
+    # 6 flows_count: u64;
+    # 7 tcp_streams: u64;
+    # 8 udp_streams: u64;
+    # 9 flows_skipped: u64;
+    # 10 flows_limited: u64;
+}
+
+public data DecodedCaptureMeta [copy] {
+    # 1 ok: bool8;
+    # 2 meta: CaptureIndexMeta;
+}
+
+public machine expected_multi_file_size(
+    capture_count: u64,
+    indexed: u64,
+    flows_count: u64
+) -> u64
+    requires capture_count >= 1 && capture_count <= |pidx|::MAX_FEDERATED_CAPTURES && indexed <= |pidx|::MAX_CAPACITY && flows_count <= |observe|::CAPACITY
+    ensures embed(result) == embed(MULTI_HEADER_SIZE) + embed(capture_count) * embed(CAPTURE_WIRE_SIZE) + embed(indexed) * embed(ENTRY_WIRE_SIZE) + embed(flows_count) * embed(FLOW_WIRE_SIZE) + embed(TRAILER_SIZE)
+    ensures result <= MAX_MULTI_FILE_BYTES
+    reaches none
+{
+    MULTI_HEADER_SIZE + capture_count * CAPTURE_WIRE_SIZE + indexed * ENTRY_WIRE_SIZE + flows_count * FLOW_WIRE_SIZE + TRAILER_SIZE
+}
+
+public machine encode_multi_header(
+    header: @MultiIndexHeader,
+    dst: @mutable [u8]
+) -> bool8
+    requires dst.length == MULTI_HEADER_SIZE
+    reaches none
+{
+    transition header.capture_count >= 1 && header.capture_count <= |pidx|::MAX_FEDERATED_CAPTURES && header.capacity >= 1 && header.capacity <= |pidx|::MAX_CAPACITY
+            && header.summary.indexed <= header.capacity && header.summary.indexed <= header.summary.total_packets && header.flows_count <= |observe|::CAPACITY
+            && (!header.summary.has_time || header.summary.first_time <= header.summary.last_time) {
+        true -> write_multi_header(header, dst),
+        false -> fail_multi_header(dst)
+    }
+
+    machine fail_multi_header(
+        dst: @mutable [u8]
+    ) -> bool8
+        requires dst.length == MULTI_HEADER_SIZE
+        reaches none
+    {
+        |slice|::fill_bytes(dst, 0u8);
+        false
+    }
+
+    machine write_multi_header(
+        header: @MultiIndexHeader,
+        dst: @mutable [u8]
+    ) -> bool8
+        requires dst.length == MULTI_HEADER_SIZE && header.capture_count >= 1 && header.capture_count <= |pidx|::MAX_FEDERATED_CAPTURES
+        reaches none
+    {
+        // Magic "OMGIDX02"
+        dst[0] = 0x4fu8;
+        dst[1] = 0x4du8;
+        dst[2] = 0x47u8;
+        dst[3] = 0x49u8;
+        dst[4] = 0x44u8;
+        dst[5] = 0x58u8;
+        dst[6] = 0x30u8;
+        dst[7] = 0x32u8;
+        |obs|::store_u32_le(dst, 8, FORMAT_VERSION_MULTI);
+        let f_time: u32 = match header.summary.has_time {
+            true -> HDR_FLAG_HAS_TIME,
+            false -> 0u32
+        };
+        let f_trunc: u32 = match header.summary.truncated {
+            true -> HDR_FLAG_TRUNCATED,
+            false -> 0u32
+        };
+        |obs|::store_u32_le(dst, 12, f_time | f_trunc);
+        |obs|::store_u32_le(dst, 16, header.capture_count as u32);
+        |obs|::store_u32_le(dst, 20, 0u32);
+        |obs|::store_u64_le(dst, 24, header.capacity);
+        |obs|::store_u64_le(dst, 32, header.summary.indexed);
+        |obs|::store_u64_le(dst, 40, header.summary.total_packets);
+        |obs|::store_u64_le(dst, 48, header.summary.captured_bytes);
+        |obs|::store_u64_le(dst, 56, header.summary.original_bytes);
+        |obs|::store_u64_le(dst, 64, header.summary.protocol_mask);
+        |obs|::store_u64_le(dst, 72, header.summary.first_time);
+        |obs|::store_u64_le(dst, 80, header.summary.last_time);
+        |obs|::store_u64_le(dst, 88, header.flows_count);
+        |obs|::store_u64_le(dst, 96, header.tcp_streams);
+        |obs|::store_u64_le(dst, 104, header.udp_streams);
+        |obs|::store_u64_le(dst, 112, header.flows_skipped);
+        |obs|::store_u64_le(dst, 120, header.flows_limited);
+        true
+    }
+}
+
+public machine decode_multi_header(
+    bytes: @[u8]
+) -> MultiIndexHeader
+    requires bytes.length == MULTI_HEADER_SIZE
+    ensures !result.valid
+        || (result.status == STATUS_OK && result.capture_count >= 1 && result.capture_count <= |pidx|::MAX_FEDERATED_CAPTURES && result.capacity >= 1 && result.capacity <= |pidx|::MAX_CAPACITY && result.summary.indexed <= result.capacity && result.summary.indexed <= result.summary.total_packets && result.flows_count <= |observe|::CAPACITY && (!result.summary.has_time || result.summary.first_time <= result.summary.last_time))
+    ensures result.valid || result.status != STATUS_OK
+    reaches none
+{
+    let magic_ok: bool8 = bytes[0] == 0x4fu8 && bytes[1] == 0x4du8 && bytes[2] == 0x47u8 && bytes[3] == 0x49u8 && bytes[4] == 0x44u8 && bytes[5] == 0x58u8
+        && bytes[6] == 0x30u8 && bytes[7] == 0x32u8;
+    transition magic_ok {
+        false -> MultiIndexHeader { valid: false, status: STATUS_BAD_MAGIC, .. },
+        true -> decode_version(bytes)
+    }
+
+    machine decode_version(
+        bytes: @[u8]
+    ) -> MultiIndexHeader
+        requires bytes.length == MULTI_HEADER_SIZE
+        ensures !result.valid
+            || (result.status == STATUS_OK && result.capture_count >= 1 && result.capture_count <= |pidx|::MAX_FEDERATED_CAPTURES && result.capacity >= 1 && result.capacity <= |pidx|::MAX_CAPACITY && result.summary.indexed <= result.capacity && result.summary.indexed <= result.summary.total_packets && result.flows_count <= |observe|::CAPACITY && (!result.summary.has_time || result.summary.first_time <= result.summary.last_time))
+        ensures result.valid || result.status != STATUS_OK
+        reaches none
+    {
+        let version: u32 = |obs|::load_u32_le(bytes, 8);
+        transition version == FORMAT_VERSION_MULTI {
+            false -> MultiIndexHeader { valid: false, status: STATUS_BAD_VERSION, .. },
+            true -> decode_body(bytes)
+        }
+    }
+
+    machine decode_body(
+        bytes: @[u8]
+    ) -> MultiIndexHeader
+        requires bytes.length == MULTI_HEADER_SIZE
+        ensures !result.valid
+            || (result.status == STATUS_OK && result.capture_count >= 1 && result.capture_count <= |pidx|::MAX_FEDERATED_CAPTURES && result.capacity >= 1 && result.capacity <= |pidx|::MAX_CAPACITY && result.summary.indexed <= result.capacity && result.summary.indexed <= result.summary.total_packets && result.flows_count <= |observe|::CAPACITY && (!result.summary.has_time || result.summary.first_time <= result.summary.last_time))
+        ensures result.valid || result.status != STATUS_OK
+        reaches none
+    {
+        let flags: u32 = |obs|::load_u32_le(bytes, 12);
+        let cap_count: u64 = |obs|::load_u32_le(bytes, 16) as u64;
+        let reserved: u32 = |obs|::load_u32_le(bytes, 20);
+        let capacity: u64 = |obs|::load_u64_le(bytes, 24);
+        let indexed: u64 = |obs|::load_u64_le(bytes, 32);
+        let total_packets: u64 = |obs|::load_u64_le(bytes, 40);
+        let captured_bytes: u64 = |obs|::load_u64_le(bytes, 48);
+        let original_bytes: u64 = |obs|::load_u64_le(bytes, 56);
+        let protocol_mask: u64 = |obs|::load_u64_le(bytes, 64);
+        let first_time: u64 = |obs|::load_u64_le(bytes, 72);
+        let last_time: u64 = |obs|::load_u64_le(bytes, 80);
+        let flows_count: u64 = |obs|::load_u64_le(bytes, 88);
+        let tcp_streams: u64 = |obs|::load_u64_le(bytes, 96);
+        let udp_streams: u64 = |obs|::load_u64_le(bytes, 104);
+        let flows_skipped: u64 = |obs|::load_u64_le(bytes, 112);
+        let flows_limited: u64 = |obs|::load_u64_le(bytes, 120);
+        let has_time: bool8 = (flags & HDR_FLAG_HAS_TIME) != 0u32;
+        let truncated: bool8 = (flags & HDR_FLAG_TRUNCATED) != 0u32;
+        transition (flags & 0xfffffffcu32) == 0u32 && reserved == 0u32 && cap_count >= 1 && cap_count <= |pidx|::MAX_FEDERATED_CAPTURES && capacity >= 1
+                && capacity <= |pidx|::MAX_CAPACITY && indexed <= capacity && indexed <= total_packets && flows_count <= |observe|::CAPACITY && (!has_time
+                || first_time <= last_time) {
+            false -> MultiIndexHeader { valid: false, status: STATUS_BAD_HEADER, .. },
+            true ->
+                MultiIndexHeader {
+                    valid: true,
+                    status: STATUS_OK,
+                    capture_count: cap_count,
+                    capacity: capacity,
+                    summary: |pidx|::IndexSummary {
+                        indexed: indexed,
+                        total_packets: total_packets,
+                        captured_bytes: captured_bytes,
+                        original_bytes: original_bytes,
+                        protocol_mask: protocol_mask,
+                        has_time: has_time,
+                        first_time: first_time,
+                        last_time: last_time,
+                        truncated: truncated
+                    },
+                    flows_count: flows_count,
+                    tcp_streams: tcp_streams,
+                    udp_streams: udp_streams,
+                    flows_skipped: flows_skipped,
+                    flows_limited: flows_limited
+                }
+        }
+    }
+}
+
+public machine encode_capture_meta(
+    meta: @CaptureIndexMeta,
+    dst: @mutable [u8]
+) -> bool8
+    requires dst.length == CAPTURE_WIRE_SIZE
+    reaches none
+{
+    transition meta.indexed <= meta.packets {
+        false -> fail_cap(dst),
+        true -> write_cap(meta, dst)
+    }
+
+    machine fail_cap(
+        dst: @mutable [u8]
+    ) -> bool8
+        requires dst.length == CAPTURE_WIRE_SIZE
+        reaches none
+    {
+        |slice|::fill_bytes(dst, 0u8);
+        false
+    }
+
+    machine write_cap(
+        meta: @CaptureIndexMeta,
+        dst: @mutable [u8]
+    ) -> bool8
+        requires dst.length == CAPTURE_WIRE_SIZE
+        reaches none
+    {
+        |obs|::store_u64_le(dst, 0, meta.fingerprint.file_size);
+        _ = |slice|::copy_bytes_range(@meta.fingerprint.head_sha256[..], dst, 0, 8, 32);
+        _ = |slice|::copy_bytes_range(@meta.fingerprint.tail_sha256[..], dst, 0, 40, 32);
+        |obs|::store_u64_le(dst, 72, encode_i64_ordered(meta.clock_offset_ns));
+        |obs|::store_u64_le(dst, 80, meta.packets);
+        |obs|::store_u64_le(dst, 88, meta.indexed);
+        true
+    }
+}
+
+public machine decode_capture_meta(
+    bytes: @[u8]
+) -> DecodedCaptureMeta
+    requires bytes.length == CAPTURE_WIRE_SIZE
+    ensures !result.ok || result.meta.indexed <= result.meta.packets
+    reaches none
+{
+    let packets: u64 = |obs|::load_u64_le(bytes, 80);
+    let indexed: u64 = |obs|::load_u64_le(bytes, 88);
+    transition indexed <= packets {
+        false -> DecodedCaptureMeta { ok: false, .. },
+        true -> build_cap(bytes, packets, indexed)
+    }
+
+    machine build_cap(
+        bytes: @[u8],
+        packets: u64,
+        indexed: u64
+    ) -> DecodedCaptureMeta
+        requires bytes.length == CAPTURE_WIRE_SIZE && indexed <= packets
+        ensures result.ok && result.meta.indexed <= result.meta.packets
+        reaches none
+    {
+        mutable head_sha: [u8; 32];
+        mutable tail_sha: [u8; 32];
+        _ = |slice|::copy_bytes_range(bytes, @mutable head_sha[..], 8, 0, 32);
+        _ = |slice|::copy_bytes_range(bytes, @mutable tail_sha[..], 40, 0, 32);
+        DecodedCaptureMeta {
+            ok: true,
+            meta: CaptureIndexMeta {
+                fingerprint: Fingerprint {
+                    file_size: |obs|::load_u64_le(bytes, 0),
+                    head_sha256: head_sha,
+                    tail_sha256: tail_sha
+                },
+                clock_offset_ns: decode_i64_ordered(|obs|::load_u64_le(bytes, 72)),
+                packets: packets,
+                indexed: indexed
+            }
+        }
+    }
+}
+
+public machine captures_match(
+    stored: @[CaptureIndexMeta],
+    requested: @[CaptureIndexMeta],
+    count: u64
+) -> bool8
+    requires count <= stored.length && count <= requested.length
+    reaches none
+{
+    walk(stored, requested, count, 0)
+
+    machine walk(
+        stored: @[CaptureIndexMeta],
+        requested: @[CaptureIndexMeta],
+        count: u64,
+        idx: u64
+    ) -> bool8
+        requires count <= stored.length && count <= requested.length && idx <= count
+        terminates by count - idx
+        reaches none
+    {
+        let ok_here: bool8 = match idx < count {
+            true -> fingerprint_equal(@stored[idx].fingerprint, @requested[idx].fingerprint) && stored[idx].clock_offset_ns == requested[idx].clock_offset_ns,
+            false -> true
+        };
+        transition {
+            idx >= count -> true,
+            !ok_here -> false,
+            _ -> walk(stored, requested, count, idx + 1)
+        }
+    }
+}
+
+public machine multi_header_satisfies_request(
+    header: @MultiIndexHeader,
+    stored_caps: @[CaptureIndexMeta],
+    req_caps: @[CaptureIndexMeta],
+    capture_count: u64,
+    requested_capacity: u64
+) -> bool8
+    requires capture_count >= 1 && capture_count <= |pidx|::MAX_FEDERATED_CAPTURES && capture_count <= stored_caps.length && capture_count <= req_caps.length
+    requires requested_capacity >= 1 && requested_capacity <= |pidx|::MAX_CAPACITY
+    ensures !result
+        || (header.valid && header.capture_count == capture_count && header.summary.indexed <= requested_capacity && header.flows_count <= |observe|::CAPACITY && header.summary.indexed <= header.summary.total_packets && (!header.summary.truncated || header.capacity >= requested_capacity))
+    reaches none
+{
+    let caps_ok: bool8 = header.capture_count == capture_count && captures_match(stored_caps, req_caps, capture_count);
+    transition header.valid && caps_ok && header.capacity >= 1 && header.capacity <= |pidx|::MAX_CAPACITY && header.summary.indexed <= requested_capacity
+            && header.summary.indexed <= header.summary.total_packets && header.flows_count <= |observe|::CAPACITY && (!header.summary.truncated
+            || header.capacity >= requested_capacity) {
+        true -> true,
+        false -> false
+    }
+}
+
+public machine encode_multi_entry(
+    entry: @|pidx|::PacketEntry,
+    dst: @mutable [u8]
+)
+    requires dst.length == ENTRY_WIRE_SIZE
+    reaches none
+{
+    |obs|::store_u64_le(dst, 0, entry.file_offset);
+    |obs|::store_u64_le(dst, 8, entry.timestamp);
+    |obs|::store_u64_le(dst, 16, entry.protocol_mask);
+    |obs|::store_u64_le(dst, 24, encode_i64_ordered(entry.offset_seconds));
+    |obs|::store_u32_le(dst, 32, entry.captured);
+    |obs|::store_u32_le(dst, 36, entry.original);
+    |obs|::store_u32_le(dst, 40, entry.flow_first);
+    |obs|::store_u32_le(dst, 44, entry.section);
+    |obs|::store_u32_le(dst, 48, entry.interface_id);
+    store_u16_le(dst, 52, entry.link_type);
+    store_u16_le(dst, 54, entry.src_port);
+    store_u16_le(dst, 56, entry.dst_port);
+    store_u16_le(dst, 58, entry.flow_stream);
+    dst[60] = entry.transport_protocol;
+    dst[61] = entry.flags & 0x7fu8;
+    dst[62] = entry.resolution;
+    dst[63] = 0u8;
+}
+
+public machine decode_multi_entry(
+    bytes: @[u8],
+    capture_count: u64
+) -> DecodedEntry
+    requires bytes.length == ENTRY_WIRE_SIZE && capture_count >= 1 && capture_count <= |pidx|::MAX_FEDERATED_CAPTURES
+    ensures !result.ok || (result.entry.flags < 128u8 && ((result.entry.flags / 16u8) as u64) < capture_count)
+    reaches none
+{
+    let flags: u8 = bytes[61];
+    let cap_idx: u64 = (flags / 16u8) as u64;
+    transition flags < 128u8 && bytes[63] == 0u8 && cap_idx < capture_count {
+        false -> DecodedEntry { ok: false, .. },
+        true -> build_multi_entry(bytes, flags, capture_count)
+    }
+
+    machine build_multi_entry(
+        bytes: @[u8],
+        flags: u8,
+        capture_count: u64
+    ) -> DecodedEntry
+        requires bytes.length == ENTRY_WIRE_SIZE && flags < 128u8 && ((flags / 16u8) as u64) < capture_count
+        ensures result.ok && result.entry.flags < 128u8 && ((result.entry.flags / 16u8) as u64) < capture_count
+        reaches none
+    {
+        DecodedEntry {
+            ok: true,
+            entry: |pidx|::PacketEntry {
+                file_offset: |obs|::load_u64_le(bytes, 0),
+                timestamp: |obs|::load_u64_le(bytes, 8),
+                protocol_mask: |obs|::load_u64_le(bytes, 16),
+                offset_seconds: decode_i64_ordered(|obs|::load_u64_le(bytes, 24)),
+                captured: |obs|::load_u32_le(bytes, 32),
+                original: |obs|::load_u32_le(bytes, 36),
+                flow_first: |obs|::load_u32_le(bytes, 40),
+                section: |obs|::load_u32_le(bytes, 44),
+                interface_id: |obs|::load_u32_le(bytes, 48),
+                link_type: load_u16_le(bytes, 52),
+                src_port: load_u16_le(bytes, 54),
+                dst_port: load_u16_le(bytes, 56),
+                flow_stream: load_u16_le(bytes, 58),
+                transport_protocol: bytes[60],
+                flags: flags,
+                resolution: bytes[62]
+            }
+        }
+    }
+}

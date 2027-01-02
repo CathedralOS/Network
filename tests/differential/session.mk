@@ -210,14 +210,16 @@ check:
 	test "$$session_order" = "$$tshark_order"; \
 	jq -e '[.[] | select(.kind=="query_done")] | .[0].matched==9 and .[1].inspected==3 and .[1].skipped==6 and .[1].matched==3 and .[2].inspected==0 and .[2].skipped==9 and .[2].matched==0' -s $(D)/fed-merge.jsonl >/dev/null
 
-	# 10c. 8-capture max federation and fail-closed refusals (>8 captures, --attach + --index-file, missing/pipe/corrupt attached file).
+	# 10c. 8-capture max federation and fail-closed refusals (>8 captures, missing/pipe/corrupt attached file, invalid --clock-offset).
 	(ulimit -s 3072; printf 'captures\nquit\n' | timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap) >$(D)/max8.jsonl
 	jq -e 'select(.kind=="session_ready") | .captures==8 and .indexed==16 and .packets==16' $(D)/max8.jsonl >/dev/null
 	jq -e 'select(.kind=="captures_done") | .total==8' $(D)/max8.jsonl >/dev/null
 	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap --attach tests/replay/dns.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
 	test $$status = 2; test ! -s $(D)/refused
-	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach $(D)/rot2.pcap --index-file $(D)/bad.idx </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
-	test $$status = 2; test ! -s $(D)/refused
+	for args in '--clock-offset' '--clock-offset 0:100' '--clock-offset 9:100' '--clock-offset 2:100' '--clock-offset 1:abc' '--clock-offset 1:9223372036854775808' '--clock-offset 1:10 --clock-offset 1:20'; do \
+	  status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session $$args </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	  test $$status = 2; test ! -s $(D)/refused; \
+	done
 	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach $(D)/does-not-exist.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
 	test $$status = 3; test ! -s $(D)/refused
 	status=0; cat tests/replay/dns.pcap | timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach /dev/stdin >$(D)/refused 2>/dev/null || status=$$?; \
@@ -225,4 +227,101 @@ check:
 	printf 'not-a-valid-pcap' >$(D)/bad-attached.pcap
 	status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session --attach $(D)/bad-attached.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
 	test $$status = 5; test ! -s $(D)/refused
+
+	# 10d. Persistent multi-file OMGIDX02 index (`--attach ... --index-file PATH`): build, exact closed-form size, reload parity, mutation rebuild, v1<->v2 upgrade/downgrade, and fail-closed corruption protection.
+	rm -f $(D)/rot-fed.idx $(D)/rot2-mut.pcap $(D)/rot-corrupt.idx $(D)/rot-corrupt.orig $(D)/rot-not-idx.pcap $(D)/v1v2.idx
+	cp $(D)/rot2.pcap $(D)/rot2-mut.pcap
+	(ulimit -s 3072; printf 'summary\ncaptures\nflow 1\nfollow 1\nbytes 6 0 14\nquery --capture 2 tcp\ntimeline 0 9999999999 --capture 3\nquit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2-mut.pcap --attach $(D)/rot3.pcap --index-file $(D)/rot-fed.idx) >$(D)/rot-idx1.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==3 and .indexed==7 and .packets==7 and .flows==1 and .index_source=="built"' $(D)/rot-idx1.jsonl >/dev/null
+	test "$$(head -c 8 $(D)/rot-fed.idx)" = "OMGIDX02"
+	# Exact OMGIDX02 size: 128 header + 3*96 capture metas + 7*64 entries + 1*192 flow + 16 trailer = 1072 bytes.
+	test "$$(stat -c %s $(D)/rot-fed.idx)" = 1072
+	(ulimit -s 3072; printf 'summary\ncaptures\nflow 1\nfollow 1\nbytes 6 0 14\nquery --capture 2 tcp\ntimeline 0 9999999999 --capture 3\nquit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2-mut.pcap --attach $(D)/rot3.pcap --index-file $(D)/rot-fed.idx) >$(D)/rot-idx2.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==3 and .indexed==7 and .packets==7 and .flows==1 and .index_source=="loaded"' $(D)/rot-idx2.jsonl >/dev/null
+	tail -n +2 $(D)/rot-idx1.jsonl | cmp - <(tail -n +2 $(D)/rot-idx2.jsonl)
+	# Mutate 1 byte of attached capture 2 -> SHA-256 mismatch triggers automatic rebuild (`rebuilt`).
+	python3 -c 'b=bytearray(open("$(D)/rot2-mut.pcap","rb").read()); b[-1]^=1; open("$(D)/rot2-mut.pcap","wb").write(b)'
+	(ulimit -s 3072; printf 'captures\nquit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2-mut.pcap --attach $(D)/rot3.pcap --index-file $(D)/rot-fed.idx) >$(D)/rot-idx3.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==3 and .index_source=="rebuilt"' $(D)/rot-idx3.jsonl >/dev/null
+	# Fail-closed 1-bit corruption and arbitrary non-index file protection on OMGIDX02.
+	cp $(D)/rot-fed.idx $(D)/rot-corrupt.idx
+	python3 -c 'b=bytearray(open("$(D)/rot-corrupt.idx","rb").read()); b[300]^=1; open("$(D)/rot-corrupt.idx","wb").write(b)'
+	cp $(D)/rot-corrupt.idx $(D)/rot-corrupt.orig
+	status=0; timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2-mut.pcap --attach $(D)/rot3.pcap --index-file $(D)/rot-corrupt.idx </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 5; test ! -s $(D)/refused; cmp $(D)/rot-corrupt.idx $(D)/rot-corrupt.orig
+	cp tests/replay/dns.pcap $(D)/rot-not-idx.pcap
+	status=0; timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot2-mut.pcap --attach $(D)/rot3.pcap --index-file $(D)/rot-not-idx.pcap </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	test $$status = 5; test ! -s $(D)/refused; cmp $(D)/rot-not-idx.pcap tests/replay/dns.pcap
+	# Clean OMGIDX01 <-> OMGIDX02 transition on the same index path rebuilds (`rebuilt`) without false corruption.
+	(ulimit -s 3072; printf 'quit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --index-file $(D)/v1v2.idx) >$(D)/v1v2-1.jsonl
+	jq -e 'select(.kind=="session_ready") | .index_source=="built"' $(D)/v1v2-1.jsonl >/dev/null
+	test "$$(head -c 8 $(D)/v1v2.idx)" = "OMGIDX01"
+	(ulimit -s 3072; printf 'quit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --attach $(D)/rot3.pcap --index-file $(D)/v1v2.idx) >$(D)/v1v2-2.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==2 and .index_source=="rebuilt"' $(D)/v1v2-2.jsonl >/dev/null
+	test "$$(head -c 8 $(D)/v1v2.idx)" = "OMGIDX02"
+	(ulimit -s 3072; printf 'quit\n' | timeout 10 $(INSPECT) $(D)/rot1.pcap --session --index-file $(D)/v1v2.idx) >$(D)/v1v2-3.jsonl
+	jq -e 'select(.kind=="session_ready") | .index_source=="rebuilt"' $(D)/v1v2-3.jsonl >/dev/null
+	test "$$(head -c 8 $(D)/v1v2.idx)" = "OMGIDX01"
+
+	# 10e. Federated clock-offset calibration across unsynchronized hosts (`--clock-offset N:OFFSET_NS`) with persistent OMGIDX02 caching, differentially verified against mergecap + TShark!
+	rm -f $(D)/cal.idx
+	printf '%s\n' \
+	  'import struct, socket' \
+	  'def csum(b):' \
+	  '    b = b + (b"\x00" if len(b) % 2 else b"")' \
+	  '    s = sum(struct.unpack(f"!{len(b)//2}H", b))' \
+	  '    s = (s >> 16) + (s & 0xffff)' \
+	  '    s += (s >> 16)' \
+	  '    return (~s) & 0xffff' \
+	  'def udp_pkt(sp, dp, pay):' \
+	  '    u = struct.pack("!HHHH", sp, dp, 8 + len(pay), 0) + pay' \
+	  '    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 1, 0, 64, 17, 0, socket.inet_aton("10.1.0.1"), socket.inet_aton("10.1.0.2"))' \
+	  '    ip = ip[:10] + struct.pack("!H", csum(ip)) + ip[12:]' \
+	  '    return b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00" + ip + u' \
+	  'def tcp_pkt(sp, dp, seq):' \
+	  '    t = struct.pack("!HHIIBBHHH", sp, dp, seq, 0, 0x50, 0x02, 65535, 0, 0)' \
+	  '    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(t), 2, 0, 64, 6, 0, socket.inet_aton("10.2.0.1"), socket.inet_aton("10.2.0.2"))' \
+	  '    ip = ip[:10] + struct.pack("!H", csum(ip)) + ip[12:]' \
+	  '    return b"\x02\x00\x00\x00\x00\x02\x02\x00\x00\x00\x00\x01\x08\x00" + ip + t' \
+	  'def write_pcap(p, items):' \
+	  '    out = bytearray(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))' \
+	  '    for sec, us, f in items: out += struct.pack("<IIII", sec, us, len(f), len(f)) + f' \
+	  '    open(p, "wb").write(out)' \
+	  'def write_pcapng_ns(p, items):' \
+	  '    shb = struct.pack("<IIIHHqI", 0x0a0d0d0a, 28, 0x1a2b3c4d, 1, 0, -1, 28)' \
+	  '    opt = struct.pack("<HHBxxxHH", 9, 1, 9, 0, 0)' \
+	  '    idb_len = 20 + len(opt)' \
+	  '    idb = struct.pack("<IIHHII", 1, idb_len, 1, 0, 65535, 0)[:16] + opt + struct.pack("<I", idb_len)' \
+	  '    out = bytearray(shb + idb)' \
+	  '    for ns, f in items:' \
+	  '        pad = (4 - (len(f) % 4)) % 4; blen = 32 + len(f) + pad' \
+	  '        out += struct.pack("<IIIIIII", 6, blen, 0, (ns >> 32) & 0xffffffff, ns & 0xffffffff, len(f), len(f)) + f + (b"\x00" * pad) + struct.pack("<I", blen)' \
+	  '    open(p, "wb").write(out)' \
+	  '# Host B clock skewed +5.0s ahead; Host C clock skewed -1.0s behind ground truth.' \
+	  'write_pcapng_ns("$(D)/skew_b.pcapng", [(6500000000, tcp_pkt(2001, 443, 10)), (7500000000, tcp_pkt(2002, 443, 20)), (9500000000, tcp_pkt(2003, 443, 30))])' \
+	  'write_pcap("$(D)/skew_c.pcap", [(1, 0, udp_pkt(3001, 9000, b"C1")), (2, 1, udp_pkt(3002, 9000, b"C2")), (5, 0, udp_pkt(3003, 9000, b"C3"))])' \
+	  | python3 -
+	# Without calibration, skewed clocks interleave out of true order.
+	(ulimit -s 3072; printf 'query ipv4\nquit\n' | timeout 10 $(INSPECT) $(D)/fed_a.pcap --session --attach $(D)/skew_b.pcapng --attach $(D)/skew_c.pcap) >$(D)/skew-raw.jsonl
+	raw_order=$$(jq -r 'select(.fields != null) | (.fields[] | select(.name=="udp.src_port" or .name=="tcp.src_port") | .value)' $(D)/skew-raw.jsonl | paste -sd, -); \
+	test "$$raw_order" != "1001,2001,3001,2002,1003,3002,2003,1005,3003"
+	# With calibration (--clock-offset 2:-5000000000 --clock-offset 3:+1000000000), order matches mergecap + TShark ground truth byte-for-byte!
+	tshark_order=$$(timeout 15 $(TSHARK) -n -r $(D)/fed_merged.pcapng -T fields -e udp.srcport -e tcp.srcport | awk '{print ($$1!=""?$$1:$$2)}' | paste -sd, -); \
+	(ulimit -s 3072; printf 'captures\nquery ipv4\npacket 2\npacket 3\nquit\n' | timeout 10 $(INSPECT) $(D)/fed_a.pcap --session --attach $(D)/skew_b.pcapng --attach $(D)/skew_c.pcap --clock-offset 2:-5000000000 --clock-offset 3:+1000000000 --index-file $(D)/cal.idx) >$(D)/cal-run1.jsonl; \
+	cal_order=$$(jq -r 'select(.fields != null) | (.fields[] | select(.name=="udp.src_port" or .name=="tcp.src_port") | .value)' $(D)/cal-run1.jsonl | head -n 9 | paste -sd, -); \
+	test "$$cal_order" = "1001,2001,3001,2002,1003,3002,2003,1005,3003"; \
+	test "$$cal_order" = "$$tshark_order"
+	jq -e 'select(.kind=="session_ready") | .captures==3 and .indexed==9 and .packets==9 and .index_source=="built"' $(D)/cal-run1.jsonl >/dev/null
+	jq -e '[.[] | select(.kind=="session_capture") | [.capture, (.clock_offset_ns // 0)]] == [[1,0],[2,-5000000000],[3,1000000000]]' -s $(D)/cal-run1.jsonl >/dev/null
+	# Calibrated timestamps are stored in the index (packet 2 = 1.5s ns = 1500000000; packet 3 = 2.0s us = 2000000).
+	jq -e '[.[] | select(.packet==2)] | last | .time.ticks == "1500000000"' -s $(D)/cal-run1.jsonl >/dev/null
+	jq -e '[.[] | select(.packet==3)] | last | .time.ticks == "2000000"' -s $(D)/cal-run1.jsonl >/dev/null
+	# Run 2 reloads the calibrated OMGIDX02 index (`loaded`) with byte-for-byte identical responses after session_ready.
+	(ulimit -s 3072; printf 'captures\nquery ipv4\npacket 2\npacket 3\nquit\n' | timeout 10 $(INSPECT) $(D)/fed_a.pcap --session --attach $(D)/skew_b.pcapng --attach $(D)/skew_c.pcap --clock-offset 2:-5000000000 --clock-offset 3:+1000000000 --index-file $(D)/cal.idx) >$(D)/cal-run2.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==3 and .index_source=="loaded"' $(D)/cal-run2.jsonl >/dev/null
+	tail -n +2 $(D)/cal-run1.jsonl | cmp - <(tail -n +2 $(D)/cal-run2.jsonl)
+	# Changing a clock offset invalidates the cached OMGIDX02 index and triggers a clean rebuild (`rebuilt`).
+	(ulimit -s 3072; printf 'captures\nquit\n' | timeout 10 $(INSPECT) $(D)/fed_a.pcap --session --attach $(D)/skew_b.pcapng --attach $(D)/skew_c.pcap --clock-offset 2:-4000000000 --clock-offset 3:+1000000000 --index-file $(D)/cal.idx) >$(D)/cal-run3.jsonl
+	jq -e 'select(.kind=="session_ready") | .captures==3 and .index_source=="rebuilt"' $(D)/cal-run3.jsonl >/dev/null
+	jq -e 'select(.kind=="session_capture" and .capture==2) | .clock_offset_ns == -4000000000' $(D)/cal-run3.jsonl >/dev/null
 	@echo "session differential suite passed"
