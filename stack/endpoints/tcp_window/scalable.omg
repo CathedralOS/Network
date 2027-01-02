@@ -418,6 +418,30 @@ public machine write(
     }
 }
 
+// Request a graceful half-close (FIN) once all queued TX bytes are transmitted.
+public machine shutdown_write(
+    ep: @mutable ScalableEndpoint
+) -> bool8
+    ensures !result || ep.close_requested
+    ensures result || ep.close_requested == old(ep.close_requested)
+    reaches none
+{
+    let writable_phase: bool8 = (ep.phase in |base_conn|::Phase::Open) || (ep.phase in |base_conn|::Phase::CloseWait);
+    transition writable_phase {
+        true -> apply_shutdown(ep),
+        false -> false
+    }
+
+    machine apply_shutdown(
+        ep: @mutable ScalableEndpoint
+    ) -> bool8
+        ensures result && ep.close_requested
+    {
+        ep.close_requested = true;
+        true
+    }
+}
+
 // Read contiguous in-order bytes from the caller-supplied RX ring buffer.
 // Clears presence bits as bytes are drained so wrap-around never delivers stale bytes.
 public machine read(
@@ -952,6 +976,12 @@ machine process_ack(
                         true -> rtt,
                         false -> ((ep.tx.smoothed_rtt *| 7) +| rtt) / 8
                     };
+                    let scaled_rto: u64 = ep.tx.smoothed_rtt *| 4;
+                    ep.tx.rto = match {
+                        scaled_rto < 200 -> 200,
+                        scaled_rto > 60000 -> 60000,
+                        _ -> scaled_rto
+                    };
                     |cc|::on_rtt_sample(@mutable ep.tx.cc, rtt);
                     ep.tx.sampled = false;
                 },
@@ -976,6 +1006,23 @@ machine process_ack(
             ep.tx.deadline = match rem_flight > 0 {
                 true -> now_ms +| ep.tx.rto,
                 false -> 0
+            };
+            // RFC 793 §3.2: advance active/passive teardown once our FIN is acknowledged.
+            match rem_flight == 0 {
+                true ->
+                    match {
+                        (ep.phase in |base_conn|::Phase::FinWait1) -> {
+                            ep.phase = |base_conn|::Phase::FinWait2;
+                        },
+                        (ep.phase in |base_conn|::Phase::Closing) -> {
+                            ep.phase = |base_conn|::Phase::TimeWait;
+                        },
+                        (ep.phase in |base_conn|::Phase::LastAck) -> {
+                            ep.phase = |base_conn|::Phase::Closed;
+                        },
+                        _ -> {}
+                    },
+                false -> {}
             };
         },
         false -> {
@@ -1034,6 +1081,7 @@ machine insert_rx(
     };
     let free: u32 = rx_space_bytes(@ep.rx);
     let mark: u32 = sequence +% pay_u32;
+    let was_closed: bool8 = ep.rx.closed;
     match is_fin && !ep.rx.closed && !ep.rx.pending_fin && |seq|::contains (ep.rx.next, free, mark) {
         true -> {
             ep.rx.pending_fin = true;
@@ -1055,6 +1103,23 @@ machine insert_rx(
             };
             prune_rx_sack(ep);
         },
+        false -> {}
+    };
+    // RFC 793 §3.2: transition receive-side phase when contiguous stream reaches peer FIN.
+    match !was_closed && ep.rx.closed {
+        true ->
+            match {
+                (ep.phase in |base_conn|::Phase::Open) -> {
+                    ep.phase = |base_conn|::Phase::CloseWait;
+                },
+                (ep.phase in |base_conn|::Phase::FinWait1) -> {
+                    ep.phase = |base_conn|::Phase::Closing;
+                },
+                (ep.phase in |base_conn|::Phase::FinWait2) -> {
+                    ep.phase = |base_conn|::Phase::TimeWait;
+                },
+                _ -> {}
+            },
         false -> {}
     };
 
@@ -1138,34 +1203,124 @@ machine insert_rx(
         right: u32
     )
         ensures ep.rx.sack_count >= 1 && ep.rx.sack_count <= 4
-        ensures ep.rx.sack_ranges[0].left == left && ep.rx.sack_ranges[0].right == right
         reaches none
     {
-        // Insert newest OOO block at index 0 (RFC 2018 recency rule) and cap to 4 blocks.
-        let count: u64 = match ep.rx.sack_count >= 4 {
-            true -> 3,
+        // RFC 2018 §4: coalesce overlapping/adjacent OOO ranges and place the
+        // most recently touched range at index 0, preserving up to 3 older blocks.
+        let prev_count: u64 = match ep.rx.sack_count > 4 {
+            true -> 4,
             false -> ep.rx.sack_count
         };
-        shift_rx_sack(ep, count);
-        ep.rx.sack_ranges[0] = |sb|::SackRange { left: left, right: right };
-        ep.rx.sack_count = count + 1;
+        mutable kept: [|sb|::SackRange; 4];
+        let merged: |sb|::SackRange = merge_and_collect(ep, left, right, prev_count, 0, @mutable kept, 0);
+        let kept_count: u64 = count_non_overlapping(ep, merged, prev_count, 0, @mutable kept, 0);
+        ep.rx.sack_ranges[0] = merged;
+        copy_kept(ep, @kept, 0, kept_count);
+        ep.rx.sack_count = kept_count + 1;
 
-        machine shift_rx_sack(
-            ep: @mutable ScalableEndpoint,
-            idx: u64
-        )
-            requires idx <= 3
-            terminates by idx
+        machine overlaps_or_touches(
+            base: u32,
+            a_l: u32,
+            a_r: u32,
+            b_l: u32,
+            b_r: u32
+        ) -> bool8 {
+            let al: u32 = |seq|::distance(base, a_l);
+            let ar: u32 = |seq|::distance(base, a_r);
+            let bl: u32 = |seq|::distance(base, b_l);
+            let br: u32 = |seq|::distance(base, b_r);
+            !(ar < bl || br < al)
+        }
+
+        machine merge_and_collect(
+            ep: @ScalableEndpoint,
+            cur_l: u32,
+            cur_r: u32,
+            total: u64,
+            idx: u64,
+            scratch: @mutable [|sb|::SackRange; 4],
+            pass: u64
+        ) -> |sb|::SackRange
+            requires total <= 4 && idx <= total && pass <= 4
+            terminates by (4 - pass) * 5 + (total - idx)
         {
-            match idx > 0 {
+            let active: bool8 = idx < total;
+            let hit: bool8 = match active {
+                true -> overlaps_or_touches(ep.rx.next, cur_l, cur_r, ep.rx.sack_ranges[idx].left, ep.rx.sack_ranges[idx].right),
+                false -> false
+            };
+            let next_l: u32 = match hit {
+                true ->
+                    match |seq|::before(ep.rx.sack_ranges[idx].left, cur_l) {
+                        true -> ep.rx.sack_ranges[idx].left,
+                        false -> cur_l
+                    },
+                false -> cur_l
+            };
+            let next_r: u32 = match hit {
+                true ->
+                    match |seq|::before(cur_r, ep.rx.sack_ranges[idx].right) {
+                        true -> ep.rx.sack_ranges[idx].right,
+                        false -> cur_r
+                    },
+                false -> cur_r
+            };
+            let grew: bool8 = hit && (next_l != cur_l || next_r != cur_r);
+            transition {
+                grew && pass < 4 -> merge_and_collect(ep, next_l, next_r, total, 0, scratch, pass + 1),
+                !active -> |sb|::SackRange { left: next_l, right: next_r },
+                _ -> merge_and_collect(ep, next_l, next_r, total, idx + 1, scratch, pass)
+            }
+        }
+
+        machine count_non_overlapping(
+            ep: @ScalableEndpoint,
+            merged: |sb|::SackRange,
+            total: u64,
+            idx: u64,
+            out: @mutable [|sb|::SackRange; 4],
+            written: u64
+        ) -> u64
+            requires total <= 4 && idx <= total && written <= 3
+            ensures result <= 3
+            terminates by total - idx
+        {
+            let active: bool8 = idx < total && written < 3;
+            let keep: bool8 = match active {
+                true -> !overlaps_or_touches(ep.rx.next, merged.left, merged.right, ep.rx.sack_ranges[idx].left, ep.rx.sack_ranges[idx].right),
+                false -> false
+            };
+            let next_w: u64 = match keep {
                 true -> {
-                    ep.rx.sack_ranges[idx] = ep.rx.sack_ranges[idx - 1];
+                    out[written] = ep.rx.sack_ranges[idx];
+                    written + 1
+                },
+                false -> written
+            };
+            transition !active {
+                true -> next_w,
+                false -> count_non_overlapping(ep, merged, total, idx + 1, out, next_w)
+            }
+        }
+
+        machine copy_kept(
+            ep: @mutable ScalableEndpoint,
+            src: @[|sb|::SackRange; 4],
+            idx: u64,
+            count: u64
+        )
+            requires idx <= count && count <= 3
+            terminates by count - idx
+        {
+            match idx < count {
+                true -> {
+                    ep.rx.sack_ranges[idx + 1] = src[idx];
                 },
                 false -> {}
             };
-            transition idx == 0 {
+            transition idx >= count {
                 true -> {},
-                false -> shift_rx_sack(ep, idx - 1)
+                false -> copy_kept(ep, src, idx + 1, count)
             }
         }
     }
@@ -1277,10 +1432,12 @@ public machine poll_one(
     let ring_ok: bool8 = tx_buf.length == ep.tx.capacity && is_valid_ring_size(ep.tx.capacity) && ep.tx.mask == ep.tx.capacity - 1;
     let is_syn_sent: bool8 = ep.phase in |base_conn|::Phase::SynSent;
     let is_syn_recv: bool8 = ep.phase in |base_conn|::Phase::SynReceived;
-    let is_open: bool8 = (ep.phase in |base_conn|::Phase::Open) || (ep.phase in |base_conn|::Phase::CloseWait);
+    let is_active: bool8 = (ep.phase in |base_conn|::Phase::Open) || (ep.phase in |base_conn|::Phase::CloseWait) || (ep.phase in |base_conn|::Phase::FinWait1)
+        || (ep.phase in |base_conn|::Phase::FinWait2) || (ep.phase in |base_conn|::Phase::Closing) || (ep.phase in |base_conn|::Phase::LastAck)
+        || (ep.phase in |base_conn|::Phase::TimeWait);
     let syn_due: bool8 = (is_syn_sent || is_syn_recv) && (ep.control_ready || (ep.deadline != 0 && now_ms >= ep.deadline));
     let paced_wait: u64 = |cc|::pacing_deadline(@ep.tx.cc, now_ms);
-    match ring_ok && !syn_due && is_open && paced_wait > 0 {
+    match ring_ok && !syn_due && is_active && paced_wait > 0 {
         true -> {
             ep.deadline = paced_wait;
         },
@@ -1289,8 +1446,8 @@ public machine poll_one(
     transition {
         !ring_ok -> SegmentOut { .. },
         syn_due -> emit_syn(ep, is_syn_recv, now_ms),
-        !is_open || paced_wait > 0 -> SegmentOut { .. },
-        _ -> poll_data_or_ack(ep, tx_buf, now_ms)
+        !is_active -> SegmentOut { .. },
+        _ -> poll_data_or_ack(ep, tx_buf, now_ms, paced_wait > 0)
     }
 
     machine emit_syn(
@@ -1365,22 +1522,38 @@ public machine poll_one(
     machine poll_data_or_ack(
         ep: @mutable ScalableEndpoint,
         tx_buf: @[u8],
-        now_ms: u64
+        now_ms: u64,
+        paced: bool8
     ) -> SegmentOut
         ensures result.size <= MAX_SEGMENT_BYTES && (result.size == 0 || result.size >= 20)
     {
+        let fin_in_flight: bool8 = (ep.phase in |base_conn|::Phase::FinWait1) || (ep.phase in |base_conn|::Phase::Closing) || (ep.phase in |base_conn|::Phase::LastAck);
+        let can_send_new: bool8 = (ep.phase in |base_conn|::Phase::Open) || (ep.phase in |base_conn|::Phase::CloseWait);
+        let data_next: u32 = match fin_in_flight {
+            true -> ep.tx.next -% 1,
+            false -> ep.tx.next
+        };
+        let data_end: u32 = match fin_in_flight {
+            true -> ep.tx.end -% 1,
+            false -> ep.tx.end
+        };
         let flight: u32 = |seq|::distance(ep.tx.first, ep.tx.next);
-        let queued: u32 = |seq|::distance(ep.tx.next, ep.tx.end);
+        let data_flight: u32 = |seq|::distance(ep.tx.first, data_next);
+        let queued: u32 = match can_send_new {
+            true -> |seq|::distance(ep.tx.next, ep.tx.end),
+            false -> 0u32
+        };
         let rto_due: bool8 = flight > 0 && ep.tx.deadline != 0 && now_ms >= ep.tx.deadline;
+        let fin_rto: bool8 = rto_due && fin_in_flight && data_flight == 0;
         let mss: u32 = match ep.tx.mss >= 64 && ep.tx.mss <= 1460 {
             true -> ep.tx.mss,
             false -> 536
         };
         let mss_ok: bool8 = ep.tx.cc.mss >= 64 && ep.tx.cc.mss <= 9000 && ep.tx.cc.max_cwnd >= ep.tx.cc.mss;
-        // 1. RTO timeout retransmission
+        // 1. RTO timeout retransmission (data bytes before any in-flight FIN)
         let chosen: |sb|::NextSegment = match {
-            rto_due && mss_ok -> {
-                |cc|::on_timeout(@mutable ep.tx.cc, flight);
+            rto_due && !fin_rto && data_flight > 0 && mss_ok -> {
+                |cc|::on_timeout(@mutable ep.tx.cc, data_flight);
                 |sb|::reset(@mutable ep.tx.scoreboard);
                 ep.tx.rto = match ep.tx.rto >= 30000 {
                     true -> 60000,
@@ -1388,9 +1561,9 @@ public machine poll_one(
                 };
                 ep.tx.deadline = now_ms +| ep.tx.rto;
                 ep.tx.retries = ep.tx.retries +| 1;
-                let rlen: u32 = match flight > mss {
+                let rlen: u32 = match data_flight > mss {
                     true -> mss,
-                    false -> flight
+                    false -> data_flight
                 };
                 |sb|::NextSegment {
                     kind: |sb|::SEG_LOST_RETRANSMIT,
@@ -1399,10 +1572,10 @@ public machine poll_one(
                 }
             },
             // 2. RFC 6675 SACK loss recovery NextSeg()
-            ep.tx.scoreboard.in_recovery ->
-                |sb|::next_segment(@mutable ep.tx.scoreboard, ep.tx.first, ep.tx.next, ep.tx.end, mss, ep.tx.cc.cwnd, ep.tx.peer_window),
+            !fin_rto && !paced && ep.tx.scoreboard.in_recovery && (data_flight > 0 || queued > 0) ->
+                |sb|::next_segment(@mutable ep.tx.scoreboard, ep.tx.first, data_next, data_end, mss, ep.tx.cc.cwnd, ep.tx.peer_window),
             // 3. Normal new-data transmission up to min(cwnd, scaled peer_window) - flight
-            queued > 0 -> {
+            !paced && can_send_new && queued > 0 -> {
                 let win_lim: u32 = match ep.tx.peer_window < ep.tx.cc.cwnd {
                     true -> ep.tx.peer_window,
                     false -> ep.tx.cc.cwnd
@@ -1427,11 +1600,75 @@ public machine poll_one(
             },
             _ -> |sb|::NextSegment { kind: |sb|::SEG_NONE, .. }
         };
+        let emit_new_fin: bool8 = can_send_new && ep.close_requested && queued == 0 && !ep.tx.scoreboard.in_recovery;
         transition {
+            fin_rto -> emit_fin(ep, true, now_ms),
             chosen.kind != |sb|::SEG_NONE && chosen.length > 0 && chosen.length <= 1460 -> emit_data(ep, tx_buf, chosen, now_ms),
+            emit_new_fin -> emit_fin(ep, false, now_ms),
             ep.ack_due -> emit_pure_ack(ep),
             _ -> SegmentOut { .. }
         }
+    }
+
+    machine emit_fin(
+        ep: @mutable ScalableEndpoint,
+        is_rto: bool8,
+        now_ms: u64
+    ) -> SegmentOut
+        ensures result.size <= MAX_SEGMENT_BYTES && (result.size == 0 || result.size >= 20)
+    {
+        mutable out: SegmentOut;
+        let fin_seq: u32 = match is_rto {
+            true -> ep.tx.first,
+            false -> ep.tx.next
+        };
+        let ece_flag: u16 = match ep.ecn.negotiated && ep.ecn.echo_pending {
+            true -> |tcp|::ECE,
+            false -> 0u16
+        };
+        let hdr: |tcp|::View = |tcp|::View {
+            source_port: ep.path.local_port,
+            destination_port: ep.path.remote_port,
+            sequence: fin_seq,
+            acknowledgment: ep.rx.next,
+            flags: |tcp|::FIN | |tcp|::ACK | ece_flag,
+            header_length: 20,
+            window: advertised_window(ep, false),
+            ..
+        };
+        let ok: bool8 = encode_segment(ep, @mutable out.bytes[0..20], hdr);
+        out.size = match ok {
+            true -> 20,
+            false -> 0
+        };
+        out.retransmit = is_rto;
+        match is_rto {
+            true -> {
+                ep.tx.rto = match ep.tx.rto >= 30000 {
+                    true -> 60000,
+                    false -> ep.tx.rto *| 2
+                };
+                ep.tx.deadline = now_ms +| ep.tx.rto;
+                ep.tx.retries = ep.tx.retries +| 1;
+            },
+            false -> {
+                ep.tx.next = ep.tx.next +% 1;
+                ep.tx.end = ep.tx.end +% 1;
+                ep.close_requested = false;
+                ep.phase = match ep.phase in |base_conn|::Phase::CloseWait {
+                    true -> |base_conn|::Phase::LastAck,
+                    false -> |base_conn|::Phase::FinWait1
+                };
+                match ep.tx.deadline == 0 {
+                    true -> {
+                        ep.tx.deadline = now_ms +| ep.tx.rto;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        ep.ack_due = false;
+        move out
     }
 
     machine emit_data(

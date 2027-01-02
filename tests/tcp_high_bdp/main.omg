@@ -1,0 +1,1007 @@
+// Live Linux kernel TCP interop & High-BDP throughput benchmark harness for
+// `stack/endpoints/tcp_window/scalable.omg` over an isolated Linux veth pair
+// using AF_PACKET SOCK_RAW (zero /dev/net/tun dependency).
+//
+// Exercises:
+//   - Caller-sized 256 KiB (wscale=3) and 1 MiB (wscale=5) power-of-two rings
+//   - RFC 7323 Window Scaling (> 65,535 B advertised & peer windows)
+//   - RFC 3168 ECN negotiation (SYN+ECE+CWR, ECT(0) on data)
+//   - RFC 6675 SACK loss recovery against live Linux kernel (upload & download 3-drop)
+//   - Pluggable congestion control (CUBIC, BBR pacing, NewReno) + 16-seg GSO batches
+//   - Clean 4-way RFC 793 FIN teardown and exact deterministic byte-for-byte verification
+use link.omg;
+use {network_arp}/wire.omg as arp;
+use {network_ethernet}/wire.omg as eth;
+use {network_internet}/address.omg as addr;
+use {network_ipv4}/wire.omg as ipv4;
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp_window}/congestion.omg as cc;
+use {network_tcp_window}/connection.omg as base_conn;
+use {network_tcp_window}/scalable.omg as sc;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg as clock;
+
+const OMEGA_MAC: u64 = 0x020000000011u64;
+const LINUX_MAC: u64 = 0x020000000022u64;
+const BROADCAST_MAC: u64 = 0xffffffffffffu64;
+const OMEGA_IP: u32 = 0xc0000201u32; // 192.0.2.1
+const LINUX_IP: u32 = 0xc0000202u32; // 192.0.2.2
+
+const AF_PACKET: i32 = 17;
+const SOCK_RAW_NONBLOCK: i32 = 2051; // SOCK_RAW (3) | SOCK_NONBLOCK (0x800)
+const ETH_P_ALL_BE: i32 = 768; // htons(0x0003) on little-endian x86-64
+const SOL_SOCKET: i32 = 1;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
+
+const MODE_UPLOAD: u8 = 1;
+const MODE_DOWNLOAD: u8 = 2;
+
+const MAX_RING: u64 = 1048576; // 1 MiB max caller-sized ring (3 MiB total arena, < 6 MiB stack)
+const CHUNK_SIZE: u64 = 65536;
+
+data Station {
+    ep: |sc|::ScalableEndpoint;
+    tx_ring: [u8; 1048576];
+    rx_ring: [u8; 1048576];
+    rx_present: [bool8; 1048576];
+    io_chunk: [u8; 65536];
+    rx_frame: [u8; 2048];
+    tx_frame: [u8; 1600];
+    ring_size: u64;
+    mode: u8;
+    drop_enabled: bool8;
+    total_bytes: u64;
+    bytes_done: u64;
+    fin_requested: bool8;
+    ip_id: u16;
+    tx_segs: u64;
+    rx_segs: u64;
+    tx_data_segs: u64;
+    rx_data_segs: u64;
+    tx_retx: u64;
+    dropped_segs: u64;
+    verify_failed: bool8;
+    start_ticks: u64;
+    end_ticks: u64;
+    established: bool8;
+}
+
+data OutBuf {
+    bytes: [u8; 512];
+    len: u64;
+}
+
+machine out_append(
+    o: @mutable OutBuf,
+    s: @[u8]
+)
+    reaches none
+{
+    let avail: u64 = match o.len <= 512 {
+        true -> 512 - o.len,
+        false -> 0
+    };
+    let n: u64 = match s.length < avail {
+        true -> s.length,
+        false -> avail
+    };
+    match n > 0 && o.len <= 512 && o.len + n <= 512 {
+        true -> {
+            _ = |slice|::copy_range::<u8>(s, @mutable o.bytes[..], 0, o.len, n);
+            o.len = o.len + n;
+        },
+        false -> {}
+    };
+}
+
+machine out_u64(
+    o: @mutable OutBuf,
+    val: u64
+)
+    reaches none
+{
+    mutable digits: [u8; 24];
+    let count: u64 = encode_digits(val, @mutable digits, 0);
+    write_rev(o, @digits, count);
+
+    machine encode_digits(
+        v: u64,
+        d: @mutable [u8; 24],
+        n: u64
+    ) -> u64
+        requires n <= 20
+        ensures result >= 1 && result <= 20
+        terminates by 20 - n
+    {
+        let q: u64 = v / 10;
+        let r: u64 = v % 10;
+        match n < 20 {
+            true -> {
+                d[n] = (48 + r) as u8;
+            },
+            false -> {}
+        };
+        let next_n: u64 = match n < 20 {
+            true -> n + 1,
+            false -> 20
+        };
+        transition q == 0 || next_n >= 20 {
+            true -> next_n,
+            false -> encode_digits(q, d, next_n)
+        }
+    }
+
+    machine write_rev(
+        o: @mutable OutBuf,
+        d: @[u8; 24],
+        rem: u64
+    )
+        requires rem <= 20
+        terminates by rem
+    {
+        match rem > 0 && o.len < 512 {
+            true -> {
+                o.bytes[o.len] = d[rem - 1];
+                o.len = o.len + 1;
+            },
+            false -> {}
+        };
+        transition rem == 0 {
+            true -> {},
+            false -> write_rev(o, d, rem - 1)
+        }
+    }
+}
+
+machine bytes_eq(
+    a: @[u8],
+    b: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length != b.length {
+        true -> false,
+        false -> cmp(a, b, 0)
+    }
+
+    machine cmp(
+        a: @[u8],
+        b: @[u8],
+        i: u64
+    ) -> bool8
+        requires a.length == b.length && i <= a.length
+        terminates by a.length - i
+    {
+        transition {
+            i >= a.length -> true,
+            a[i] != b[i] -> false,
+            _ -> cmp(a, b, i + 1)
+        }
+    }
+}
+
+machine parse_u64(
+    s: @[u8]
+) -> u64
+    reaches none
+{
+    transition s.length == 0 || s.length > 12 {
+        true -> 0,
+        false -> scan(s, 0, 0)
+    }
+
+    machine scan(
+        s: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= s.length && s.length <= 12
+        terminates by s.length - i
+    {
+        transition i >= s.length {
+            true -> acc,
+            false -> step(s, i, acc)
+        }
+    }
+
+    machine step(
+        s: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i < s.length && s.length <= 12
+        terminates by s.length - i
+    {
+        let ch: u8 = s[i];
+        transition ch < 48u8 || ch > 57u8 {
+            true -> 0,
+            false -> scan(s, i + 1, acc *| 10 +| ((ch - 48u8) as u64))
+        }
+    }
+}
+
+machine put_le16(
+    b: @mutable [u8],
+    off: u64,
+    v: u16
+)
+    requires off <= b.length && b.length - off >= 2
+    reaches none
+{
+    b[off] = (v & 0xffu16) as u8;
+    b[off + 1] = ((v >> 8u16) & 0xffu16) as u8;
+}
+
+machine put_le32(
+    b: @mutable [u8],
+    off: u64,
+    v: u32
+)
+    requires off <= b.length && b.length - off >= 4
+    reaches none
+{
+    b[off] = (v & 0xffu32) as u8;
+    b[off + 1] = ((v >> 8u32) & 0xffu32) as u8;
+    b[off + 2] = ((v >> 16u32) & 0xffu32) as u8;
+    b[off + 3] = ((v >> 24u32) & 0xffu32) as u8;
+}
+
+machine now_ms(
+    rate: u64
+) -> u64
+    reaches |clock|::TimeHost
+{
+    let ticks: u64 = |clock|::TimeHost::monotonic_ticks();
+    transition rate >= 1000 {
+        true -> ticks / (rate / 1000),
+        false -> ticks
+    }
+}
+
+machine fill_pattern(
+    dst: @mutable [u8],
+    base_offset: u64,
+    count: u64,
+    idx: u64
+)
+    requires count <= dst.length && idx <= count
+    terminates by count - idx
+    reaches none
+{
+    match idx < count {
+        true -> {
+            let pos: u64 = base_offset +| idx;
+            dst[idx] = ((pos % 251) + 1) as u8;
+        },
+        false -> {}
+    };
+    transition idx >= count {
+        true -> {},
+        false -> fill_pattern(dst, base_offset, count, idx + 1)
+    }
+}
+
+machine verify_pattern(
+    src: @[u8],
+    base_offset: u64,
+    count: u64,
+    idx: u64
+) -> bool8
+    requires count <= src.length && idx <= count
+    terminates by count - idx
+    reaches none
+{
+    transition {
+        idx >= count -> true,
+        src[idx] != ((((base_offset +| idx) % 251) + 1) as u8) -> false,
+        _ -> verify_pattern(src, base_offset, count, idx + 1)
+    }
+}
+
+machine send_arp_reply(
+    fd: i32,
+    st: @mutable Station,
+    dst_mac: u64,
+    dst_ip: u32
+)
+    reaches |link|::PacketLinkAuthority
+{
+    let eh: u64 = |eth|::encode_header(
+        @mutable st.tx_frame[0..14],
+        |eth|::View {
+            source: OMEGA_MAC,
+            destination: dst_mac,
+            ether_type: 0x0806u16,
+            tag_count: 0,
+            ..
+        }
+    );
+    let ah: u64 = |arp|::encode(
+        @mutable st.tx_frame[14..42],
+        |arp|::View {
+            operation: |arp|::REPLY,
+            sender_mac: OMEGA_MAC,
+            sender_ip: OMEGA_IP,
+            target_mac: dst_mac,
+            target_ip: dst_ip,
+            ..
+        }
+    );
+    match eh == 14 && ah == 28 {
+        true -> {
+            _ = |link|::PacketLink::send(fd, @st.tx_frame, 42, 0);
+        },
+        false -> {}
+    };
+}
+
+machine send_tcp_frame(
+    fd: i32,
+    st: @mutable Station,
+    seg: @|sc|::SegmentOut
+)
+    reaches |link|::PacketLinkAuthority
+{
+    let sz: u64 = seg.size;
+    let is_data: bool8 = sz > 20 && !seg.retransmit;
+    match is_data {
+        true -> {
+            st.tx_data_segs = st.tx_data_segs +| 1;
+        },
+        false -> {}
+    };
+    let should_drop: bool8 = st.drop_enabled && st.mode == MODE_UPLOAD && is_data && (st.tx_data_segs == 20 || st.tx_data_segs == 22 || st.tx_data_segs == 24);
+    match should_drop {
+        true -> {
+            st.dropped_segs = st.dropped_segs +| 1;
+        },
+        false -> emit_real(fd, st, seg, sz)
+    };
+
+    machine emit_real(
+        fd: i32,
+        st: @mutable Station,
+        seg: @|sc|::SegmentOut,
+        sz: u64
+    )
+        reaches |link|::PacketLinkAuthority
+    {
+        match sz >= 20 && sz <= |sc|::MAX_SEGMENT_BYTES {
+            true -> {
+                let eh: u64 = |eth|::encode_header(
+                    @mutable st.tx_frame[0..14],
+                    |eth|::View {
+                        source: OMEGA_MAC,
+                        destination: LINUX_MAC,
+                        ether_type: 0x0800u16,
+                        tag_count: 0,
+                        ..
+                    }
+                );
+                st.ip_id = st.ip_id +% 1u16;
+                let tc: u8 = match seg.ecn_ect {
+                    true -> 2u8, // RFC 3168 ECT(0)
+                    false -> 0u8
+                };
+                let ih: u64 = |ipv4|::encode_header(
+                    @mutable st.tx_frame[14..34],
+                    |ipv4|::View {
+                        source: OMEGA_IP,
+                        destination: LINUX_IP,
+                        protocol: 6u8,
+                        ttl: 64u8,
+                        traffic_class: tc,
+                        identification: st.ip_id,
+                        dont_fragment: true,
+                        ..
+                    },
+                    sz
+                );
+                match eh == 14 && ih == 20 {
+                    true -> {
+                        _ = |slice|::copy_range::<u8>(@seg.bytes[0..sz], @mutable st.tx_frame[..], 0, 34, sz);
+                        _ = |link|::PacketLink::send(fd, @st.tx_frame, 34 + sz, 0);
+                        st.tx_segs = st.tx_segs +| 1;
+                        match seg.retransmit {
+                            true -> {
+                                st.tx_retx = st.tx_retx +| 1;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+}
+
+machine flush_tx(
+    fd: i32,
+    st: @mutable Station,
+    ring_size: u64,
+    t_ms: u64,
+    rounds: u64
+)
+    requires ring_size <= MAX_RING
+    terminates by rounds
+    reaches |link|::PacketLinkAuthority
+{
+    let batch: |sc|::SegmentBatch = match rounds > 0 {
+        true -> |sc|::poll_batch(@mutable st.ep, @st.tx_ring[0..ring_size], t_ms, |sc|::MAX_BATCH_SEGMENTS),
+        false -> |sc|::SegmentBatch { .. }
+    };
+    send_batch(fd, st, @batch, 0);
+    transition rounds == 0 || batch.count < |sc|::MAX_BATCH_SEGMENTS {
+        true -> {},
+        false -> flush_tx(fd, st, ring_size, t_ms, rounds - 1)
+    }
+
+    machine send_batch(
+        fd: i32,
+        st: @mutable Station,
+        batch: @|sc|::SegmentBatch,
+        idx: u64
+    )
+        requires idx <= batch.count && batch.count <= |sc|::MAX_BATCH_SEGMENTS
+        terminates by batch.count - idx
+        reaches |link|::PacketLinkAuthority
+    {
+        match idx < batch.count {
+            true -> send_tcp_frame(fd, st, @batch.segments[idx]),
+            false -> {}
+        };
+        transition idx >= batch.count {
+            true -> {},
+            false -> send_batch(fd, st, batch, idx + 1)
+        }
+    }
+}
+
+machine handle_rx_frame(
+    fd: i32,
+    st: @mutable Station,
+    ring_size: u64,
+    n: u64,
+    t_ms: u64
+)
+    requires n <= 2048 && ring_size <= MAX_RING
+    reaches |link|::PacketLinkAuthority
+{
+    let ev: |eth|::View = |eth|::decode(@st.rx_frame[0..n]);
+    let from_linux: bool8 = ev.status == |eth|::OK && ev.source == LINUX_MAC && (ev.destination == OMEGA_MAC || ev.destination == BROADCAST_MAC)
+        && ev.header_length <= n;
+    match from_linux {
+        true ->
+            match {
+                ev.ether_type == 0x0806u16 -> {
+                    let av: |arp|::View = |arp|::decode(@st.rx_frame[ev.header_length..n]);
+                    match av.status == |arp|::OK && av.operation == |arp|::REQUEST && av.target_ip == OMEGA_IP {
+                        true -> send_arp_reply(fd, st, av.sender_mac, av.sender_ip),
+                        false -> {}
+                    };
+                },
+                ev.ether_type == 0x0800u16 -> {
+                    let iv: |ipv4|::View = |ipv4|::decode(@st.rx_frame[ev.header_length..n]);
+                    let ip_ok: bool8 = iv.status == |ipv4|::OK && iv.protocol == 6u8 && iv.source == LINUX_IP && iv.destination == OMEGA_IP && iv.checksum_valid
+                        && !iv.fragmented && ev.header_length + iv.total_length <= n;
+                    match ip_ok {
+                        true -> {
+                            let seg_start: u64 = ev.header_length + iv.header_length;
+                            let seg_end: u64 = ev.header_length + iv.total_length;
+                            let seg_len: u64 = seg_end - seg_start;
+                            let ip_ce: bool8 = (iv.traffic_class & 3u8) == 3u8;
+                            let tv: |tcp|::View = |tcp|::decode(@st.rx_frame[seg_start..seg_end]);
+                            let is_rx_data: bool8 = tv.status == |tcp|::OK && tv.source_port == st.ep.path.remote_port && tv.destination_port == st.ep.path.local_port
+                                && seg_len > tv.header_length;
+                            match is_rx_data {
+                                true -> {
+                                    st.rx_data_segs = st.rx_data_segs +| 1;
+                                },
+                                false -> {}
+                            };
+                            let should_drop: bool8 = st.drop_enabled && st.mode == MODE_DOWNLOAD && is_rx_data && (st.rx_data_segs == 20 || st.rx_data_segs == 22
+                                || st.rx_data_segs == 24);
+                            match should_drop {
+                                true -> {
+                                    st.dropped_segs = st.dropped_segs +| 1;
+                                },
+                                false -> {
+                                    let res: |base_conn|::Status = |sc|::input_with_ecn(
+                                        @mutable st.ep,
+                                        @mutable st.rx_ring[0..ring_size],
+                                        @mutable st.rx_present[0..ring_size],
+                                        @st.rx_frame[seg_start..seg_end],
+                                        ip_ce,
+                                        t_ms
+                                    );
+                                    match res in |base_conn|::Status::Accepted {
+                                        true -> {
+                                            st.rx_segs = st.rx_segs +| 1;
+                                        },
+                                        false -> {}
+                                    };
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            },
+        false -> {}
+    };
+}
+
+machine drain_rx_socket(
+    fd: i32,
+    st: @mutable Station,
+    ring_size: u64,
+    t_ms: u64,
+    budget: u64,
+    acc: u64
+) -> u64
+    requires ring_size <= MAX_RING
+    terminates by budget
+    reaches |link|::PacketLinkAuthority
+{
+    let r: i64 = match budget > 0 {
+        true -> |link|::PacketLink::recv(fd, @mutable st.rx_frame, 2048, 0),
+        false -> -1
+    };
+    let got_one: bool8 = budget > 0 && r > 0 && r <= 2048;
+    match got_one {
+        true -> handle_rx_frame(fd, st, ring_size, r as u64, t_ms),
+        false -> {}
+    };
+    transition !got_one {
+        true -> acc,
+        false -> drain_rx_socket(fd, st, ring_size, t_ms, budget - 1, acc +| 1)
+    }
+}
+
+machine pump_application(
+    st: @mutable Station,
+    ring_size: u64
+)
+    requires ring_size <= MAX_RING
+    reaches |clock|::TimeHost
+{
+    match !st.established && (st.ep.phase in |base_conn|::Phase::Open) {
+        true -> {
+            st.established = true;
+            st.start_ticks = |clock|::TimeHost::monotonic_ticks();
+        },
+        false -> {}
+    };
+    match st.mode == MODE_UPLOAD {
+        true -> pump_upload(st, ring_size, 8),
+        false -> pump_download(st, ring_size, 8)
+    };
+
+    machine pump_upload(
+        st: @mutable Station,
+        ring_size: u64,
+        rounds: u64
+    )
+        requires ring_size <= MAX_RING
+        terminates by rounds
+    {
+        let can_write: bool8 = rounds > 0 && (st.ep.phase in |base_conn|::Phase::Open) && st.bytes_done < st.total_bytes;
+        let wrote: u64 = match can_write {
+            true -> {
+                let rem: u64 = st.total_bytes - st.bytes_done;
+                let want: u64 = match rem > CHUNK_SIZE {
+                    true -> CHUNK_SIZE,
+                    false -> rem
+                };
+                fill_pattern(@mutable st.io_chunk[..], st.bytes_done, want, 0);
+                let n: u64 = |sc|::write(@mutable st.ep, @mutable st.tx_ring[0..ring_size], @st.io_chunk[0..want]);
+                st.bytes_done = st.bytes_done +| n;
+                n
+            },
+            false -> 0
+        };
+        match !st.fin_requested && (st.ep.phase in |base_conn|::Phase::Open) && st.bytes_done == st.total_bytes {
+            true -> {
+                _ = |sc|::shutdown_write(@mutable st.ep);
+                st.fin_requested = true;
+            },
+            false -> {}
+        };
+        transition wrote == 0 || rounds == 0 {
+            true -> {},
+            false -> pump_upload(st, ring_size, rounds - 1)
+        }
+    }
+
+    machine pump_download(
+        st: @mutable Station,
+        ring_size: u64,
+        rounds: u64
+    )
+        requires ring_size <= MAX_RING
+        terminates by rounds
+    {
+        let got: u64 = match rounds > 0 {
+            true -> |sc|::read(@mutable st.ep, @st.rx_ring[0..ring_size], @mutable st.rx_present[0..ring_size], @mutable st.io_chunk[..]),
+            false -> 0
+        };
+        match got > 0 && got <= CHUNK_SIZE {
+            true -> {
+                match !verify_pattern(@st.io_chunk[..], st.bytes_done, got, 0) {
+                    true -> {
+                        st.verify_failed = true;
+                    },
+                    false -> {}
+                };
+                st.bytes_done = st.bytes_done +| got;
+            },
+            false -> {}
+        };
+        match !st.fin_requested && st.ep.rx.closed && st.bytes_done == st.total_bytes && (st.ep.phase in |base_conn|::Phase::CloseWait) {
+            true -> {
+                _ = |sc|::shutdown_write(@mutable st.ep);
+                st.fin_requested = true;
+            },
+            false -> {}
+        };
+        transition got == 0 || rounds == 0 {
+            true -> {},
+            false -> pump_download(st, ring_size, rounds - 1)
+        }
+    }
+}
+
+machine run_loop(
+    fd: i32,
+    st: @mutable Station,
+    ring_size: u64,
+    rate: u64,
+    deadline_ms: u64
+) -> i32
+    requires fd >= 0 && ring_size <= MAX_RING
+    reaches |link|::PacketLinkAuthority + |clock|::TimeHost
+    terminates?
+{
+    let t_ms: u64 = now_ms(rate);
+    let recvd: u64 = drain_rx_socket(fd, st, ring_size, t_ms, 64, 0);
+    pump_application(st, ring_size);
+    flush_tx(fd, st, ring_size, t_ms, 8);
+    let done_upload: bool8 = st.mode == MODE_UPLOAD && st.bytes_done == st.total_bytes && ((st.ep.phase in |base_conn|::Phase::TimeWait) || (st.ep.phase in |base_conn|::Phase::Closed))
+        && !st.ep.ack_due;
+    let done_download: bool8 = st.mode == MODE_DOWNLOAD && st.bytes_done == st.total_bytes && (st.ep.phase in |base_conn|::Phase::Closed) && !st.ep.ack_due;
+    let is_reset: bool8 = (st.ep.phase in |base_conn|::Phase::Reset) || (st.ep.phase in |base_conn|::Phase::TimedOut);
+    match done_upload || done_download {
+        true -> {
+            st.end_ticks = |clock|::TimeHost::monotonic_ticks();
+        },
+        false -> {}
+    };
+    transition {
+        st.verify_failed -> 21,
+        done_upload || done_download -> 0,
+        is_reset -> 22,
+        t_ms >= deadline_ms -> 23,
+        _ -> wait_and_continue(fd, st, ring_size, rate, deadline_ms, recvd)
+    }
+
+    machine wait_and_continue(
+        fd: i32,
+        st: @mutable Station,
+        ring_size: u64,
+        rate: u64,
+        deadline_ms: u64,
+        recvd: u64
+    ) -> i32
+        requires fd >= 0 && ring_size <= MAX_RING
+        reaches |link|::PacketLinkAuthority + |clock|::TimeHost
+        terminates?
+    {
+        match recvd == 0 {
+            true -> {
+                mutable pfd: [u8; 8];
+                put_le32(@mutable pfd[..], 0, fd as u32);
+                put_le16(@mutable pfd[..], 4, 1u16); // POLLIN
+                put_le16(@mutable pfd[..], 6, 0u16);
+                _ = |link|::PacketLink::poll(@mutable pfd, 1, 2);
+            },
+            false -> {}
+        };
+        run_loop(fd, st, ring_size, rate, deadline_ms)
+    }
+}
+
+machine open_raw_socket(
+    ifindex: u32
+) -> i32
+    reaches |link|::PacketLinkAuthority
+{
+    let fd: i32 = |link|::PacketLink::socket(AF_PACKET, SOCK_RAW_NONBLOCK, ETH_P_ALL_BE);
+    transition fd < 0 {
+        true -> -1,
+        false -> configure_socket(fd, ifindex)
+    }
+
+    machine configure_socket(
+        fd: i32,
+        ifindex: u32
+    ) -> i32
+        reaches |link|::PacketLinkAuthority
+    {
+        mutable buf_sz: [u8; 4];
+        put_le32(@mutable buf_sz[..], 0, 4194304u32);
+        _ = |link|::PacketLink::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, @buf_sz, 4);
+        _ = |link|::PacketLink::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, @buf_sz, 4);
+        mutable sll: [u8; 20];
+        put_le16(@mutable sll[..], 0, AF_PACKET as u16);
+        // sll_protocol = htons(ETH_P_ALL) = 0x00, 0x03
+        sll[2] = 0u8;
+        sll[3] = 3u8;
+        put_le32(@mutable sll[..], 4, ifindex);
+        let rc: i32 = |link|::PacketLink::bind(fd, @sll, 20);
+        transition rc < 0 {
+            true -> close_err(fd),
+            false -> fd
+        }
+    }
+
+    machine close_err(
+        fd: i32
+    ) -> i32
+        reaches |link|::PacketLinkAuthority
+    {
+        _ = |link|::PacketLink::close(fd);
+        -2
+    }
+}
+
+machine print_summary(
+    st: @Station,
+    algo_name: @[u8],
+    rate: u64
+)
+    reaches |io|::StandardOutput
+    blocks?
+    terminates?
+{
+    let elapsed_ticks: u64 = match st.end_ticks > st.start_ticks {
+        true -> st.end_ticks - st.start_ticks,
+        false -> 1
+    };
+    let elapsed_us: u64 = match rate >= 1000000 {
+        true -> {
+            let us: u64 = elapsed_ticks / (rate / 1000000);
+            match us == 0 {
+                true -> 1,
+                false -> us
+            }
+        },
+        false -> 1000
+    };
+    let elapsed_ms: u64 = match elapsed_us >= 1000 {
+        true -> elapsed_us / 1000,
+        false -> 1
+    };
+    // Throughput in Mbps: (bytes * 8) / elapsed_us
+    let mbps: u64 = (st.bytes_done *| 8) / elapsed_us;
+    let total_pkts: u64 = st.tx_segs +| st.rx_segs;
+    let pps: u64 = (total_pkts *| 1000000) / elapsed_us;
+    mutable o: OutBuf;
+    out_append(@mutable o, "OK mode=");
+    match st.mode == MODE_UPLOAD {
+        true -> out_append(@mutable o, "upload"),
+        false -> out_append(@mutable o, "download")
+    };
+    out_append(@mutable o, " algo=");
+    out_append(@mutable o, algo_name);
+    out_append(@mutable o, " ring_kib=");
+    out_u64(@mutable o, st.ring_size / 1024);
+    out_append(@mutable o, " bytes=");
+    out_u64(@mutable o, st.bytes_done);
+    out_append(@mutable o, " elapsed_ms=");
+    out_u64(@mutable o, elapsed_ms);
+    out_append(@mutable o, " mbps=");
+    out_u64(@mutable o, mbps);
+    out_append(@mutable o, " pps=");
+    out_u64(@mutable o, pps);
+    out_append(@mutable o, " tx_segs=");
+    out_u64(@mutable o, st.tx_segs);
+    out_append(@mutable o, " rx_segs=");
+    out_u64(@mutable o, st.rx_segs);
+    out_append(@mutable o, " tx_retx=");
+    out_u64(@mutable o, st.tx_retx);
+    out_append(@mutable o, " dropped=");
+    out_u64(@mutable o, st.dropped_segs);
+    out_append(@mutable o, " wscale_rx=");
+    out_u64(@mutable o, st.ep.wscale.recv_shift as u64);
+    out_append(@mutable o, " wscale_tx=");
+    out_u64(@mutable o, st.ep.wscale.send_shift as u64);
+    out_append(@mutable o, " ecn=");
+    out_u64(
+        @mutable o,
+        match st.ep.ecn.negotiated {
+            true -> 1,
+            false -> 0
+        }
+    );
+    out_append(@mutable o, " sack=");
+    out_u64(
+        @mutable o,
+        match st.ep.rx.selective {
+            true -> 1,
+            false -> 0
+        }
+    );
+    out_append(@mutable o, " cwnd=");
+    out_u64(@mutable o, st.ep.tx.cc.cwnd as u64);
+    out_append(@mutable o, " peer_win=");
+    out_u64(@mutable o, st.ep.tx.peer_window as u64);
+    out_append(@mutable o, "\n");
+    match o.len <= 512 {
+        true -> {
+            _ = blocks? |console|::Console::write_stdout_bytes(@o.bytes[0..o.len]);
+        },
+        false -> {}
+    };
+}
+
+machine read_arg(
+    index: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |io|::ProcessArguments
+{
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buf);
+    let out: u64 = match r {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= buf.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    out
+}
+
+public machine main()
+    reaches |link|::PacketLinkAuthority + |io|::ProcessArguments + |io|::StandardOutput + |proc|::ProcessExit + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    mutable arg_if: [u8; 32];
+    mutable arg_mode: [u8; 32];
+    mutable arg_algo: [u8; 32];
+    mutable arg_port: [u8; 32];
+    mutable arg_ring: [u8; 32];
+    mutable arg_total: [u8; 32];
+    mutable arg_drop: [u8; 32];
+    let n1: u64 = read_arg(1, @mutable arg_if[..]);
+    let n2: u64 = read_arg(2, @mutable arg_mode[..]);
+    let n3: u64 = read_arg(3, @mutable arg_algo[..]);
+    let n4: u64 = read_arg(4, @mutable arg_port[..]);
+    let n5: u64 = read_arg(5, @mutable arg_ring[..]);
+    let n6: u64 = read_arg(6, @mutable arg_total[..]);
+    let n7: u64 = read_arg(7, @mutable arg_drop[..]);
+    let args_ok: bool8 = n1 > 0 && n1 <= 32 && n2 > 0 && n2 <= 32 && n3 > 0 && n3 <= 32 && n4 > 0 && n4 <= 32 && n5 > 0 && n5 <= 32 && n6 > 0
+        && n6 <= 32 && n7 > 0 && n7 <= 32;
+    let exit_code: i32 = match args_ok {
+        true ->
+            blocks? run_with_args(@arg_if[0..n1], @arg_mode[0..n2], @arg_algo[0..n3], @arg_port[0..n4], @arg_ring[0..n5], @arg_total[0..n6], @arg_drop[0..n7]),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(exit_code);
+}
+
+machine run_with_args(
+    s_if: @[u8],
+    s_mode: @[u8],
+    s_algo: @[u8],
+    s_port: @[u8],
+    s_ring: @[u8],
+    s_total: @[u8],
+    s_drop: @[u8]
+) -> i32
+    reaches |link|::PacketLinkAuthority + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let ifindex_u64: u64 = parse_u64(s_if);
+    let port_u64: u64 = parse_u64(s_port);
+    let ring_kib: u64 = parse_u64(s_ring);
+    let total_bytes: u64 = parse_u64(s_total);
+    let drop_flag: u64 = parse_u64(s_drop);
+    let mode: u8 = match {
+        bytes_eq(s_mode, "upload") -> MODE_UPLOAD,
+        bytes_eq(s_mode, "download") -> MODE_DOWNLOAD,
+        _ -> 0u8
+    };
+    let algo: u8 = match {
+        bytes_eq(s_algo, "cubic") -> |cc|::ALGO_CUBIC,
+        bytes_eq(s_algo, "bbr") -> |cc|::ALGO_BBR_PACING,
+        bytes_eq(s_algo, "newreno") -> |cc|::ALGO_NEW_RENO,
+        _ -> 255u8
+    };
+    let ring_size: u64 = ring_kib *| 1024;
+    let valid: bool8 = ifindex_u64 > 0 && ifindex_u64 <= 0xffffffffu64 && port_u64 >= 1 && port_u64 <= 65535 && mode != 0 && algo != 255 && total_bytes > 0
+        && ring_size >= 4096 && |sc|::is_valid_ring_size(ring_size) && ring_size <= MAX_RING;
+    transition !valid {
+        true -> 3,
+        false -> blocks? execute(ifindex_u64 as u32, port_u64 as u16, mode, algo, s_algo, ring_size, total_bytes, drop_flag != 0)
+    }
+}
+
+machine execute(
+    ifindex: u32,
+    remote_port: u16,
+    mode: u8,
+    algo: u8,
+    algo_name: @[u8],
+    ring_size: u64,
+    total_bytes: u64,
+    drop_enabled: bool8
+) -> i32
+    requires ring_size >= 4096 && ring_size <= MAX_RING
+    reaches |link|::PacketLinkAuthority + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let fd: i32 = open_raw_socket(ifindex);
+    transition fd < 0 {
+        true -> 4,
+        false -> blocks? run_session(fd, remote_port, mode, algo, algo_name, ring_size, total_bytes, drop_enabled)
+    }
+
+    machine run_session(
+        fd: i32,
+        remote_port: u16,
+        mode: u8,
+        algo: u8,
+        algo_name: @[u8],
+        ring_size: u64,
+        total_bytes: u64,
+        drop_enabled: bool8
+    ) -> i32
+        requires fd >= 0 && ring_size >= 4096 && ring_size <= MAX_RING
+        reaches |link|::PacketLinkAuthority + |io|::StandardOutput + |clock|::TimeHost
+        blocks?
+        terminates?
+    {
+        mutable st: Station;
+        st.ring_size = ring_size;
+        st.mode = mode;
+        st.drop_enabled = drop_enabled;
+        st.total_bytes = total_bytes;
+        st.ip_id = 0x1000u16;
+        // Distinct ephemeral local port derived from remote_port so sequential runs never collide in TIME_WAIT.
+        let local_port: u16 = 40000u16 +% (remote_port & 0x1fffu16);
+        let path: |base_conn|::Path = |base_conn|::Path {
+            local: |addr|::ipv4(OMEGA_IP),
+            remote: |addr|::ipv4(LINUX_IP),
+            local_port: local_port,
+            remote_port: remote_port
+        };
+        let opened: bool8 = |sc|::open(@mutable st.ep, path, 0x20270001u32, false, ring_size, ring_size, 1500, algo, true, true, true);
+        // Proactively announce our MAC -> IP mapping so Linux neighbor resolution is immediate.
+        send_arp_reply(fd, @mutable st, LINUX_MAC, LINUX_IP);
+        let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+        let start_ms: u64 = now_ms(rate);
+        let status: i32 = match opened {
+            true -> run_loop(fd, @mutable st, ring_size, rate, start_ms +| 20000),
+            false -> 5
+        };
+        match status == 0 {
+            true -> blocks? print_summary(@st, algo_name, rate),
+            false -> {}
+        };
+        _ = |link|::PacketLink::close(fd);
+        status
+    }
+}
