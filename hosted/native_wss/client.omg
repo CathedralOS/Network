@@ -1,0 +1,714 @@
+// 100% pure-Omega hosted WebSocket over TLS 1.3 (RFC 6455 + RFC 8446) client.
+// Built directly on hosted/native_https/tls13_channel.omg + clients/websocket + protocols/websocket.
+// ZERO ForeignCodeExecution, ZERO libsoup-3.0, ZERO GLib, ZERO OpenSSL, ZERO libc,
+// ZERO ambient filesystem, clock, proxy, or entropy reads.
+use {network_ws_client}/opening.omg as open;
+use {network_websocket}/wire.omg as ws;
+use {network_websocket}/messages.omg;
+use {network_url}/target.omg as url;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_native_https}/tls13_channel.omg as channel;
+use {system}/network/network.omg as net;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+
+public const KEY_KIND_ED25519: u8 = 1;
+public const KEY_KIND_P256: u8 = 2;
+public const KEY_KIND_RSA: u8 = 3;
+public const KEY_KIND_P384: u8 = 4;
+
+public const MAX_SEND_BYTES: u64 = 16368;
+public const MAX_RECV_BYTES: u64 = 16384;
+const MAX_UPGRADE_BYTES: u64 = 8192;
+const MAX_MESSAGES: u64 = 1024;
+const RX_BUFFER_CAP: u64 = 32768;
+
+public const EVENT_OPEN: u8 = 1;
+public const EVENT_TEXT: u8 = 2;
+public const EVENT_BINARY: u8 = 3;
+public const EVENT_PONG: u8 = 4;
+
+public data Command [copy] {
+    # 1 case Wait;
+    # 2 case Text(# 1 length: u64);
+    # 3 case Binary(# 1 length: u64);
+    # 4 case Ping(# 1 length: u64);
+    # 5 case Close(# 1 code: u16);
+    # 6 case Cancel;
+}
+
+public data Outcome [copy] {
+    # 1 case Refused;
+    # 2 case ConnectionFailed;
+    # 3 case TlsFailed;
+    # 4 case TransportFailed;
+    # 5 case ProtocolFailed;
+    # 6 case Limit;
+    # 7 case TimedOut;
+    # 8 case Cancelled;
+    # 9 case PeerClosed;
+    # 10 case Completed;
+}
+
+public data Result [copy] {
+    # 1 outcome: Outcome;
+    # 2 tls_error: u8;
+    # 3 cipher_suite: u16;
+    # 4 negotiated_group: u16;
+    # 5 close_code: u16;
+    # 6 sent: u64;
+    # 7 received: u64;
+}
+
+public trait Application<State> {
+    machine handle(
+        state: @mutable State,
+        event: u8,
+        data: @[u8],
+        reply: @mutable [u8]
+    ) -> Command
+        reaches none;
+}
+
+const PHASE_UPGRADE: u8 = 0;
+const PHASE_OPEN: u8 = 1;
+const PHASE_CLOSING: u8 = 2;
+const PHASE_PEER_CLOSING: u8 = 3;
+const PHASE_DONE: u8 = 4;
+
+const REPEAT: u8 = 255;
+
+data Socket {
+    opening: |open|::Opening;
+    stream: |messages|::Stream;
+    result: Result;
+    phase: u8;
+    peer_closed: bool8;
+    need_open_event: bool8;
+    mask_seed: u64;
+    mask_counter: u64;
+    rx: [u8; 32768];
+    rx_start: u64;
+    rx_end: u64;
+    msg: [u8; 16384];
+    reply: [u8; 16384];
+}
+
+// Connect to a pinned WebSocket endpoint over pure-Omega TLS 1.3 with no subprotocol.
+public machine run_to<State, const App: Application<State>>(
+    state: @mutable State,
+    grant: @[u8],
+    address: @[u8],
+    endpoint: |race|::Candidate,
+    policy: @|channel|::SecurityPolicy,
+    nonce: @[u8; 16],
+    mask_seed: u64,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? start_session::<State, App>(state, grant, address, endpoint, policy, nonce, mask_seed, "", timeout_ms)
+}
+
+// Connect to a pinned WebSocket endpoint over pure-Omega TLS 1.3 requiring one exact
+// case-sensitive Sec-WebSocket-Protocol token before EVENT_OPEN is delivered.
+public machine protocol_to<State, const App: Application<State>>(
+    state: @mutable State,
+    grant: @[u8],
+    address: @[u8],
+    endpoint: |race|::Candidate,
+    policy: @|channel|::SecurityPolicy,
+    nonce: @[u8; 16],
+    mask_seed: u64,
+    protocol: @[u8],
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    transition protocol.length == 0 {
+        true -> Result { outcome: Outcome::Refused, .. },
+        false -> blocks? start_session::<State,
+        App>(state, grant, address, endpoint, policy, nonce, mask_seed, protocol, timeout_ms)
+    }
+}
+
+machine no_fragment(
+    address: @[u8],
+    remaining: u64
+) -> bool8
+    requires remaining <= address.length
+    terminates by remaining
+    reaches none
+{
+    transition {
+        remaining == 0 -> true,
+        address[remaining - 1] == 35u8 -> false,
+        _ -> no_fragment(address, remaining - 1)
+    }
+}
+
+machine allowed_close_code(
+    code: u16
+) -> bool8
+    reaches none
+{
+    (code >= 1000u16 && code <= 1014u16 && code != 1004u16 && code != 1005u16 && code != 1006u16) || (code >= 3000u16 && code <= 4999u16)
+}
+
+// Deterministic SplitMix64 mixing from caller-supplied explicit mask_seed + monotonic frame counter.
+machine next_mask(
+    sock: @mutable Socket
+) -> u32
+    reaches none
+{
+    sock.mask_counter = sock.mask_counter +% 1u64;
+    let z0: u64 = sock.mask_seed +% (sock.mask_counter *% 0x9e3779b97f4a7c15u64);
+    let z1: u64 = (z0 ^ (z0 >> 30u64)) *% 0xbf58476d1ce4e5b9u64;
+    let z2: u64 = (z1 ^ (z1 >> 27u64)) *% 0x94d049bb133111ebu64;
+    let z3: u64 = z2 ^ (z2 >> 31u64);
+    let low: u32 = (z3 & 0xffffffffu64) as u32;
+    transition low == 0u32 {
+        true -> 0xa5c3f197u32,
+        false -> low
+    }
+}
+
+machine start_session<State, const App: Application<State>>(
+    state: @mutable State,
+    grant: @[u8],
+    address: @[u8],
+    endpoint: |race|::Candidate,
+    policy: @|channel|::SecurityPolicy,
+    nonce: @[u8; 16],
+    mask_seed: u64,
+    protocol: @[u8],
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable sock: Socket;
+    sock.mask_seed = mask_seed;
+    mutable equiv: [u8; 4608];
+    let addr_len: u64 = address.length;
+    let prefix_ok: bool8 = addr_len > 6 && addr_len <= 4606 && no_fragment(address, addr_len) && |slice|::bytes_equal(@address[..6], "wss://")
+        && |slice|::copy_bytes_range("https://", @mutable equiv[..], 0, 0, 8) && |slice|::copy_bytes_range(address, @mutable equiv[..], 6, 8, addr_len - 6);
+    let equiv_len: u64 = match prefix_ok {
+        true -> addr_len + 2,
+        false -> 0
+    };
+    let target: |url|::Target = |url|::prepare(@equiv[..equiv_len]);
+    let grant_ok: bool8 = target.status == |url|::OK && target.tls && target.host_kind == |url|::DOMAIN && endpoint.port == target.port && endpoint.scope == 0
+        && |race|::valid(@endpoint) && grant.length == 6 + target.authority_length && |slice|::bytes_equal(@grant[..6], "wss://") && |slice|::bytes_equal(
+        @grant[6..],
+        @target.authority[..target.authority_length]
+    );
+    let origin_slice: @[u8] = match grant_ok {
+        true -> @target.origin[..target.origin_length],
+        false -> ""
+    };
+    sock.opening = match grant_ok {
+        true -> |open|::request_with(@equiv[..equiv_len], nonce, origin_slice, protocol),
+        false -> |open|::Opening { .. }
+    };
+    let now: u64 = |channel|::now();
+    let deadline: u64 = now +| (timeout_ms as u64);
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, now, deadline);
+    let anchor_ok: bool8 = policy.anchor.kind == KEY_KIND_ED25519 || policy.anchor.kind == KEY_KIND_P256 || policy.anchor.kind == KEY_KIND_RSA
+        || policy.anchor.kind == KEY_KIND_P384;
+    let valid: bool8 = prefix_ok && grant_ok && sock.opening.length > 0 && timeout_ms > 0 && timeout_ms <= 300000 && now < deadline && anchor_ok
+        && route.status == |race|::RUNNING;
+    let outcome: Outcome = match valid {
+        false -> Outcome::Refused,
+        true -> blocks? connect::<State,
+        App>(@mutable route, |dial|::Live::Idle { }, @target.host [..target.host_length], policy, @mutable sock, state)
+    };
+    sock.result.outcome = outcome;
+    sock.result
+}
+
+machine connect<State, const App: Application<State>>(
+    route: @mutable |race|::Race,
+    pending: |dial|::Live,
+    host: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    sock: @mutable Socket,
+    state: @mutable State
+) -> Outcome
+    blocks?
+    terminates?
+{
+    let step_res: |dial|::Progress = blocks? |dial|::step(route, pending, 250);
+    transition step_res {
+        |dial|::Progress::Failed -> Outcome::ConnectionFailed,
+        |dial|::Progress::More { sockets } -> blocks? connect::<State,
+        App>(route, sockets, host, policy, sock, state), |dial|::Progress::Open { flow } -> blocks? exchange::<State,
+        App>(flow, host, policy, route.deadline, sock, state)
+    }
+}
+
+machine exchange<State, const App: Application<State>>(
+    flow: |net|::ConnectedFlow,
+    host: @[u8],
+    policy: @|channel|::SecurityPolicy,
+    deadline: u64,
+    sock: @mutable Socket,
+    state: @mutable State
+) -> Outcome
+    blocks?
+    terminates?
+{
+    let open_len: u64 = sock.opening.length;
+    mutable initial: [u8; 4608];
+    let copied: bool8 = open_len > 0 && open_len <= 4608 && |slice|::copy_bytes_range(@sock.opening.bytes[..], @mutable initial[..], 0, 0, open_len);
+    let sr: |channel|::SessionResult = match copied {
+        true -> blocks? |channel|::run_conversation::<Socket,
+        State, step::<State, App>>(@flow, host, "http/1.1", false, policy, @initial[..open_len], deadline, sock, state), false ->
+            |channel|::SessionResult { status: |channel|::REFUSED, .. }
+    };
+    sock.result.tls_error = sr.tls_error;
+    sock.result.cipher_suite = sr.cipher_suite;
+    sock.result.negotiated_group = sr.negotiated_group;
+    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_flow(flow);
+    transition {
+        sr.status == |channel|::TLS_FAILED -> Outcome::TlsFailed,
+        sr.status == |channel|::TIMEOUT -> Outcome::TimedOut,
+        sr.status == |channel|::CANCELLED -> Outcome::Cancelled,
+        sr.status == |channel|::LIMIT -> Outcome::Limit,
+        sr.status == |channel|::REFUSED -> Outcome::Refused,
+        sr.status == |channel|::INVALID && sock.peer_closed -> Outcome::PeerClosed,
+        sr.status == |channel|::INVALID -> Outcome::ProtocolFailed,
+        sr.status == |channel|::OK && sock.peer_closed && (closed in |net|::NetworkUnitOutcome::Ok) -> Outcome::PeerClosed,
+        sr.status == |channel|::OK && (closed in |net|::NetworkUnitOutcome::Ok) -> Outcome::Completed,
+        _ -> Outcome::TransportFailed
+    }
+}
+
+machine step<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    cipher_suite: u16,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    sock.result.cipher_suite = cipher_suite;
+    let now: u64 = |channel|::now();
+    let retained: u64 = sock.rx_end -| sock.rx_start;
+    let result: |channel|::Step = match {
+        now >= deadline -> stop(|channel|::TIMEOUT),
+        sock.phase == PHASE_DONE || sock.phase == PHASE_PEER_CLOSING -> stop(|channel|::OK),
+        eof -> handle_eof(sock),
+        bytes.length == 0 -> drive::<State,
+        App>(sock, state, output), retained > RX_BUFFER_CAP || bytes.length > RX_BUFFER_CAP - retained || sock.rx_end > RX_BUFFER_CAP -> stop(|channel|::LIMIT),
+        _ -> {
+            compact(@mutable sock.rx, sock.rx_start, retained, 0);
+            sock.rx_start = 0;
+            sock.rx_end = retained + bytes.length;
+            match |slice|::copy_bytes_range(bytes, @mutable sock.rx[..], 0, retained, bytes.length) {
+                true -> drive::<State,
+                App>(sock, state, output), false -> stop(|channel|::LIMIT)
+            }
+        }
+    };
+    result
+}
+
+machine handle_eof(
+    sock: @mutable Socket
+) -> |channel|::Step
+    reaches none
+{
+    let phase: u8 = sock.phase;
+    match phase == PHASE_OPEN || phase == PHASE_CLOSING {
+        true -> {
+            sock.peer_closed = true;
+        },
+        false -> {}
+    };
+    transition {
+        phase == PHASE_DONE || phase == PHASE_PEER_CLOSING -> stop(|channel|::OK),
+        _ -> stop(|channel|::INVALID)
+    }
+}
+
+machine compact(
+    bytes: @mutable [u8; 32768],
+    start: u64,
+    retained: u64,
+    byte_index: u64
+)
+    reaches none
+    terminates by retained -| byte_index
+{
+    let source: u64 = start +| byte_index;
+    let copy: bool8 = start > 0 && byte_index < retained && source < RX_BUFFER_CAP && byte_index < RX_BUFFER_CAP;
+    match copy && source < RX_BUFFER_CAP && byte_index < RX_BUFFER_CAP {
+        true -> {
+            bytes[byte_index] = bytes[source];
+        },
+        false -> {}
+    };
+    transition {
+        copy && byte_index < retained -> compact(bytes, start, retained, byte_index + 1),
+        _ -> {}
+    }
+}
+
+machine stop(
+    status: u8
+) -> |channel|::Step
+    reaches none
+{
+    |channel|::Step { status: status, write: 0 }
+}
+
+machine drive<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches none
+    terminates?
+{
+    transition {
+        sock.phase == PHASE_UPGRADE -> check_upgrade::<State,
+        App>(sock, state, output), sock.phase == PHASE_OPEN -> drain_open::<State,
+        App>(sock, state, output), sock.phase == PHASE_CLOSING -> drain_closing(sock),
+        _ -> stop(|channel|::OK)
+    }
+}
+
+machine check_upgrade<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches none
+    terminates?
+{
+    let start: u64 = sock.rx_start;
+    let end: u64 = sock.rx_end;
+    let avail: u64 = end -| start;
+    let step_res: |channel|::Step = match {
+        start > end || end > RX_BUFFER_CAP -> stop(|channel|::INVALID),
+        avail == 0 -> stop(|channel|::MORE),
+        _ -> {
+            let sw: |open|::Switch = |open|::verify(@sock.opening, @sock.rx[start..end], false);
+            match {
+                sw.status == |open|::SHORT && avail < MAX_UPGRADE_BYTES -> stop(|channel|::MORE),
+                sw.status == |open|::SHORT -> stop(|channel|::LIMIT),
+                sw.status != |open|::READY || sw.consumed > avail -> stop(|channel|::INVALID),
+                _ -> {
+                    sock.rx_start = start + sw.consumed;
+                    sock.phase = PHASE_OPEN;
+                    sock.need_open_event = true;
+                    stop(REPEAT)
+                }
+            }
+        }
+    };
+    transition step_res.status == REPEAT {
+        true -> drain_open::<State,
+        App>(sock, state, output), false -> step_res
+    }
+}
+
+machine drain_open<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches none
+    terminates?
+{
+    let need_open: bool8 = sock.need_open_event;
+    let step_res: |channel|::Step = match need_open {
+        true -> {
+            sock.need_open_event = false;
+            deliver_and_act::<State, App>(sock, state, EVENT_OPEN, "", output)
+        },
+        false -> drain_one_frame::<State,
+        App>(sock, state, output)
+    };
+    transition step_res.status == REPEAT {
+        true -> drain_open::<State,
+        App>(sock, state, output), false -> step_res
+    }
+}
+
+machine drain_one_frame<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches none
+{
+    let start: u64 = sock.rx_start;
+    let end: u64 = sock.rx_end;
+    let avail: u64 = end -| start;
+    let step_res: |channel|::Step = match {
+        start > end || end > RX_BUFFER_CAP -> stop(|channel|::INVALID),
+        avail == 0 -> stop(|channel|::MORE),
+        _ -> {
+            let ev: |messages|::Event = |messages|::receive(@mutable sock.stream, @sock.rx[start..end], false);
+            let consumed: u64 = ev.frame.consumed;
+            let f_off: u64 = ev.frame.offset;
+            let f_len: u64 = ev.frame.length;
+            let p_start: u64 = start +| f_off;
+            let p_end: u64 = p_start +| f_len;
+            match {
+                ev.status == |ws|::SHORT && avail < 16400 -> stop(|channel|::MORE),
+                ev.status == |ws|::SHORT || ev.status == |ws|::LIMIT -> stop(|channel|::LIMIT),
+                ev.status != |ws|::OK -> stop(|channel|::INVALID),
+                consumed == 0 || consumed > avail || p_start > p_end || p_end > start + consumed || p_end > RX_BUFFER_CAP -> stop(|channel|::INVALID),
+                _ -> {
+                    sock.rx_start = start + consumed;
+                    handle_server_frame::<State, App>(sock, state, ev, p_start, p_end, output)
+                }
+            }
+        }
+    };
+    step_res
+}
+
+machine handle_server_frame<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    ev: |messages|::Event,
+    p_start: u64,
+    p_end: u64,
+    output: @mutable [u8]
+) -> |channel|::Step
+    requires p_start <= p_end && p_end <= RX_BUFFER_CAP
+    reaches none
+{
+    let plen: u64 = p_end - p_start;
+    let step_res: |channel|::Step = match ev.opcode {
+        |ws|::PING -> {
+            mutable ping_buf: [u8; 125];
+            let ok_copy: bool8 = plen <= 125 && (plen == 0 || |slice|::copy_bytes_range(@sock.rx[..], @mutable ping_buf[..], p_start, 0, plen));
+            match ok_copy {
+                false -> stop(|channel|::INVALID),
+                true -> {
+                    let mask: u32 = next_mask(sock);
+                    let written: u64 = |ws|::encode(output, |ws|::PONG, true, true, mask, @ping_buf[..plen]);
+                    match written > 0 {
+                        true -> |channel|::Step { status: |channel|::MORE, write: written },
+                        false -> stop(|channel|::LIMIT)
+                    }
+                }
+            }
+        },
+        |ws|::PONG -> {
+            mutable pong_buf: [u8; 125];
+            let ok_copy: bool8 = plen <= 125 && (plen == 0 || |slice|::copy_bytes_range(@sock.rx[..], @mutable pong_buf[..], p_start, 0, plen));
+            match ok_copy {
+                false -> stop(|channel|::INVALID),
+                true -> deliver_and_act::<State,
+                App>(sock, state, EVENT_PONG, @pong_buf[..plen], output)
+            }
+        },
+        |ws|::CLOSE -> {
+            sock.result.close_code = ev.close_code;
+            sock.peer_closed = true;
+            sock.phase = PHASE_PEER_CLOSING;
+            let reply_code: u16 = match ev.close_code != 0u16 {
+                true -> ev.close_code,
+                false -> 1000u16
+            };
+            encode_close_frame(sock, reply_code, output)
+        },
+        |ws|::TEXT -> assemble_data::<State,
+        App>(sock, state, EVENT_TEXT, ev.message_offset, ev.complete, p_start, plen, output), |ws|::BINARY -> assemble_data::<State,
+        App>(sock, state, EVENT_BINARY, ev.message_offset, ev.complete, p_start, plen, output), _ -> stop(|channel|::INVALID)
+    };
+    step_res
+}
+
+machine assemble_data<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    kind: u8,
+    msg_offset: u64,
+    complete: bool8,
+    p_start: u64,
+    plen: u64,
+    output: @mutable [u8]
+) -> |channel|::Step
+    requires p_start <= RX_BUFFER_CAP && plen <= RX_BUFFER_CAP - p_start
+    reaches none
+{
+    let fits: bool8 = msg_offset <= MAX_RECV_BYTES && plen <= MAX_RECV_BYTES - msg_offset;
+    let copied: bool8 = fits && (plen == 0 || |slice|::copy_bytes_range(@sock.rx[..], @mutable sock.msg[..], p_start, msg_offset, plen));
+    let total: u64 = msg_offset +| plen;
+    let step_res: |channel|::Step = match {
+        !copied || total > MAX_RECV_BYTES -> stop(|channel|::LIMIT),
+        !complete -> stop(REPEAT),
+        sock.result.received >= MAX_MESSAGES -> stop(|channel|::LIMIT),
+        _ -> {
+            sock.result.received = sock.result.received + 1;
+            mutable delivered: [u8; 16384];
+            let d_ok: bool8 = total == 0 || |slice|::copy_bytes_range(@sock.msg[..], @mutable delivered[..], 0, 0, total);
+            match d_ok {
+                true -> deliver_and_act::<State,
+                App>(sock, state, kind, @delivered[..total], output), false -> stop(|channel|::LIMIT)
+            }
+        }
+    };
+    step_res
+}
+
+machine deliver_and_act<State, const App: Application<State>>(
+    sock: @mutable Socket,
+    state: @mutable State,
+    event: u8,
+    data: @[u8],
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches none
+{
+    let cmd: Command = App::handle(state, event, data, @mutable sock.reply[..MAX_SEND_BYTES]);
+    execute_command(sock, cmd, output)
+}
+
+machine execute_command(
+    sock: @mutable Socket,
+    cmd: Command,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches none
+{
+    let step_res: |channel|::Step = match cmd {
+        Command::Wait -> stop(REPEAT),
+        Command::Cancel -> stop(|channel|::CANCELLED),
+        Command::Close { code } -> {
+            match allowed_close_code(code) {
+                false -> stop(|channel|::REFUSED),
+                true -> {
+                    sock.phase = PHASE_CLOSING;
+                    encode_close_frame(sock, code, output)
+                }
+            }
+        },
+        Command::Ping { length } -> {
+            match {
+                length > 125 -> stop(|channel|::REFUSED),
+                sock.result.sent >= MAX_MESSAGES -> stop(|channel|::LIMIT),
+                _ -> {
+                    let mask: u32 = next_mask(sock);
+                    let written: u64 = |ws|::encode(output, |ws|::PING, true, true, mask, @sock.reply[..length]);
+                    match written > 0 {
+                        true -> {
+                            sock.result.sent = sock.result.sent + 1;
+                            |channel|::Step { status: |channel|::MORE, write: written }
+                        },
+                        false -> stop(|channel|::LIMIT)
+                    }
+                }
+            }
+        },
+        Command::Text { length } -> {
+            match {
+                length > MAX_SEND_BYTES -> stop(|channel|::LIMIT),
+                !|obs|::valid_utf8(@sock.reply[..length]) -> stop(|channel|::REFUSED),
+                sock.result.sent >= MAX_MESSAGES -> stop(|channel|::LIMIT),
+                _ -> {
+                    let mask: u32 = next_mask(sock);
+                    let written: u64 = |ws|::encode(output, |ws|::TEXT, true, true, mask, @sock.reply[..length]);
+                    match written > 0 {
+                        true -> {
+                            sock.result.sent = sock.result.sent + 1;
+                            |channel|::Step { status: |channel|::MORE, write: written }
+                        },
+                        false -> stop(|channel|::LIMIT)
+                    }
+                }
+            }
+        },
+        Command::Binary { length } -> {
+            match {
+                length > MAX_SEND_BYTES -> stop(|channel|::LIMIT),
+                sock.result.sent >= MAX_MESSAGES -> stop(|channel|::LIMIT),
+                _ -> {
+                    let mask: u32 = next_mask(sock);
+                    let written: u64 = |ws|::encode(output, |ws|::BINARY, true, true, mask, @sock.reply[..length]);
+                    match written > 0 {
+                        true -> {
+                            sock.result.sent = sock.result.sent + 1;
+                            |channel|::Step { status: |channel|::MORE, write: written }
+                        },
+                        false -> stop(|channel|::LIMIT)
+                    }
+                }
+            }
+        }
+    };
+    step_res
+}
+
+machine encode_close_frame(
+    sock: @mutable Socket,
+    code: u16,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches none
+{
+    mutable body: [u8; 2];
+    body[0] = ((code >> 8u16) & 0xffu16) as u8;
+    body[1] = (code & 0xffu16) as u8;
+    let mask: u32 = next_mask(sock);
+    let written: u64 = |ws|::encode(output, |ws|::CLOSE, true, true, mask, @body[..]);
+    let step_res: |channel|::Step = match written > 0 {
+        true -> |channel|::Step { status: |channel|::MORE, write: written },
+        false -> stop(|channel|::LIMIT)
+    };
+    step_res
+}
+
+// While closing, drain and discard peer data/control frames until the peer's CLOSE frame arrives.
+machine drain_closing(
+    sock: @mutable Socket
+) -> |channel|::Step
+    reaches none
+    terminates?
+{
+    let start: u64 = sock.rx_start;
+    let end: u64 = sock.rx_end;
+    let avail: u64 = end -| start;
+    let step_res: |channel|::Step = match {
+        start > end || end > RX_BUFFER_CAP -> stop(|channel|::INVALID),
+        avail == 0 -> stop(|channel|::MORE),
+        _ -> {
+            let ev: |messages|::Event = |messages|::receive(@mutable sock.stream, @sock.rx[start..end], false);
+            let consumed: u64 = ev.frame.consumed;
+            match {
+                ev.status == |ws|::SHORT && avail < 16400 -> stop(|channel|::MORE),
+                ev.status == |ws|::SHORT || ev.status == |ws|::LIMIT -> stop(|channel|::LIMIT),
+                ev.status != |ws|::OK -> stop(|channel|::INVALID),
+                consumed == 0 || consumed > avail -> stop(|channel|::INVALID),
+                ev.opcode == |ws|::CLOSE -> {
+                    sock.rx_start = start + consumed;
+                    sock.result.close_code = ev.close_code;
+                    sock.phase = PHASE_DONE;
+                    stop(|channel|::OK)
+                },
+                _ -> {
+                    sock.rx_start = start + consumed;
+                    stop(REPEAT)
+                }
+            }
+        }
+    };
+    transition step_res.status == REPEAT {
+        true -> drain_closing(sock),
+        false -> step_res
+    }
+}

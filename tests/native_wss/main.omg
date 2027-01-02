@@ -1,0 +1,993 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {network_native_wss}/client.omg as wss;
+use {network_native_https}/tls13_channel.omg as channel;
+use {network_racing}/race.omg;
+use {network_tls13}/handshake.omg as tls;
+
+const GRANT_P256: [u8; 29] = "wss://chat.fixture.test:35461";
+const GRANT_P384: [u8; 29] = "wss://chat.fixture.test:35462";
+const GRANT_RSA: [u8; 29] = "wss://chat.fixture.test:35463";
+
+data ParsedArgs {
+    ok: bool8;
+    p256_ca: [u8; 65];
+    p256_wrong: [u8; 65];
+    p384_ca: [u8; 97];
+    p384_wrong: [u8; 97];
+    rsa_ca: [u8; 512];
+    rsa_wrong: [u8; 512];
+    now_utc: i64;
+}
+
+machine hex_nibble(
+    ch: u8
+) -> u8
+    reaches none
+{
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> (ch - 97u8) + 10u8,
+        ch >= 65u8 && ch <= 70u8 -> (ch - 65u8) + 10u8,
+        _ -> 255u8
+    }
+}
+
+machine decode_hex(
+    src: @[u8],
+    dst: @mutable [u8],
+    byte_count: u64,
+    idx: u64
+) -> bool8
+    reaches none
+    requires byte_count <= 512 && byte_count <= dst.length && idx <= byte_count
+    terminates by byte_count - idx
+{
+    let ok_len: bool8 = src.length == byte_count * 2;
+    let pos: u64 = idx * 2;
+    let in_range: bool8 = ok_len && idx < byte_count && pos + 1 < src.length;
+    let hi: u8 = match in_range {
+        true -> hex_nibble(src[pos]),
+        false -> 255u8
+    };
+    let lo: u8 = match in_range {
+        true -> hex_nibble(src[pos + 1]),
+        false -> 255u8
+    };
+    let valid_byte: bool8 = in_range && hi <= 15u8 && lo <= 15u8;
+    match valid_byte {
+        true -> {
+            dst[idx] = (hi * 16u8) | lo;
+        },
+        false -> {}
+    };
+    transition {
+        !ok_len -> false,
+        idx >= byte_count -> true,
+        !valid_byte -> false,
+        _ -> decode_hex(src, dst, byte_count, idx + 1)
+    }
+}
+
+machine parse_i64(
+    src: @[u8],
+    idx: u64,
+    acc: i64
+) -> i64
+    reaches none
+    requires idx <= src.length
+    terminates by src.length - idx
+{
+    transition {
+        src.length == 0 || src.length > 18 -> 0i64,
+        idx >= src.length -> acc,
+        src[idx] < 48u8 || src[idx] > 57u8 -> 0i64,
+        _ -> parse_i64(src, idx + 1, acc *| 10i64 +| ((src[idx] - 48u8) as i64))
+    }
+}
+
+machine read_hex_arg(
+    arg_index: u64,
+    dst: @mutable [u8],
+    expected_bytes: u64
+) -> bool8
+    requires expected_bytes <= dst.length && expected_bytes <= 512
+{
+    mutable buf: [u8; 1040];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let ok: bool8 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length == expected_bytes * 2 {
+                true -> decode_hex(@buf[0..length], dst, expected_bytes, 0),
+                false -> false
+            },
+        _ -> false
+    };
+    ok
+}
+
+machine read_i64_arg(
+    arg_index: u64
+) -> i64 {
+    mutable buf: [u8; 32];
+    let rd: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(arg_index, @mutable buf[..]);
+    let val: i64 = match rd {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length <= 18 {
+                true -> parse_i64(@buf[0..length], 0, 0i64),
+                false -> 0i64
+            },
+        _ -> 0i64
+    };
+    val
+}
+
+machine parse_args(
+) -> ParsedArgs {
+    mutable out: ParsedArgs;
+    let ok1: bool8 = read_hex_arg(1, @mutable out.p256_ca[..], 65);
+    let ok2: bool8 = read_hex_arg(2, @mutable out.p256_wrong[..], 65);
+    out.now_utc = read_i64_arg(3);
+    let ok4: bool8 = read_hex_arg(4, @mutable out.p384_ca[..], 97);
+    let ok5: bool8 = read_hex_arg(5, @mutable out.p384_wrong[..], 97);
+    let ok6: bool8 = read_hex_arg(6, @mutable out.rsa_ca[..], 256);
+    let ok7: bool8 = read_hex_arg(7, @mutable out.rsa_wrong[..], 256);
+    out.ok = ok1 && ok2 && out.now_utc > 1700000000i64 && ok4 && ok5 && ok6 && ok7;
+    out
+}
+
+machine fill_entropy(
+    seed: u8
+) -> |channel|::Entropy
+    reaches none
+{
+    mutable e: |channel|::Entropy;
+    fill_seq(@mutable e.client_random[..], seed, 0);
+    fill_seq(@mutable e.x25519_scalar[..], seed +% 73u8, 0);
+    fill_seq(@mutable e.p256_scalar[..], seed +% 149u8, 0);
+    e.x25519_scalar[0] = e.x25519_scalar[0] | 1u8;
+    e.p256_scalar[31] = e.p256_scalar[31] | 1u8;
+    e
+}
+
+machine fill_nonce(
+    seed: u8
+) -> [u8; 16]
+    reaches none
+{
+    mutable n: [u8; 16];
+    fill_seq(@mutable n[..], seed +% 31u8, 0);
+    n
+}
+
+machine fill_seq(
+    dst: @mutable [u8],
+    seed: u8,
+    idx: u64
+)
+    reaches none
+    requires idx <= dst.length
+    terminates by dst.length - idx
+{
+    transition idx < dst.length {
+        true -> one(dst, seed, idx),
+        false -> {}
+    }
+
+    machine one(
+        dst: @mutable [u8],
+        seed: u8,
+        idx: u64
+    )
+        reaches none
+        requires idx < dst.length
+        terminates by dst.length - idx
+    {
+        dst[idx] = (seed +% (((idx *% 29u64) & 0xffu64) as u8)) ^ 0x5au8;
+        fill_seq(dst, seed, idx + 1);
+    }
+}
+
+machine fill_pattern(
+    dst: @mutable [u8],
+    count: u64,
+    idx: u64
+)
+    reaches none
+    requires count <= dst.length && idx <= count
+    terminates by count - idx
+{
+    transition idx < count {
+        true -> one(dst, count, idx),
+        false -> {}
+    }
+
+    machine one(
+        dst: @mutable [u8],
+        count: u64,
+        idx: u64
+    )
+        reaches none
+        requires count <= dst.length && idx < count
+        terminates by count - idx
+    {
+        dst[idx] = ((idx *% 131u64 +% 17u64) & 0xffu64) as u8;
+        fill_pattern(dst, count, idx + 1);
+    }
+}
+
+machine check_pattern(
+    src: @[u8],
+    count: u64,
+    idx: u64
+) -> bool8
+    reaches none
+    requires count <= src.length && idx <= count
+    terminates by count - idx
+{
+    let expected: u8 = ((idx *% 131u64 +% 17u64) & 0xffu64) as u8;
+    transition {
+        idx >= count -> true,
+        src[idx] != expected -> false,
+        _ -> check_pattern(src, count, idx + 1)
+    }
+}
+
+machine p256_policy(
+    ca: @[u8; 65],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable p: |channel|::SecurityPolicy;
+    p.anchor.kind = |wss|::KEY_KIND_P256;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable p.anchor.p256[..], 0, 0, 65);
+    p.has_utc_time = true;
+    p.utc_now_unix = utc;
+    p.preferred_cipher = cipher;
+    p.entropy = fill_entropy(seed);
+    p
+}
+
+machine p384_policy(
+    ca: @[u8; 97],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable p: |channel|::SecurityPolicy;
+    p.anchor.kind = |wss|::KEY_KIND_P384;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable p.anchor.p384[..], 0, 0, 97);
+    p.has_utc_time = true;
+    p.utc_now_unix = utc;
+    p.preferred_cipher = cipher;
+    p.entropy = fill_entropy(seed);
+    p
+}
+
+machine rsa_policy(
+    ca: @[u8; 512],
+    utc: i64,
+    cipher: u16,
+    seed: u8
+) -> |channel|::SecurityPolicy
+    reaches none
+{
+    mutable p: |channel|::SecurityPolicy;
+    p.anchor.kind = |wss|::KEY_KIND_RSA;
+    _ = |slice|::copy_bytes_range(@ca[..], @mutable p.anchor.rsa_modulus[..], 0, 0, 256);
+    p.anchor.rsa_modulus_len = 256;
+    p.anchor.rsa_exponent = 65537;
+    p.has_utc_time = true;
+    p.utc_now_unix = utc;
+    p.preferred_cipher = cipher;
+    p.entropy = fill_entropy(seed);
+    p
+}
+
+machine loopback_v4(
+    port: u16
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.grant = 1;
+    c.family = 4;
+    c.octets[0] = 127;
+    c.octets[3] = 1;
+    c.port = port;
+    c
+}
+
+machine loopback_v6(
+    port: u16
+) -> |race|::Candidate
+    reaches none
+{
+    mutable c: |race|::Candidate;
+    c.grant = 1;
+    c.family = 6;
+    c.octets[15] = 1;
+    c.port = port;
+    c
+}
+
+// --- Application Scenarios ---
+const MODE_FULL_ECHO: u8 = 1;
+const MODE_SHORT_ECHO: u8 = 2;
+const MODE_FRAG: u8 = 3;
+const MODE_LARGE: u8 = 4;
+const MODE_PEER_CLOSE: u8 = 5;
+const MODE_CANCEL: u8 = 6;
+const MODE_BAD_UTF8: u8 = 7;
+const MODE_BAD_CLOSE: u8 = 8;
+const MODE_WAIT: u8 = 9;
+
+data ClientState [copy] {
+    mode: u8;
+    stage: u8;
+    ok: bool8;
+}
+
+EchoApp satisfies |wss|::Application<ClientState> {
+    machine handle(
+        state: @mutable ClientState,
+        event: u8,
+        data: @[u8],
+        reply: @mutable [u8]
+    ) -> |wss|::Command
+        reaches none
+    {
+        transition {
+            state.mode == MODE_FULL_ECHO -> handle_full_echo(state, event, data, reply),
+            state.mode == MODE_SHORT_ECHO -> handle_short_echo(state, event, data, reply),
+            state.mode == MODE_FRAG -> handle_frag(state, event, data, reply),
+            state.mode == MODE_LARGE -> handle_large(state, event, data, reply),
+            state.mode == MODE_PEER_CLOSE -> handle_peer_close(state, event, data),
+            state.mode == MODE_CANCEL -> |wss|::Command::Cancel {},
+            state.mode == MODE_BAD_UTF8 -> handle_bad_utf8(reply),
+            state.mode == MODE_BAD_CLOSE -> |wss|::Command::Close { code: 1006u16 },
+            _ -> |wss|::Command::Wait {}
+        }
+    }
+}
+
+machine handle_full_echo(
+    state: @mutable ClientState,
+    event: u8,
+    data: @[u8],
+    reply: @mutable [u8]
+) -> |wss|::Command
+    reaches none
+{
+    let bin_msg: [u8; 4] = [0u8, 1u8, 2u8, 255u8];
+    let cmd: |wss|::Command = match {
+        event == |wss|::EVENT_OPEN && state.stage == 0 -> {
+            state.stage = 1;
+            _ = |slice|::copy_bytes_range("hello-omega", reply, 0, 0, 11);
+            |wss|::Command::Text { length: 11 }
+        },
+        event == |wss|::EVENT_TEXT && state.stage == 1 && |slice|::bytes_equal(data, "hello-omega") -> {
+            state.stage = 2;
+            _ = |slice|::copy_bytes_range(@bin_msg[..], reply, 0, 0, 4);
+            |wss|::Command::Binary { length: 4 }
+        },
+        event == |wss|::EVENT_BINARY && state.stage == 2 && |slice|::bytes_equal(data, @bin_msg[..]) -> {
+            state.stage = 3;
+            _ = |slice|::copy_bytes_range("p1", reply, 0, 0, 2);
+            |wss|::Command::Ping { length: 2 }
+        },
+        event == |wss|::EVENT_PONG && state.stage == 3 && |slice|::bytes_equal(data, "p1") -> {
+            state.stage = 4;
+            state.ok = true;
+            |wss|::Command::Close { code: 1000u16 }
+        },
+        _ -> |wss|::Command::Cancel {}
+    };
+    cmd
+}
+
+machine handle_short_echo(
+    state: @mutable ClientState,
+    event: u8,
+    data: @[u8],
+    reply: @mutable [u8]
+) -> |wss|::Command
+    reaches none
+{
+    let cmd: |wss|::Command = match {
+        event == |wss|::EVENT_OPEN && state.stage == 0 -> {
+            state.stage = 1;
+            _ = |slice|::copy_bytes_range("ping-ws", reply, 0, 0, 7);
+            |wss|::Command::Text { length: 7 }
+        },
+        event == |wss|::EVENT_TEXT && state.stage == 1 && |slice|::bytes_equal(data, "ping-ws") -> {
+            state.stage = 2;
+            state.ok = true;
+            |wss|::Command::Close { code: 1000u16 }
+        },
+        _ -> |wss|::Command::Cancel {}
+    };
+    cmd
+}
+
+machine handle_frag(
+    state: @mutable ClientState,
+    event: u8,
+    data: @[u8],
+    reply: @mutable [u8]
+) -> |wss|::Command
+    reaches none
+{
+    // Expected UTF-8 bytes of "héllo": 'h', 0xc3, 0xa9, 'l', 'l', 'o'
+    let want: [u8; 6] = [104u8, 0xc3u8, 0xa9u8, 108u8, 108u8, 111u8];
+    let cmd: |wss|::Command = match {
+        event == |wss|::EVENT_OPEN && state.stage == 0 -> {
+            state.stage = 1;
+            _ = |slice|::copy_bytes_range("go", reply, 0, 0, 2);
+            |wss|::Command::Text { length: 2 }
+        },
+        event == |wss|::EVENT_TEXT && state.stage == 1 && |slice|::bytes_equal(data, @want[..]) -> {
+            state.stage = 2;
+            state.ok = true;
+            |wss|::Command::Close { code: 1000u16 }
+        },
+        _ -> |wss|::Command::Cancel {}
+    };
+    cmd
+}
+
+machine handle_large(
+    state: @mutable ClientState,
+    event: u8,
+    data: @[u8],
+    reply: @mutable [u8]
+) -> |wss|::Command
+    reaches none
+{
+    let cmd: |wss|::Command = match {
+        event == |wss|::EVENT_OPEN && state.stage == 0 && reply.length >= 15000 -> {
+            state.stage = 1;
+            fill_pattern(reply, 15000, 0);
+            |wss|::Command::Binary { length: 15000 }
+        },
+        event == |wss|::EVENT_BINARY && state.stage == 1 && data.length == 15000 && check_pattern(data, 15000, 0) -> {
+            state.stage = 2;
+            state.ok = true;
+            |wss|::Command::Close { code: 1000u16 }
+        },
+        _ -> |wss|::Command::Cancel {}
+    };
+    cmd
+}
+
+machine handle_peer_close(
+    state: @mutable ClientState,
+    event: u8,
+    data: @[u8]
+) -> |wss|::Command
+    reaches none
+{
+    let cmd: |wss|::Command = match {
+        event == |wss|::EVENT_OPEN -> |wss|::Command::Wait {},
+        event == |wss|::EVENT_TEXT && |slice|::bytes_equal(data, "bye") -> {
+            state.ok = true;
+            |wss|::Command::Wait {}
+        },
+        _ -> |wss|::Command::Cancel {}
+    };
+    cmd
+}
+
+machine handle_bad_utf8(
+    reply: @mutable [u8]
+) -> |wss|::Command
+    reaches none
+{
+    let cmd: |wss|::Command = match reply.length >= 2 {
+        true -> {
+            reply[0] = 0xffu8;
+            reply[1] = 0xfeu8;
+            |wss|::Command::Text { length: 2 }
+        },
+        false -> |wss|::Command::Cancel {}
+    };
+    cmd
+}
+
+// --- Case Runners ---
+machine run_case(
+    mode: u8,
+    grant: @[u8],
+    addr: @[u8],
+    ep: |race|::Candidate,
+    pol: @|channel|::SecurityPolicy,
+    seed: u8,
+    proto: @[u8],
+    timeout_ms: u32,
+    state_ok: @mutable bool8
+) -> |wss|::Result
+    blocks?
+    terminates?
+{
+    mutable st: ClientState = ClientState { mode: mode, stage: 0, ok: false };
+    let nonce: [u8; 16] = fill_nonce(seed);
+    let mask_seed: u64 = ((seed as u64) *% 0x9e3779b97f4a7c15u64) ^ 0x123456789abcdef1u64;
+    let res: |wss|::Result = match proto.length > 0 {
+        true -> blocks? |wss|::protocol_to::<ClientState,
+        EchoApp>(@mutable st, grant, addr, ep, pol, @nonce, mask_seed, proto, timeout_ms), false -> blocks? |wss|::run_to::<ClientState,
+        EchoApp>(@mutable st, grant, addr, ep, pol, @nonce, mask_seed, timeout_ms)
+    };
+    $state_ok = st.ok;
+    res
+}
+
+machine run_part1(
+    a: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable ok_flag: bool8 = false;
+    // 1. IPv4 P-256 2-cert + AES-128-GCM full echo (Text + Binary + Ping/Pong + Close 1000)
+    let p1: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 1u8);
+    let r1: |wss|::Result = blocks? run_case(
+        MODE_FULL_ECHO,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p1,
+        1u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok1: bool8 = (r1.outcome in |wss|::Outcome::Completed) && ok_flag && r1.close_code == 1000u16 && r1.cipher_suite == |tls|::CIPHER_AES_128_GCM_SHA256
+        && r1.sent == 3 && r1.received == 2;
+    // 2. IPv6 [::1] P-256 2-cert + AES-256-GCM
+    let p2: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 2u8);
+    let r2: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v6(35461),
+        @p2,
+        2u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok2: bool8 = (r2.outcome in |wss|::Outcome::Completed) && ok_flag && r2.close_code == 1000u16 && r2.cipher_suite == |tls|::CIPHER_AES_256_GCM_SHA384;
+    // 3. IPv4 P-256 2-cert + ChaCha20-Poly1305
+    let p3: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, |tls|::CIPHER_CHACHA20_POLY1305_SHA256, 3u8);
+    let r3: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p3,
+        3u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok3: bool8 = (r3.outcome in |wss|::Outcome::Completed) && ok_flag && r3.close_code == 1000u16 && r3.cipher_suite == |tls|::CIPHER_CHACHA20_POLY1305_SHA256;
+    // 4. IPv4 P-384 2-cert
+    let p4: |channel|::SecurityPolicy = p384_policy(@a.p384_ca, a.now_utc, |tls|::CIPHER_AES_256_GCM_SHA384, 4u8);
+    let r4: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_P384[..],
+        "wss://chat.fixture.test:35462/echo",
+        loopback_v4(35462),
+        @p4,
+        4u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok4: bool8 = (r4.outcome in |wss|::Outcome::Completed) && ok_flag && r4.close_code == 1000u16;
+    // 5. IPv4 RSA-2048 2-cert
+    let p5: |channel|::SecurityPolicy = rsa_policy(@a.rsa_ca, a.now_utc, |tls|::CIPHER_AES_128_GCM_SHA256, 5u8);
+    let r5: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_RSA[..],
+        "wss://chat.fixture.test:35463/echo",
+        loopback_v4(35463),
+        @p5,
+        5u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok5: bool8 = (r5.outcome in |wss|::Outcome::Completed) && ok_flag && r5.close_code == 1000u16;
+    // 6. Fragmented multibyte UTF-8 + interleaved server PING -> auto masked PONG
+    let p6: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 6u8);
+    let r6: |wss|::Result = blocks? run_case(
+        MODE_FRAG,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/frag",
+        loopback_v4(35461),
+        @p6,
+        6u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok6: bool8 = (r6.outcome in |wss|::Outcome::Completed) && ok_flag && r6.close_code == 1000u16;
+    // 7. Large 15,000-byte binary echo
+    let p7: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 7u8);
+    let r7: |wss|::Result = blocks? run_case(
+        MODE_LARGE,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/large",
+        loopback_v4(35461),
+        @p7,
+        7u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok7: bool8 = (r7.outcome in |wss|::Outcome::Completed) && ok_flag && r7.close_code == 1000u16;
+    // 8. Exact subprotocol negotiation (chat.v1)
+    let p8: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 8u8);
+    let r8: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/proto",
+        loopback_v4(35461),
+        @p8,
+        8u8,
+        "chat.v1",
+        5000,
+        @mutable ok_flag
+    );
+    let ok8: bool8 = (r8.outcome in |wss|::Outcome::Completed) && ok_flag && r8.close_code == 1000u16;
+    // 9. Peer-initiated close (1001)
+    let p9: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 9u8);
+    let r9: |wss|::Result = blocks? run_case(
+        MODE_PEER_CLOSE,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/peer-close",
+        loopback_v4(35461),
+        @p9,
+        9u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok9: bool8 = (r9.outcome in |wss|::Outcome::PeerClosed) && ok_flag && r9.close_code == 1001u16;
+    // 10. Client cancel after open
+    let p10: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 10u8);
+    let r10: |wss|::Result = blocks? run_case(
+        MODE_CANCEL,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p10,
+        10u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok10: bool8 = r10.outcome in |wss|::Outcome::Cancelled;
+    transition {
+        !ok1 -> 1i32,
+        !ok2 -> 2i32,
+        !ok3 -> 3i32,
+        !ok4 -> 4i32,
+        !ok5 -> 5i32,
+        !ok6 -> 6i32,
+        !ok7 -> 7i32,
+        !ok8 -> 8i32,
+        !ok9 -> 9i32,
+        !ok10 -> 10i32,
+        _ -> 0i32
+    }
+}
+
+machine run_part2(
+    a: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable ok_flag: bool8 = false;
+    let p_base: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 11u8);
+    // 11. Pre-connect refusal: empty subprotocol on protocol_to (0 sockets)
+    mutable st11: ClientState = ClientState { mode: MODE_WAIT, stage: 0, ok: false };
+    let n11: [u8; 16] = fill_nonce(11u8);
+    let r11: |wss|::Result = blocks? |wss|::protocol_to::<ClientState, EchoApp>(
+        @mutable st11,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p_base,
+        @n11,
+        11u64,
+        "",
+        5000
+    );
+    let ok11: bool8 = r11.outcome in |wss|::Outcome::Refused;
+    // 12. Pre-connect refusal: grant mismatch (0 sockets)
+    let r12: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        "wss://other.fixture.test:35461",
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p_base,
+        12u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok12: bool8 = r12.outcome in |wss|::Outcome::Refused;
+    // 13. Pre-connect refusal: URL fragment #bad (0 sockets)
+    let r13: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo#bad",
+        loopback_v4(35461),
+        @p_base,
+        13u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok13: bool8 = r13.outcome in |wss|::Outcome::Refused;
+    // 14. Pre-connect refusal: endpoint port mismatch (0 sockets)
+    let r14: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35462),
+        @p_base,
+        14u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok14: bool8 = r14.outcome in |wss|::Outcome::Refused;
+    // 15. Runtime refusal: invalid outbound UTF-8 text
+    let p15: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 15u8);
+    let r15: |wss|::Result = blocks? run_case(
+        MODE_BAD_UTF8,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p15,
+        15u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok15: bool8 = r15.outcome in |wss|::Outcome::Refused;
+    // 16. Runtime refusal: invalid outbound close code 1006
+    let p16: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 16u8);
+    let r16: |wss|::Result = blocks? run_case(
+        MODE_BAD_CLOSE,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p16,
+        16u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok16: bool8 = r16.outcome in |wss|::Outcome::Refused;
+    // 17. TLS refusal: wrong P-256 CA
+    let p17: |channel|::SecurityPolicy = p256_policy(@a.p256_wrong, a.now_utc, 0u16, 17u8);
+    let r17: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p17,
+        17u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok17: bool8 = r17.outcome in |wss|::Outcome::TlsFailed;
+    // 18. TLS refusal: wrong P-384 CA
+    let p18: |channel|::SecurityPolicy = p384_policy(@a.p384_wrong, a.now_utc, 0u16, 18u8);
+    let r18: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_P384[..],
+        "wss://chat.fixture.test:35462/echo",
+        loopback_v4(35462),
+        @p18,
+        18u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok18: bool8 = r18.outcome in |wss|::Outcome::TlsFailed;
+    // 19. TLS refusal: wrong RSA CA
+    let p19: |channel|::SecurityPolicy = rsa_policy(@a.rsa_wrong, a.now_utc, 0u16, 19u8);
+    let r19: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_RSA[..],
+        "wss://chat.fixture.test:35463/echo",
+        loopback_v4(35463),
+        @p19,
+        19u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok19: bool8 = r19.outcome in |wss|::Outcome::TlsFailed;
+    transition {
+        !ok11 -> 11i32,
+        !ok12 -> 12i32,
+        !ok13 -> 13i32,
+        !ok14 -> 14i32,
+        !ok15 -> 15i32,
+        !ok16 -> 16i32,
+        !ok17 -> 17i32,
+        !ok18 -> 18i32,
+        !ok19 -> 19i32,
+        _ -> 0i32
+    }
+}
+
+machine run_part3(
+    a: @ParsedArgs
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable ok_flag: bool8 = false;
+    // 20. TLS refusal: expired UTC time (+10 days)
+    let p20: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc +| 864000i64, 0u16, 20u8);
+    let r20: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p20,
+        20u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok20: bool8 = r20.outcome in |wss|::Outcome::TlsFailed;
+    // 21. TLS refusal: wrong SAN hostname (CN=wrong.fixture.test is not in SAN)
+    let p21: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 21u8);
+    let r21: |wss|::Result = blocks? run_case(
+        MODE_SHORT_ECHO,
+        "wss://wrong.fixture.test:35461",
+        "wss://wrong.fixture.test:35461/echo",
+        loopback_v4(35461),
+        @p21,
+        21u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok21: bool8 = r21.outcome in |wss|::Outcome::TlsFailed;
+    // 22. Protocol refusal: corrupted Sec-WebSocket-Accept
+    let p22: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 22u8);
+    let r22: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/bad-accept",
+        loopback_v4(35461),
+        @p22,
+        22u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok22: bool8 = r22.outcome in |wss|::Outcome::ProtocolFailed;
+    // 23. Protocol refusal: mismatched Sec-WebSocket-Protocol
+    let p23: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 23u8);
+    let r23: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/proto-mismatch",
+        loopback_v4(35461),
+        @p23,
+        23u8,
+        "chat.v1",
+        5000,
+        @mutable ok_flag
+    );
+    let ok23: bool8 = r23.outcome in |wss|::Outcome::ProtocolFailed;
+    // 24. Protocol refusal: unsolicited Sec-WebSocket-Protocol
+    let p24: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 24u8);
+    let r24: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/proto-unsolicited",
+        loopback_v4(35461),
+        @p24,
+        24u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok24: bool8 = r24.outcome in |wss|::Outcome::ProtocolFailed;
+    // 25. Protocol refusal: masked server frame (RFC 6455 section 5.1 violation)
+    let p25: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 25u8);
+    let r25: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/masked-server",
+        loopback_v4(35461),
+        @p25,
+        25u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok25: bool8 = r25.outcome in |wss|::Outcome::ProtocolFailed;
+    // 26. Limit refusal: 17,000-byte server binary frame
+    let p26: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 26u8);
+    let r26: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/oversize",
+        loopback_v4(35461),
+        @p26,
+        26u8,
+        "",
+        5000,
+        @mutable ok_flag
+    );
+    let ok26: bool8 = r26.outcome in |wss|::Outcome::Limit;
+    // 27. Timeout refusal: silent server (/hang)
+    let p27: |channel|::SecurityPolicy = p256_policy(@a.p256_ca, a.now_utc, 0u16, 27u8);
+    let r27: |wss|::Result = blocks? run_case(
+        MODE_WAIT,
+        @GRANT_P256[..],
+        "wss://chat.fixture.test:35461/hang",
+        loopback_v4(35461),
+        @p27,
+        27u8,
+        "",
+        250,
+        @mutable ok_flag
+    );
+    let ok27: bool8 = r27.outcome in |wss|::Outcome::TimedOut;
+    transition {
+        !ok20 -> 20i32,
+        !ok21 -> 21i32,
+        !ok22 -> 22i32,
+        !ok23 -> 23i32,
+        !ok24 -> 24i32,
+        !ok25 -> 25i32,
+        !ok26 -> 26i32,
+        !ok27 -> 27i32,
+        _ -> 0i32
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    let parsed: ParsedArgs = parse_args();
+    let code: i32 = match parsed.ok {
+        false -> 99i32,
+        true -> {
+            let c1: i32 = blocks? run_part1(@parsed);
+            match c1 != 0i32 {
+                true -> c1,
+                false -> {
+                    let c2: i32 = blocks? run_part2(@parsed);
+                    match c2 != 0i32 {
+                        true -> c2,
+                        false -> blocks? run_part3(@parsed)
+                    }
+                }
+            }
+        }
+    };
+    |proc|::ProcessExit::exit_process(code)
+}

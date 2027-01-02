@@ -22,6 +22,14 @@ Choose the narrowest entry that fits the application.
   `FilesystemContentRead`, verified as a 100% static ELF against live
   `mosquitto` TLS 1.3 over IPv4/IPv6 and 2-cert ECDSA P-256, ECDSA P-384, and
   RSA-2048 chains in [tests/native_mqtt](../tests/native_mqtt/)).
+- **Pure-Omega static WebSocket over TLS 1.3 (zero `libsoup`, zero OpenSSL, zero `libc`):**
+  Use [native WSS](native_wss/) (RFC 6455 opening handshake, `Origin` +
+  exact `Sec-WebSocket-Protocol`, masked client frames, fragmented UTF-8/binary
+  reassembly, automatic `PING`/`PONG`, and close handshakes directly over
+  [tls13_channel.omg](native_https/tls13_channel.omg) with zero
+  `ForeignCodeExecution` and zero `FilesystemContentRead`, verified as a 100%
+  static ELF across 27 live TLS 1.3 `wsproto` cases in
+  [tests/native_wss](../tests/native_wss/)).
 - **First-party libsoup-free HTTPS (OpenSSL 3 TLS):** Use [unified HTTPS](unified/)
   (full-method streaming HTTP/1.1 + HTTP/2 directly over [tls_flow](tls_flow/)
   with zero `libsoup-3.0`/`libglib-2.0` linkage, verified in
@@ -35,13 +43,14 @@ Choose the narrowest entry that fits the application.
 | Full-method streaming HTTPS with zero OpenSSL and zero `libsoup` | [Native HTTPS](native_https/) over [clients/tls13](../clients/tls13/) and [racing](racing/) |
 | Pure-Omega HTTP/3 with zero `libquiche` and zero OpenSSL | [Native HTTP/3](native_http3/) over [clients/quic_native](../clients/quic_native/) and [protocols/http3](../protocols/http3/) |
 | Pure-Omega MQTT 3.1.1 & 5.0 over TLS 1.3 with zero OpenSSL | [Native MQTT](native_mqtt/) over [tls13_channel](native_https/tls13_channel.omg) and [clients/mqtt](../clients/mqtt/) |
+| Pure-Omega WebSocket over TLS 1.3 with zero `libsoup` and zero OpenSSL | [Native WSS](native_wss/) over [tls13_channel](native_https/tls13_channel.omg), [clients/websocket](../clients/websocket/), and [protocols/websocket](../protocols/websocket/) |
 | Full-method streaming HTTPS without `libsoup` (OpenSSL 3 TLS) | [Unified HTTPS](unified/) over [TLS flow](tls_flow/) and [racing](racing/) |
 | Resolve through a trusted peer | [DNS over TLS](dot/), [HTTPS](doh/) or [QUIC](doq/) |
 | Verify names locally | [DNSSEC](dnssec/), [validated HTTPS](validated_https/) and [validated navigation](validated_navigation/) |
 | Restrict the destination or TLS policy | [TLS guard](tls_guard/), [routed HTTPS](routed_https/) or [routed browser](routed_browser/) |
 | Apply host-assisted web policy | [IDNA](idna/), [PSL](psl/), [HSTS](hsts/) and [CORS](cors/) |
 | Publish or subscribe through a TLS broker (OpenSSL fallback) | [MQTT 3.1.1 & 5.0](mqtt/) |
-| Deliver events or messages | [EventSource](eventsource/) or [secure WebSocket](wss/), [secure WebSocket over HTTP/2](wss2/), [browser upgrade](wss_browser/), [browser HTTP/2 upgrade](wss_browser/http2/) |
+| Deliver events or messages (legacy `libsoup`/OpenSSL paths) | [EventSource](eventsource/) or [secure WebSocket](wss/), [secure WebSocket over HTTP/2](wss2/), [browser upgrade](wss_browser/), [browser HTTP/2 upgrade](wss_browser/http2/) |
 
 Check the chosen build for native bindings and the corresponding
 [peer tests](../docs/verification.md) for trust, cancellation and limits.
