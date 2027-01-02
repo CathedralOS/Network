@@ -123,3 +123,128 @@ machine test_http3_client_response_decoder_and_refusals()
     let r_set: |h3c|::DecodedResponse = |h3c|::decode_response(@bad_set[..], false, @mutable body[..]);
     check(r_set.status == |h3c|::INVALID);
 }
+
+machine test_http3_streaming_prefix_and_decoder()
+    satisfies Http3ClientTests::run
+{
+    // 1. encode_request_prefix for a 16,384-byte POST body: must emit HEADERS + DATA(0x00) + 4-byte varint(16384)
+    mutable pref: [u8; 256];
+    let plen: u64 = |h3c|::encode_request_prefix(@mutable pref[..], "POST", "stream.test:443", "/echo", "X-Mode: stream\r\n", 16384);
+    check(plen > 5 && plen <= 256);
+    check(pref[plen - 5] == 0x00u8 && pref[plen - 4] == 0x80u8 && pref[plen - 3] == 0x00u8 && pref[plen - 2] == 0x40u8 && pref[plen - 1] == 0x00u8);
+    // HEAD with non-zero body_length MUST still be refused.
+    check(|h3c|::encode_request_prefix(@mutable pref[..], "HEAD", "stream.test:443", "/echo", "", 16384) == 0);
+
+    // 2. Build a 5,000-byte (>2 KiB!) HTTP/3 response stream: 103 interim + grease + 200 (CL: 5000) + 5000B DATA + trailer
+    mutable wire: [u8; 5200];
+    let h103: [u8; 3] = [0x00u8, 0x00u8, 0xd8u8];
+    let p1: u64 = |h3w|::frame(@mutable wire[..], |h3f|::HEADERS, @h103[..]);
+    check(p1 > 0 && p1 <= 5200);
+    let gr: [u8; 3] = [0x11u8, 0x22u8, 0x33u8];
+    let n2: u64 = |h3w|::frame(@mutable wire[p1..], 0x21u64, @gr[..]);
+    check(n2 > 0 && n2 <= 5200 - p1);
+    let p2: u64 = p1 + n2;
+    // :status 200 (0xd9), literal content-length (static idx 4 -> 0x54) = "5000" (len 4 -> 0x04, '5','0','0','0')
+    let h200: [u8; 9] = [
+        0x00u8, 0x00u8, 0xd9u8, 0x54u8, 0x04u8, 0x35u8, 0x30u8, 0x30u8, 0x30u8
+    ];
+    let n3: u64 = |h3w|::frame(@mutable wire[p2..], |h3f|::HEADERS, @h200[..]);
+    check(n3 > 0 && n3 <= 5200 - p2);
+    let p3: u64 = p2 + n3;
+    mutable src_body: [u8; 5000];
+    fill_stream_pat(@mutable src_body[..], 0);
+    let n4: u64 = |h3w|::frame(@mutable wire[p3..], |h3f|::DATA, @src_body[..]);
+    check(n4 > 5000 && n4 <= 5200 - p3);
+    let p4: u64 = p3 + n4;
+    let trailer: [u8; 2] = [0x00u8, 0x00u8];
+    let n5: u64 = |h3w|::frame(@mutable wire[p4..], |h3f|::HEADERS, @trailer[..]);
+    check(n5 > 0 && n5 <= 5200 - p4);
+    let total_wire: u64 = p4 + n5;
+
+    // Feed in 13-byte chunks (splitting varints, headers, and DATA across chunk boundaries!)
+    mutable dec: |h3c|::StreamDecoder = |h3c|::stream_decoder_init(false);
+    mutable out_body: [u8; 5000];
+    check(feed_chunked(@mutable dec, @wire[0..total_wire], 0, 13, @mutable out_body[..]) == |h3c|::MORE);
+    let res: |h3c|::DecodedResponse = |h3c|::stream_decoder_finish(@mutable dec);
+    check(res.status == |h3c|::OK && res.status_code == 200u16 && res.interim_count == 1 && res.body_length == 5000);
+    check(|slice|::bytes_equal(@out_body[..], @src_body[..]));
+
+    // 3. Truncated DATA frame at EOF -> INVALID
+    mutable dec_trunc: |h3c|::StreamDecoder = |h3c|::stream_decoder_init(false);
+    mutable out_trunc: [u8; 5000];
+    check(feed_chunked(@mutable dec_trunc, @wire[0..(p4 - 1)], 0, 31, @mutable out_trunc[..]) == |h3c|::MORE);
+    let r_trunc: |h3c|::DecodedResponse = |h3c|::stream_decoder_finish(@mutable dec_trunc);
+    check(r_trunc.status == |h3c|::INVALID);
+
+    // 4. Caller body buffer too small (4096 < 5000) -> LIMIT
+    mutable dec_lim: |h3c|::StreamDecoder = |h3c|::stream_decoder_init(false);
+    mutable small_out: [u8; 4096];
+    check(feed_chunked(@mutable dec_lim, @wire[0..total_wire], 0, 64, @mutable small_out[..]) == |h3c|::LIMIT);
+
+    // 5. HEAD request receiving DATA -> INVALID
+    mutable dec_head: |h3c|::StreamDecoder = |h3c|::stream_decoder_init(true);
+    mutable out_head: [u8; 5000];
+    check(feed_chunked(@mutable dec_head, @wire[0..total_wire], 0, 64, @mutable out_head[..]) == |h3c|::INVALID);
+
+    // 6. Forbidden SETTINGS frame -> INVALID
+    mutable dec_forb: |h3c|::StreamDecoder = |h3c|::stream_decoder_init(false);
+    let bad_set: [u8; 2] = [0x04u8, 0x00u8];
+    check(|h3c|::stream_decoder_feed(@mutable dec_forb, @bad_set[..], @mutable out_head[..]) == |h3c|::INVALID);
+
+    machine fill_stream_pat(
+        buf: @mutable [u8],
+        idx: u64
+    )
+        requires idx <= buf.length
+        terminates by buf.length - idx
+    {
+        match idx < buf.length {
+            true -> {
+                buf[idx] = (((idx *| 29) +| 7) & 255) as u8;
+            },
+            false -> {}
+        };
+        transition idx >= buf.length {
+            true -> {},
+            false -> fill_stream_pat(buf, idx + 1)
+        }
+    }
+
+    machine feed_chunked(
+        d: @mutable |h3c|::StreamDecoder,
+        src: @[u8],
+        pos: u64,
+        step: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires pos <= src.length && step > 0 && d.body_length <= out.length
+        terminates by src.length - pos
+    {
+        transition pos == src.length {
+            true -> |h3c|::MORE,
+            false -> feed_one(d, src, pos, step, out)
+        }
+    }
+
+    machine feed_one(
+        d: @mutable |h3c|::StreamDecoder,
+        src: @[u8],
+        pos: u64,
+        step: u64,
+        out: @mutable [u8]
+    ) -> u8
+        requires pos < src.length && step > 0 && d.body_length <= out.length
+        terminates by src.length - pos
+    {
+        let rem: u64 = src.length - pos;
+        let take: u64 = match rem <= step {
+            true -> rem,
+            false -> step
+        };
+        let st: u8 = |h3c|::stream_decoder_feed(d, @src[pos..(pos + take)], out);
+        transition st != |h3c|::MORE {
+            true -> st,
+            false -> feed_chunked(d, src, pos + take, step, out)
+        }
+    }
+}

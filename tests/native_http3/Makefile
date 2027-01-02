@@ -59,4 +59,4 @@ check:
 	  p_main=$$(cat "$$d/port_main"); p_retry=$$(cat "$$d/port_retry"); p_rsa=$$(cat "$$d/port_rsa"); \
 	  code=0; (ulimit -s 3072; timeout 30 build/native_http3/pure_http3 "$$p_main" "$$p_retry" "$$ca_hex" "$$wrong_hex" "$$now_utc" "$$p_rsa" "$$rsa_ca_hex" "$$rsa_wrong_hex") </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then echo "pure_http3 failed with code $$code" >&2; exit "$$code"; fi; \
-	  echo "pure_http3 (100% static, zero-libquiche, zero-OpenSSL, 2-cert ECDSA P-256 & RSA-2048, 6-stream persistent reuse, 0-RTT PSK, VN+Retry+KeyUpdate, full refusals) live aioquic verification passed!"
+	  echo "pure_http3 (100% static, zero-libquiche, zero-OpenSSL, 2-cert ECDSA P-256 & RSA-2048, 6-stream persistent reuse, 24 KiB streaming download & 16 KiB streaming upload/echo, 0-RTT PSK, VN+Retry+KeyUpdate, full refusals) live aioquic verification passed!"

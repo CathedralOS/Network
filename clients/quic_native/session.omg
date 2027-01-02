@@ -220,6 +220,8 @@ public data QuicSession
     hs_has_recv: bool8;
     app_crypto_buf: [u8; 1024];
     app_crypto_len: u64;
+    peer_stream_max_bidi: u64;
+    peer_stream_max_uni: u64;
     transport: |qtr|::Connection;
 }
 
@@ -230,6 +232,12 @@ public data StepOutcome [copy] {
     handshake_done: bool8;
     peer_closed: bool8;
     frames_processed: u64;
+}
+
+data PeerTpLimits [copy] {
+    max_data: u64;
+    max_bidi: u64;
+    max_uni: u64;
 }
 
 machine put_u16(
@@ -3513,6 +3521,94 @@ machine client_finish_hs_stream(
         }
     }
 
+    machine parse_tp_tlv(
+        tp: @[u8],
+        pos: u64,
+        acc: PeerTpLimits,
+        fuel: u64
+    ) -> PeerTpLimits
+        requires pos <= tp.length
+        terminates by fuel
+    {
+        let pid: |qwire|::Integer = |qwire|::number(tp, pos);
+        let id_ok: bool8 = pid.width > 0 && pid.width <= tp.length - pos;
+        let after_id: u64 = match id_ok {
+            true -> pos + pid.width,
+            false -> tp.length
+        };
+        let plen: |qwire|::Integer = match id_ok {
+            true -> |qwire|::number(tp, after_id),
+            false -> |qwire|::Integer { .. }
+        };
+        let len_ok: bool8 = id_ok && plen.width > 0 && plen.width <= tp.length - after_id;
+        let vstart: u64 = match len_ok {
+            true -> after_id + plen.width,
+            false -> tp.length
+        };
+        let valid: bool8 = len_ok && plen.value <= tp.length - vstart;
+        let vend: u64 = match valid {
+            true -> vstart + plen.value,
+            false -> tp.length
+        };
+        let pval: |qwire|::Integer = match valid && (pid.value == 0x04u64 || pid.value == 0x06u64 || pid.value == 0x07u64) {
+            true -> |qwire|::number(@tp[vstart..vend], 0),
+            false -> |qwire|::Integer { .. }
+        };
+        let val_ok: bool8 = valid && pval.width > 0 && pval.width == plen.value;
+        let next_acc: PeerTpLimits = PeerTpLimits {
+            max_data: match val_ok && pid.value == 0x04u64 && pval.value > acc.max_data {
+                true -> pval.value,
+                false -> acc.max_data
+            },
+            max_bidi: match val_ok && pid.value == 0x06u64 && pval.value > 0 {
+                true -> pval.value,
+                false -> acc.max_bidi
+            },
+            max_uni: match val_ok && pid.value == 0x07u64 && pval.value > 0 {
+                true -> pval.value,
+                false -> acc.max_uni
+            }
+        };
+        transition {
+            pos == tp.length || !valid || fuel == 0 -> acc,
+            _ -> parse_tp_tlv(tp, vend, next_acc, fuel - 1)
+        }
+    }
+
+    machine scan_ee_tp(
+        b: @[u8],
+        pos: u64,
+        end: u64,
+        acc: PeerTpLimits,
+        fuel: u64
+    ) -> PeerTpLimits
+        requires pos <= end && end <= b.length
+        terminates by fuel
+    {
+        let have4: bool8 = end - pos >= 4;
+        let etype: u16 = match have4 {
+            true -> get_u16(b, pos),
+            false -> 0u16
+        };
+        let elen: u64 = match have4 {
+            true -> get_u16(b, pos + 2) as u64,
+            false -> 0
+        };
+        let valid_e: bool8 = have4 && elen <= end - (pos + 4);
+        let next_pos: u64 = match valid_e {
+            true -> pos + 4 + elen,
+            false -> end
+        };
+        let next_acc: PeerTpLimits = match valid_e && etype == EXT_QUIC_TRANSPORT_PARAMS {
+            true -> parse_tp_tlv(@b[(pos + 4)..next_pos], 0, acc, 48),
+            false -> acc
+        };
+        transition {
+            pos == end || !valid_e || fuel == 0 -> acc,
+            _ -> scan_ee_tp(b, next_pos, end, next_acc, fuel - 1)
+        }
+    }
+
     machine check_ee_exts(
         s: @mutable QuicSession,
         hs_pn: u64,
@@ -3527,6 +3623,28 @@ machine client_finish_hs_stream(
     {
         let early_st: u8 = scan_ee_early(bytes, 6, ee_end, false, 32);
         let unsolicited_early: bool8 = early_st == 1u8 && (s.psk_accepted != 1u8 || s.early_keys_ready != 1u8);
+        let tp_lim: PeerTpLimits = match early_st != 2u8 && !unsolicited_early {
+            true -> scan_ee_tp(bytes, 6, ee_end, PeerTpLimits { .. }, 32),
+            false -> PeerTpLimits { .. }
+        };
+        match tp_lim.max_data > s.transport.peer_max_data {
+            true -> {
+                s.transport.peer_max_data = tp_lim.max_data;
+            },
+            false -> {}
+        };
+        match tp_lim.max_bidi > 0 {
+            true -> {
+                s.peer_stream_max_bidi = tp_lim.max_bidi;
+            },
+            false -> {}
+        };
+        match tp_lim.max_uni > 0 {
+            true -> {
+                s.peer_stream_max_uni = tp_lim.max_uni;
+            },
+            false -> {}
+        };
         transition early_st == 2u8 || unsolicited_early {
             true -> fail_cli_session(s, ERR_PROTOCOL),
             false -> advance_after_ee(s, hs_pn, range, bytes, ee_end, early_st == 1u8, ts, out)
@@ -5311,8 +5429,14 @@ public machine send_stream_packet(
         requires s.state == STATE_ESTABLISHED && payload.length <= 1024 && dst.length >= 64
         ensures result <= dst.length && s.state == STATE_ESTABLISHED
     {
-        // Open locally-initiated streams if not yet allocated; peer-initiated bidi streams are already open.
-        _ = |qtr|::open_stream(@mutable s.transport, sid, 2048);
+        // Open locally-initiated streams using peer-advertised initial stream limits (RFC 9000 §18.2).
+        let is_uni: bool8 = (sid & 2u64) != 0u64;
+        let peer_st_win: u64 = match {
+            is_uni && s.peer_stream_max_uni > 0 -> s.peer_stream_max_uni,
+            !is_uni && s.peer_stream_max_bidi > 0 -> s.peer_stream_max_bidi,
+            _ -> 2048
+        };
+        _ = |qtr|::open_stream(@mutable s.transport, sid, peer_st_win);
         let credit_err: u64 = |qtr|::stream_consume_send_credit(@mutable s.transport, sid, payload.length, is_fin);
         transition credit_err != |qtr|::ERR_NONE {
             true -> 0,
@@ -5430,6 +5554,73 @@ public machine send_ack_packet(
             true -> {
                 s.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed = false;
                 _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_APPLICATION, pkt_len, false, false, now);
+            },
+            false -> {}
+        };
+        pkt_len
+    }
+}
+
+// Encrypt and emit a 1-RTT Short Header packet carrying RFC 9000 MAX_DATA + MAX_STREAM_DATA
+// flow-control updates (with piggybacked ACK when pending) so peers can stream >2 KiB responses.
+public machine send_window_update_packet(
+    sess: @mutable QuicSession,
+    stream_id: u64,
+    conn_max: u64,
+    stream_max: u64,
+    now_ms: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    ensures sess.state == STATE_ESTABLISHED || result == 0
+    reaches none
+{
+    transition sess.state != STATE_ESTABLISHED || out.length < 96 {
+        true -> 0,
+        false -> emit_win(sess, stream_id, conn_max, stream_max, now_ms, out)
+    }
+
+    machine emit_win(
+        s: @mutable QuicSession,
+        sid: u64,
+        cmax: u64,
+        smax: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> u64
+        requires s.state == STATE_ESTABLISHED && dst.length >= 96
+        ensures result <= dst.length && s.state == STATE_ESTABLISHED
+    {
+        mutable plain: [u8; 64];
+        let lrecv: u64 = s.transport.spaces[|qtr|::SPACE_APPLICATION].largest_recv_pn;
+        let ack_len: u64 = match s.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed && s.transport.spaces[|qtr|::SPACE_APPLICATION].has_recv {
+            true -> |qtr|::encode_ack_frame(lrecv, 0, lrecv, @mutable plain[..], 0),
+            false -> 0
+        };
+        let md_len: u64 = |qtr|::encode_max_data_frame(cmax, @mutable plain[..], ack_len);
+        let p2: u64 = ack_len +| md_len;
+        let msd_len: u64 = match md_len > 0 && p2 <= 64 {
+            true -> |qtr|::encode_max_stream_data_frame(sid, smax, @mutable plain[..], p2),
+            false -> 0
+        };
+        let raw_len: u64 = p2 +| msd_len;
+        let send_len: u64 = match raw_len < 4 {
+            true -> 4,
+            false -> raw_len
+        };
+        let pn: u64 = s.transport.spaces[|qtr|::SPACE_APPLICATION].next_pn;
+        let pcid_len: u64 = match s.peer_cid_len <= 20 {
+            true -> s.peer_cid_len,
+            false -> 8
+        };
+        let pkt_len: u64 = match md_len > 0 && msd_len > 0 && send_len <= 64 {
+            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[0..pcid_len], s.key_phase != 0u8, pn, 1, @plain[0..send_len], dst),
+            false -> 0
+        };
+        match pkt_len > 0 {
+            true -> {
+                s.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed = false;
+                _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_APPLICATION, pkt_len, true, false, now);
             },
             false -> {}
         };
@@ -5971,6 +6162,25 @@ public machine read_stream_data(
     transition !can_read {
         true -> |qtr|::ReadResult { .. },
         false -> |qtr|::read_stream(@sess.transport, stream_id, from_offset, out)
+    }
+}
+
+// Drain contiguous authenticated stream bytes from `sess.transport`, sliding the 2 KiB ring
+// and returning updated `stream_max_data` / `conn_max_data` for `send_window_update_packet`.
+// Strictly refuses reads before `STATE_ESTABLISHED` (or accepted server 0-RTT).
+public machine consume_stream_data(
+    sess: @mutable QuicSession,
+    stream_id: u64,
+    out: @mutable [u8]
+) -> |qtr|::ConsumeResult
+    ensures result.bytes_read <= out.length
+    reaches none
+{
+    let can_read: bool8 = sess.state == STATE_ESTABLISHED || sess.state == STATE_CLOSED || (sess.is_server == 1u8 && sess.state == STATE_WAIT_FINISHED
+        && sess.early_data_accepted == 1u8);
+    transition !can_read {
+        true -> |qtr|::ConsumeResult { .. },
+        false -> |qtr|::consume_stream(@mutable sess.transport, stream_id, out)
     }
 }
 
